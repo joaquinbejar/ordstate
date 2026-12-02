@@ -656,7 +656,7 @@ fn test_all_52_abi_structs_and_c_canaries() {
         return;
     }
 
-    let existing = include_str!("c/test_layout_canaries.c");
+    let existing = include_str!("c/test_layout_canaries.c").replace("\r\n", "\n");
     assert_eq!(
         existing, c,
         "test_layout_canaries.c is out of date with Rust ABI struct layouts"

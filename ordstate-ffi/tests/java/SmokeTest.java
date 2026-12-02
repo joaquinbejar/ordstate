@@ -55,16 +55,16 @@ public final class SmokeTest {
                     lookup.find("ordstate_venue_free").orElseThrow(),
                     FunctionDescriptor.ofVoid(ValueLayout.ADDRESS));
 
-            // ordstate_config_t: 48 bytes (struct_size @ 0, max_orders @ 4, ...).
-            MemorySegment cfg = arena.allocate(48, 8);
-            cfg.set(ValueLayout.JAVA_INT, 0, 48); // struct_size
-            cfg.set(ValueLayout.JAVA_INT, 4, 8);  // max_orders
-            cfg.set(ValueLayout.JAVA_INT, 8, 32); // max_aliases
-            cfg.set(ValueLayout.JAVA_INT, 12, 4); // max_aliases_per_order
+            // ordstate_config_t: 52 bytes, align 4 (struct_size @ 0, ..., hash_seed @ 36).
+            MemorySegment cfg = arena.allocate(52, 4);
+            cfg.set(ValueLayout.JAVA_INT, 0, 52);  // struct_size
+            cfg.set(ValueLayout.JAVA_INT, 4, 8);   // max_orders
+            cfg.set(ValueLayout.JAVA_INT, 8, 32);  // max_aliases
+            cfg.set(ValueLayout.JAVA_INT, 12, 4);  // max_aliases_per_order
             cfg.set(ValueLayout.JAVA_INT, 16, 32); // max_ledger_entries
             cfg.set(ValueLayout.JAVA_INT, 20, 8);  // max_execs_per_order
             cfg.set(ValueLayout.JAVA_INT, 24, 32); // max_seen_reports
-            cfg.set(ValueLayout.JAVA_BYTE, 32, (byte) 0x42); // hash_seed[0]
+            cfg.set(ValueLayout.JAVA_BYTE, 36, (byte) 0x42); // hash_seed[0]
 
             MemorySegment handleOut = arena.allocate(ValueLayout.ADDRESS);
             int status = (int) venueCreate.invokeExact(cfg, handleOut, MemorySegment.NULL);
