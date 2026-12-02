@@ -12,6 +12,7 @@ rust-version = "1.85"
 license = "MIT"
 authors = ["Joaquin Bejar"]
 repository = "https://github.com/joaquinbejar/ordstate"
+readme = "README.md"
 keywords = ["trading", "fix", "order", "state-machine", "ffi"]
 categories = ["finance", "data-structures"]
 
