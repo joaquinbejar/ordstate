@@ -39,7 +39,170 @@ A deterministic, zero-allocation, embeddable order state machine written in Rust
 - **Multi-Language Trading Infrastructure**: Share one verified Rust state machine across Rust, C11, C++20, Go, and Java 22 services via a single static/shared library and flat C ABI.
 - **Deterministic Simulation & Replay**: Record canonical binary input logs and replay historical sessions offline to reproduce incidents or verify strategy behavior identically.
 
+### Scope & Non-Goals (v1)
+
+`ordstate` is deliberately focused on deterministic order lifecycle state and accounting. It does **not** include:
+
+- Matching engines, price-level L2/L3 order books, or market data ingestion.
+- Pre-trade risk engines, buying-power checks, or instrument tick/lot registries (handled by the host at the two-phase venue admission seam).
+- Order routing, FIX session/network framing, broker adapters, persistence/WAL storage, position keeping, P&L, or fees.
+- Contingent order orchestration (OCO, OTO, brackets — layered above `ordstate-core`) or native per-leg multi-leg transitions.
+- Async runtimes, threads, internal locks, wall clocks, or global mutable state.
+
+## Supported Orders
+
+An order in v1 is one combination of four independent choices: **4 order types × 5 times in force = 20 combinations**, on either side (`Buy` / `Sell`), for either a single instrument or a package combo (vertical spreads, iron condors, combo bags modeled as one order with signed or zero net price).
+
+![Supported Orders in ordstate v1](docs/images/order-types-and-states-1.png)
+
+### Order Types (`OrdType`)
+
+| Order Type | `limit_px` | `stop_px` | Behavior |
+|------------|------------|-----------|----------|
+| `Market` | Must be absent | Must be absent | Executes at market without a limit price. |
+| `Limit` | Required | Must be absent | Rests or executes at `limit_px` or better. |
+| `Stop` | Must be absent | Required | Fills are refused until the venue engine triggers the stop (`EngineTriggerStop`). |
+| `StopLimit` | Required | Required | Same trigger guard; `stop_px` cannot be replaced after the stop has triggered. |
+
+### Time in Force (`TimeInForce`)
+
+| Time in Force | `expire_at` | Who Ends the Order |
+|---------------|-------------|--------------------|
+| `Day` | Required (caller-supplied) | Timer (`VenueTimer`), then the venue engine confirms expiry (`EngineExpire`). |
+| `Gtc` | Optional | Cancel or fill. |
+| `Gtd` | Required | Timer (`VenueTimer`), then the venue engine confirms expiry (`EngineExpire`). |
+| `Ioc` | Optional | The matching engine: must cancel any unfilled remainder immediately. |
+| `Fok` | Optional | All-or-nothing: the library refuses to cancel or expire a partially filled `Fok` order. |
+
+Also fixed in v1: order quantity is strictly positive (`NonZeroQty`), and at most **one** cancel request and **one** replace request may be in flight per order at a time.
+
+## Domain Model & Fixed-Point Arithmetic
+
+### Identifiers
+
+| Type | Representation | Semantics & Scope |
+|------|----------------|-------------------|
+| `OrderKey` | `u64` packed (`slot_index: u32` + `generation: u32`, `0` invalid) | Stable internal handle for one logical order. Slot retires permanently if `generation == u32::MAX` on purge. |
+| `ExtId` | Inline `[u8; 64]` + `len: u8` (`len <= 64`) | Opaque fixed-capacity external identifier; never truncated. |
+| `ClOrdId` | Newtype over `ExtId` | Client order/request ID (FIX tag 11 / 41), unique within one registry's namespace. |
+| `VenueOrderId` | Newtype over `ExtId` | Venue-assigned order ID (FIX tag 37), lineage-tracked across non-atomic swaps. |
+| `ExecId` | Newtype over `ExtId` | Execution/report ID (FIX tag 17 / 19), compared by exact byte equality (never hash-only). |
+| `InstrumentId` | Newtype over `ExtId` | Opaque instrument or package combo identifier stored per order. |
+| `ObsBoundary` | `{ epoch: u64, seq: NonZeroU64 }` | Causal observation watermark; comparable iff `a.epoch == b.epoch`. |
+| `Timestamp` | `u64` (UTC nanoseconds) | Caller-supplied timestamp; `ordstate` never reads a clock or orders inputs by timestamp. |
+| `UserData` | `u64` | Opaque caller metadata per order (`0` default). |
+
+### Exact Fixed-Point Scales
+
+All prices and quantities use signed 64-bit integer mantissas (`i64`) with explicit base-10 scale `0..=12` (`MAX_SCALE = 12`), and accumulated notional uses `i128` (`RawNotional`, scale up to `24`):
+
+1. **Command term scales (`term_price_scale`, `term_qty_scale`)**: Supplied at order admission and immutable for the order's lifetime; local commands always validate against them.
+2. **Accepted broker term scales (`accepted_price_scale`, `accepted_qty_scale`)**: Equal to `term_*_scale` on `VenueRegistry`; on `ClientRegistry`, ordered broker facts (`OnRestated`, `OnReplaced`, `OnOrderSnapshot`) may widen them losslessly using all-or-nothing checked arithmetic.
+3. **Accounting scales (`acct_price_scale`, `acct_qty_scale`)**: Govern `cum_executed`, `cum_accounted`, `cum_adjustments`, `cum_reported`, `reported_leaves`, ledger entries, and `notional`.
+4. **Average price (`avg_px()`)**: Computed on demand from `notional / cum_executed` using integer symmetric half-even rounding (never stored pre-rounded). Any checked arithmetic overflow on the client preserves prior terms and surfaces `needs_reconciliation = true` + `Anomaly::NumericOverflow`.
+
+## State Model & `OrdStatus` Projection
+
+`ordstate` does **not** store a single mutable status enum. Instead, every order stores an **orthogonal product state** and derives the FIX 4.4 `OrdStatus` (tag 39) via a total, deterministic projection:
+
+| Component | Stored Fields | Meaning |
+|-----------|---------------|---------|
+| `ack` | `AckState { Unacknowledged, Acknowledged }` | Whether the venue has acknowledged the order. |
+| `closure` | `ClosureState { Open, Rejected, Canceled, Expired }`, `closure_source` | Non-fill closure state and provenance (`VenueFact` vs. `LocalInference`). |
+| `terms` | `instrument_id`, `side`, `ord_type`, `tif`, scales, `order_qty`, `limit_px`, `stop_px`, `expire_at`, `deadline_rev`, `is_triggered` | Active order parameters and timer revision. |
+| `accounting` | `cum_executed`, `cum_adjustments`, `cum_accounted`, `notional`, `cum_reported`, `reported_leaves`, `reported_avg_px` | Exact execution sum, downstream-accounted total, and causally ordered venue-reported view. |
+| `pending_cancel` | `Option<PendingCancel { req_cl_ord_id }>` | At most one in-flight cancel request. |
+| `pending_replace` | `Option<PendingReplace { req_cl_ord_id, new_* }>` | At most one in-flight replace request. |
+| `watermarks` | `needs_reconciliation`, `history_incomplete`, `unbounded_anchor`, `cutover`, independent execution/lifecycle/terms/snapshot watermarks | Reconciliation flags, freshness latch, and causal ordering watermarks. |
+| `aliases` | `active_cl_ord_id`, `active_venue_order_id`, bounded retired alias chain, `user_data` | Scoped identity lineage across cancel/replace chains. |
+
+### Total 9-Value `OrdStatus` Projection (First Match Wins)
+
+| Precedence | Product-State Condition | `OrdStatus` (FIX Tag 39) |
+|------------|-------------------------|--------------------------|
+| 1 | `closure == Rejected` | `Rejected` (`'8'`) |
+| 2 | `closure == Canceled` | `Canceled` (`'4'`) |
+| 3 | `closure == Expired` | `Expired` (`'C'`) |
+| 4 | `closure == Open && pending_cancel.is_some()` | `PendingCancel` (`'6'`) |
+| 5 | `closure == Open && pending_replace.is_some()` | `PendingReplace` (`'E'`) |
+| 6 | `closure == Open && effective_leaves == 0 && effective_cum > 0` | `Filled` (`'2'`) |
+| 7 | `closure == Open && effective_cum > 0` | `PartiallyFilled` (`'1'`) |
+| 8 | `closure == Open && ack == Acknowledged` | `New` (`'0'`) |
+| 9 | `closure == Open && ack == Unacknowledged` | `PendingNew` (`'A'`) |
+
+Transition dispatch operates strictly on the underlying product state, never on projected `OrdStatus`. See [docs/fix-deviations.md](docs/fix-deviations.md) for the verified FIX 4.4 Appendix D precedence rules and intentional refinements.
+
+### Perspective Invariants
+
+| Invariant | Venue (`VenueRegistry` — Authority) | Client (`ClientRegistry` — Convergent Mirror) |
+|-----------|-------------------------------------|-----------------------------------------------|
+| `cum_executed + leaves == order_qty` (when `Open`) | **Enforced** (`Err` on violation, including `EngineCorrect`) | **Observed** (`reported_leaves` stored as reported) |
+| `cum_executed <= order_qty` | **Enforced** (`Overfill` error on fill or correction) | **Observed** (applies + `Anomaly::Overfill`; `order_qty` untouched) |
+| `cum_executed` monotonicity | Monotonic except `EngineBust` / `EngineCorrect` | Monotonic except ledger-verified `OnTradeCancel` / `OnTradeCorrect` |
+| Terminal absorption | `Rejected` / `Canceled` / `Expired` reject fills and commands; `Filled` accepts busts/corrections only | `VenueFact` closures keep status while absorbing late fills; `LocalInference` closures are reversed by valid venue facts |
+| `ExecId` uniqueness | Strictly unique within seen-report horizon | Unique within seen-report table; guarded by freshness barrier when `history_incomplete` |
+| Alias bijection & pinning | Active + pending aliases pinned; every live index entry points to its owning order | Same |
+
+## State Transitions
+
+### Venue Perspective (The Authority)
+
+Admission on the venue is **two-phase**: remote client requests (`ClientNewOrder`, `ClientCancelRequest`, `ClientReplaceRequest`) stage orders or pending slots, and external engine decisions (`EngineAccept*`, `EngineReject*`, `EngineFill`, `EngineBust`, `EngineCorrect`, `EngineExpire`) commit or reject them.
+
+![Venue Order State Transitions](docs/images/order-types-and-states-2.png)
+
+Key reading notes:
+- **Working** groups `New` (`cum == 0`) and `PartiallyFilled` (`0 < cum < order_qty`).
+- A `ClientNewOrder` that fails structural validation emits an immediate `EmitExecReport(Rejected)` and allocates no order slot.
+- `EngineAcceptCancel` handles both requested (`Some(req_cl_ord_id)`) and unsolicited (`None`) cancels.
+- Fills require an acknowledged order (and a triggered stop for `Stop`/`StopLimit`). A full fill while a cancel or replace is in flight clears the pending slot and emits `EmitCancelReject(TooLateToCancel)`.
+- `EngineTriggerStop` and `VenueTimer` do not change `OrdStatus`: the first arms the stop, and the second emits `Notification::ExpiryDue` for the host engine to confirm via `EngineExpire`.
+- Terminal orders (`Filled`, `Rejected`, `Canceled`, `Expired`) remain queryable and eligible for post-trade busts/corrections until explicitly removed with `VenuePurge`.
+
+### Client Perspective (The Convergent Mirror)
+
+`ClientRegistry` uses the same nine `OrdStatus` values and product-state projection, but follows whatever the venue reports in arbitrary arrival order:
+
+| Situation | Client Behavior |
+|-----------|-----------------|
+| Fill arrives before acknowledgement | Applied immediately; order becomes `Acknowledged` (`PendingNew` → `PartiallyFilled` or `Filled`). |
+| Local send failure or immediate `OrderNotFound` | Closed as `Rejected` (`ClosureSource::LocalInference`); a later valid venue fact reopens it. |
+| Fill arrives after venue closed the order | Quantity is booked, status stays `Canceled` or `Expired`, emits `Anomaly::LateFillAfterClose`. |
+| Local expiry timer fires (`ClientTimer`) | Never sets `Expired` unilaterally; emits `Effect::QueryOrder` so the host queries the venue. |
+| Reported cumulative qty exceeds `order_qty` | Applied, emits `Anomaly::Overfill`. |
+| Venue reports status outside the 9 core states (`DoneForDay`, `Suspended`, `Stopped`, `Calculated`) | Quantities still apply, emits `Anomaly::UnsupportedStatus`. |
+| Authoritative snapshot arrives (`OnOrderSnapshot`) | Order converges to the snapshot subject to observation-boundary watermark and rollback guards. |
+| Report cannot be trusted or causally ordered | Not applied; flags `needs_reconciliation = true` and refuses local replaces until a snapshot clears it. |
+
+### FIX 4.4 `ExecType` (Tag 150) → Client Input Mapping
+
+| FIX 4.4 `ExecType` (Tag 150) | Target `ClientInput` |
+|------------------------------|----------------------|
+| `'0'` (`New`) | `OnAckNew` |
+| `'4'` (`Canceled`) | `OnCanceled` |
+| `'5'` (`Replaced`) | `OnReplaced` |
+| `'6'` (`PendingCancel`) / `'E'` (`PendingReplace`) / `'A'` (`PendingNew`) | Optional `OnOrderSnapshot { authoritative: false, .. }` |
+| `'8'` (`Rejected`) | `OnRejectNew` |
+| `'C'` (`Expired`) | `OnExpired` |
+| `'D'` (`Restated`) | `OnRestated` |
+| `'F'` (`Trade`) / FIX 4.2 `'1'`, `'2'` | `OnExecution` |
+| `'G'` (`TradeCorrect`) | `OnTradeCorrect` |
+| `'H'` (`TradeCancel`) | `OnTradeCancel` |
+| `'I'` (`OrderStatus`) | `OnOrderSnapshot` |
+| `'3'` (`DoneForDay`) / `'9'` (`Suspended`) | `OnOrderSnapshot` or `OnRestated` carrying `ReportedStatus` |
+| `35=9` (`OrderCancelReject`) | `OnCancelReject` |
+
 ## Workspace Architecture
+
+```text
+ordstate-cpp (header-only C++20 RAII wrapper; zero business logic)
+      │
+      ▼  #include "ordstate.h"
+ordstate-ffi (cdylib + staticlib; ONLY crate with unsafe; 64 C11 symbols)
+      │
+      ▼  Rust crate dependency
+ordstate-core (pure Rust; #![forbid(unsafe_code)]; no I/O, clocks, threads, async)
+```
 
 ```text
 ordstate/
@@ -52,13 +215,13 @@ ordstate/
 │   │   ├── client/         # ClientRegistry, 20 ClientInput variants, watermark reconciler
 │   │   └── replay/         # Canonical binary input codec + SHA-256 config_digest
 │   ├── benches/            # Criterion latency benchmarks + p50/p99 percentile suite
-│   └── tests/              # Transition tables, zero-alloc, property tests, trace replay harness
+│   └── tests/              # Transition tables, property tests, trace replay harness
 ├── ordstate-ffi/           # C11 FFI crate (64 exported symbols, panic-safe boundary)
 │   ├── include/ordstate.h  # cbindgen-generated C11 header
-│   └── tests/              # C11 (ASan/UBSan + layout canaries), Go (cgo -race), Java 22 (FFM)
+│   └── tests/              # C11 (ASan/UBSan + layout canaries), Go (cgo -race), Java 22 (FFM), zero-alloc
 ├── ordstate-cpp/           # Header-only C++20 RAII wrapper (include/ordstate.hpp)
 ├── fuzz/                   # 5 libFuzzer targets (venue, client, ABI, replay codec, differential)
-└── docs/                   # Generated transition tables, ABI spec, FIX 4.4 deviations
+└── docs/                   # Generated transition tables, ABI spec, FIX 4.4 deviations, diagrams
 ```
 
 ### Feature Flags (`ordstate-core`)
