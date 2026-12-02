@@ -222,7 +222,7 @@ int main() {
 
 Complete end-to-end smoke tests demonstrating registry creation, order submission, fills, and teardown are included in the repository:
 
-- **Go (`cgo`)**: [`ordstate-ffi/tests/go/ordstate_test.go`](ordstate-ffi/tests/go/ordstate_test.go) (`make go-test`)
+- **Go (`cgo`)**: [`ordstate-ffi/tests/go/smoke_test.go`](ordstate-ffi/tests/go/smoke_test.go) (`make go-test`)
 - **Java 22 (Panama FFM)**: [`ordstate-ffi/tests/java/SmokeTest.java`](ordstate-ffi/tests/java/SmokeTest.java)
 
 ## Performance Analysis
