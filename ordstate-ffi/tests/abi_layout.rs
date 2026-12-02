@@ -1,0 +1,974 @@
+//! Comprehensive C ABI layout canaries (all 52 concrete structs + all 34 output payload encodings).
+//!
+//! Run with `ORDSTATE_UPDATE_CANARIES=1` to regenerate `ordstate-ffi/tests/c/test_layout_canaries.c`.
+
+use core::mem::{align_of, offset_of, size_of};
+use std::fmt::Write as _;
+#[cfg(not(miri))]
+use std::path::PathBuf;
+
+use ordstate::*;
+use ordstate_core::prelude::*;
+
+macro_rules! struct_fields {
+    ($t:ty, [$($f:ident),* $(,)?]) => {
+        (
+            stringify!($t),
+            size_of::<$t>(),
+            align_of::<$t>(),
+            vec![$((stringify!($f), offset_of!($t, $f))),*],
+        )
+    };
+}
+
+type StructLayout = (&'static str, usize, usize, Vec<(&'static str, usize)>);
+
+fn all_52_abi_structs() -> Vec<StructLayout> {
+    vec![
+        struct_fields!(
+            ordstate_config_t,
+            [
+                struct_size,
+                max_orders,
+                max_aliases,
+                max_aliases_per_order,
+                max_ledger_entries,
+                max_execs_per_order,
+                max_seen_reports,
+                allow_venue_ledger_eviction,
+                emit_pending_cancel_report,
+                hash_seed
+            ]
+        ),
+        struct_fields!(ordstate_diag_t, [struct_size, code, msg_len, msg]),
+        struct_fields!(ordstate_qty_t, [mantissa, scale]),
+        struct_fields!(ordstate_opt_price_t, [mantissa, scale, is_some]),
+        struct_fields!(
+            ordstate_order_view_t,
+            [
+                struct_size,
+                order_key,
+                ord_status,
+                ack,
+                closure,
+                closure_source,
+                side,
+                ord_type,
+                tif,
+                is_triggered,
+                needs_reconciliation,
+                history_incomplete,
+                has_pending_cancel,
+                has_pending_replace,
+                term_price_scale,
+                term_qty_scale,
+                accepted_price_scale,
+                accepted_qty_scale,
+                acct_price_scale,
+                acct_qty_scale,
+                has_expire_at,
+                order_qty,
+                limit_px,
+                stop_px,
+                cum_executed,
+                cum_accounted,
+                cum_reported,
+                leaves_qty,
+                avg_px,
+                expire_at,
+                deadline_rev,
+                ledger_remaining_share,
+                seen_reports_remaining,
+                user_data
+            ]
+        ),
+        struct_fields!(ordstate_obs_boundary_t, [epoch, seq, is_some]),
+        struct_fields!(ordstate_opt_qty_t, [mantissa, scale, is_some]),
+        struct_fields!(
+            ordstate_order_snapshot_t,
+            [
+                struct_size,
+                obs_boundary,
+                side,
+                ord_type,
+                tif,
+                ack,
+                closure,
+                reported_status,
+                has_reported_status,
+                has_expire_at,
+                order_qty,
+                limit_px,
+                stop_px,
+                expire_at,
+                cum_qty,
+                leaves_qty,
+                avg_px
+            ]
+        ),
+        struct_fields!(
+            ordstate_output_t,
+            [
+                struct_size,
+                kind,
+                sub_kind,
+                ord_status,
+                exec_type,
+                order_key,
+                venue_code,
+                reason_code,
+                flags,
+                payload
+            ]
+        ),
+        struct_fields!(
+            ordstate_outcome_t,
+            [
+                struct_size,
+                kind,
+                reason,
+                order_key,
+                outputs_written,
+                outputs_required,
+                arena_written,
+                arena_required
+            ]
+        ),
+        struct_fields!(ordstate_bytes_t, [ptr, len]),
+        struct_fields!(
+            ordstate_client_send_new_t,
+            [
+                struct_size,
+                cl_ord_id,
+                instrument_id,
+                side,
+                ord_type,
+                tif,
+                term_price_scale,
+                term_qty_scale,
+                has_expire_at,
+                qty,
+                limit_px,
+                stop_px,
+                expire_at,
+                user_data,
+                ts
+            ]
+        ),
+        struct_fields!(ordstate_order_ref_t, [struct_size, kind, order_key, ext_id]),
+        struct_fields!(
+            ordstate_client_send_cancel_t,
+            [struct_size, req_cl_ord_id, target, ts]
+        ),
+        struct_fields!(
+            ordstate_client_send_replace_t,
+            [
+                struct_size,
+                req_cl_ord_id,
+                target,
+                new_qty,
+                new_limit_px,
+                new_stop_px,
+                new_expire_at,
+                has_new_expire_at,
+                ts
+            ]
+        ),
+        struct_fields!(
+            ordstate_client_send_failed_t,
+            [struct_size, req_cl_ord_id, reason, ts]
+        ),
+        struct_fields!(
+            ordstate_client_send_ambiguous_t,
+            [struct_size, req_cl_ord_id, ts]
+        ),
+        struct_fields!(
+            ordstate_client_not_found_t,
+            [
+                struct_size,
+                target,
+                req_cl_ord_id,
+                after_completed_send,
+                obs_boundary,
+                ts
+            ]
+        ),
+        struct_fields!(
+            ordstate_client_ack_new_t,
+            [
+                struct_size,
+                target,
+                cl_ord_id,
+                venue_order_id,
+                obs_boundary,
+                ts
+            ]
+        ),
+        struct_fields!(
+            ordstate_client_reject_new_t,
+            [
+                struct_size,
+                target,
+                cl_ord_id,
+                venue_order_id,
+                obs_boundary,
+                reason,
+                venue_code,
+                ts
+            ]
+        ),
+        struct_fields!(ordstate_price_t, [mantissa, scale]),
+        struct_fields!(
+            ordstate_client_exec_t,
+            [
+                struct_size,
+                target,
+                cl_ord_id,
+                venue_order_id,
+                obs_boundary,
+                exec_id,
+                last_qty,
+                last_px,
+                reported_cum,
+                reported_leaves,
+                reported_avg_px,
+                alias_segment,
+                reported_status,
+                has_reported_status,
+                freshness_proven,
+                ts
+            ]
+        ),
+        struct_fields!(
+            ordstate_client_canceled_t,
+            [
+                struct_size,
+                target,
+                cl_ord_id,
+                venue_order_id,
+                obs_boundary,
+                reported_cum,
+                reported_leaves,
+                reported_avg_px,
+                ts
+            ]
+        ),
+        struct_fields!(
+            ordstate_client_replaced_t,
+            [
+                struct_size,
+                target,
+                cl_ord_id,
+                venue_order_id,
+                obs_boundary,
+                req_cl_ord_id,
+                new_venue_order_id,
+                new_qty,
+                new_limit_px,
+                new_stop_px,
+                new_expire_at,
+                unsolicited,
+                has_new_expire_at,
+                resets_cum_baseline,
+                ts
+            ]
+        ),
+        struct_fields!(
+            ordstate_client_expired_t,
+            [
+                struct_size,
+                target,
+                cl_ord_id,
+                venue_order_id,
+                obs_boundary,
+                reported_cum,
+                ts
+            ]
+        ),
+        struct_fields!(
+            ordstate_client_cancel_reject_t,
+            [
+                struct_size,
+                target,
+                cl_ord_id,
+                venue_order_id,
+                obs_boundary,
+                req_cl_ord_id,
+                response_to,
+                reason,
+                reported_status,
+                has_reported_status,
+                venue_code,
+                ts
+            ]
+        ),
+        struct_fields!(
+            ordstate_client_restated_t,
+            [
+                struct_size,
+                target,
+                cl_ord_id,
+                venue_order_id,
+                obs_boundary,
+                new_qty,
+                new_limit_px,
+                new_stop_px,
+                restatement_reason,
+                reported_status,
+                has_reported_status,
+                ts
+            ]
+        ),
+        struct_fields!(
+            ordstate_client_trade_cancel_t,
+            [
+                struct_size,
+                target,
+                cl_ord_id,
+                venue_order_id,
+                obs_boundary,
+                exec_id,
+                exec_ref_id,
+                rev_num,
+                reported_cum,
+                reported_leaves,
+                has_rev_num,
+                reported_status,
+                has_reported_status,
+                freshness_proven,
+                predecessor_proven,
+                ts
+            ]
+        ),
+        struct_fields!(
+            ordstate_client_trade_correct_t,
+            [
+                struct_size,
+                target,
+                cl_ord_id,
+                venue_order_id,
+                obs_boundary,
+                exec_id,
+                exec_ref_id,
+                rev_num,
+                new_qty,
+                new_px,
+                reported_cum,
+                reported_leaves,
+                has_rev_num,
+                reported_status,
+                has_reported_status,
+                freshness_proven,
+                predecessor_proven,
+                ts
+            ]
+        ),
+        struct_fields!(
+            ordstate_client_snapshot_t,
+            [
+                struct_size,
+                target,
+                cl_ord_id,
+                venue_order_id,
+                snapshot,
+                resolved_cancel_req_id,
+                resolved_replace_req_id,
+                authoritative,
+                cutover_proven,
+                ts
+            ]
+        ),
+        struct_fields!(
+            ordstate_client_adopt_t,
+            [
+                struct_size,
+                cl_ord_id,
+                venue_order_id,
+                instrument_id,
+                snapshot,
+                user_data,
+                ts
+            ]
+        ),
+        struct_fields!(
+            ordstate_client_timer_t,
+            [struct_size, key, deadline_rev, now]
+        ),
+        struct_fields!(
+            ordstate_purge_t,
+            [struct_size, key, confirm_discard_history, ts]
+        ),
+        struct_fields!(ordstate_span_t, [offset, len]),
+        struct_fields!(
+            ordstate_venue_snapshot_out_t,
+            [
+                struct_size,
+                cl_ord_id,
+                venue_order_id,
+                instrument_id,
+                ack,
+                closure,
+                side,
+                ord_type,
+                tif,
+                is_triggered,
+                term_price_scale,
+                term_qty_scale,
+                order_qty,
+                limit_px,
+                stop_px,
+                cum_executed,
+                notional_lo,
+                notional_hi,
+                expire_at,
+                has_expire_at,
+                has_pending_replace_expire_at,
+                deadline_rev,
+                user_data,
+                pending_cancel_id,
+                pending_replace_id,
+                pending_replace_qty,
+                pending_replace_limit_px,
+                pending_replace_stop_px,
+                pending_replace_expire_at
+            ]
+        ),
+        struct_fields!(
+            ordstate_venue_client_new_t,
+            [
+                struct_size,
+                cl_ord_id,
+                report_exec_id,
+                instrument_id,
+                side,
+                ord_type,
+                tif,
+                term_price_scale,
+                term_qty_scale,
+                has_expire_at,
+                qty,
+                limit_px,
+                stop_px,
+                expire_at,
+                user_data,
+                ts
+            ]
+        ),
+        struct_fields!(
+            ordstate_venue_client_cancel_t,
+            [struct_size, cl_ord_id, orig_cl_ord_id, report_exec_id, ts]
+        ),
+        struct_fields!(
+            ordstate_venue_client_replace_t,
+            [
+                struct_size,
+                cl_ord_id,
+                orig_cl_ord_id,
+                report_exec_id,
+                new_qty,
+                new_limit_px,
+                new_stop_px,
+                new_expire_at,
+                has_new_expire_at,
+                ts
+            ]
+        ),
+        struct_fields!(
+            ordstate_venue_accept_new_t,
+            [struct_size, key, exec_id, venue_order_id, ts]
+        ),
+        struct_fields!(
+            ordstate_venue_reject_new_t,
+            [struct_size, key, exec_id, reason, venue_code, ts]
+        ),
+        struct_fields!(
+            ordstate_venue_accept_cancel_t,
+            [struct_size, key, exec_id, req_cl_ord_id, ts]
+        ),
+        struct_fields!(
+            ordstate_venue_reject_cancel_t,
+            [struct_size, key, req_cl_ord_id, reason, venue_code, ts]
+        ),
+        struct_fields!(
+            ordstate_venue_accept_replace_t,
+            [
+                struct_size,
+                key,
+                exec_id,
+                req_cl_ord_id,
+                new_venue_order_id,
+                ts
+            ]
+        ),
+        struct_fields!(
+            ordstate_venue_reject_replace_t,
+            [struct_size, key, req_cl_ord_id, reason, venue_code, ts]
+        ),
+        struct_fields!(
+            ordstate_venue_fill_t,
+            [struct_size, key, exec_id, last_qty, last_px, ts]
+        ),
+        struct_fields!(
+            ordstate_venue_bust_t,
+            [struct_size, key, exec_id, exec_ref_id, reopen, ts]
+        ),
+        struct_fields!(
+            ordstate_venue_correct_t,
+            [
+                struct_size,
+                key,
+                exec_id,
+                exec_ref_id,
+                new_qty,
+                new_px,
+                reopen,
+                ts
+            ]
+        ),
+        struct_fields!(ordstate_venue_trigger_stop_t, [struct_size, key, ts]),
+        struct_fields!(
+            ordstate_venue_expire_t,
+            [
+                struct_size,
+                key,
+                exec_id,
+                expected_deadline_rev,
+                has_expected_deadline_rev,
+                ts
+            ]
+        ),
+        struct_fields!(
+            ordstate_venue_timer_t,
+            [struct_size, key, deadline_rev, now]
+        ),
+        struct_fields!(
+            ordstate_venue_snapshot_t,
+            [
+                struct_size,
+                cl_ord_id,
+                venue_order_id,
+                instrument_id,
+                ack,
+                closure,
+                side,
+                ord_type,
+                tif,
+                is_triggered,
+                term_price_scale,
+                term_qty_scale,
+                order_qty,
+                limit_px,
+                stop_px,
+                cum_executed,
+                notional_lo,
+                notional_hi,
+                expire_at,
+                has_expire_at,
+                has_pending_replace_expire_at,
+                deadline_rev,
+                user_data,
+                pending_cancel_id,
+                pending_replace_id,
+                pending_replace_qty,
+                pending_replace_limit_px,
+                pending_replace_stop_px,
+                pending_replace_expire_at
+            ]
+        ),
+        struct_fields!(ordstate_venue_import_t, [struct_size, snapshot, ts]),
+    ]
+}
+
+#[test]
+fn test_all_52_abi_structs_and_c_canaries() {
+    let structs = all_52_abi_structs();
+    assert_eq!(structs.len(), 52, "must cover all 52 concrete ABI structs");
+    let total_fields: usize = structs.iter().map(|(_, _, _, f)| f.len()).sum();
+    assert_eq!(
+        total_fields, 448,
+        "must cover all 448 non-padding ABI fields"
+    );
+
+    // Verify 64-bit target and key fixed layout guarantees on Rust side.
+    assert_eq!(size_of::<usize>(), 8);
+    assert_eq!(size_of::<ordstate_output_t>(), 128);
+    assert_eq!(align_of::<ordstate_output_t>(), 8);
+    assert_eq!(offset_of!(ordstate_output_t, payload), 24);
+
+    let mut c = String::new();
+    writeln!(
+        c,
+        "/* Auto-generated C11 ABI layout canaries for all 52 concrete structs (448 fields). */"
+    )
+    .unwrap();
+    writeln!(
+        c,
+        "/* Verified against Rust layout by `ordstate-ffi/tests/abi_layout.rs`. */"
+    )
+    .unwrap();
+    writeln!(c, "#include <stdalign.h>").unwrap();
+    writeln!(c, "#include <stddef.h>").unwrap();
+    writeln!(c, "#include <stdint.h>").unwrap();
+    writeln!(c, "#include \"ordstate.h\"").unwrap();
+    writeln!(c).unwrap();
+    writeln!(
+        c,
+        "_Static_assert(sizeof(void *) == 8, \"64-bit target required\");"
+    )
+    .unwrap();
+    writeln!(
+        c,
+        "_Static_assert(sizeof(size_t) == 8, \"64-bit size_t required\");"
+    )
+    .unwrap();
+    writeln!(c).unwrap();
+
+    for (name, sz, al, fields) in &structs {
+        writeln!(
+            c,
+            "_Static_assert(sizeof({name}) == {sz}, \"sizeof({name}) == {sz}\");"
+        )
+        .unwrap();
+        writeln!(
+            c,
+            "_Static_assert(_Alignof({name}) == {al}, \"alignof({name}) == {al}\");"
+        )
+        .unwrap();
+        for (fname, off) in fields {
+            writeln!(
+                c,
+                "_Static_assert(offsetof({name}, {fname}) == {off}, \"offsetof({name}, {fname}) == {off}\");"
+            )
+            .unwrap();
+        }
+    }
+
+    writeln!(c).unwrap();
+    writeln!(c, "int main(void) {{ return 0; }}").unwrap();
+
+    #[cfg(not(miri))]
+    if std::env::var("ORDSTATE_UPDATE_CANARIES").as_deref() == Ok("1") {
+        let canary_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests")
+            .join("c")
+            .join("test_layout_canaries.c");
+        std::fs::write(&canary_path, &c).expect("write test_layout_canaries.c");
+        return;
+    }
+
+    let existing = include_str!("c/test_layout_canaries.c");
+    assert_eq!(
+        existing, c,
+        "test_layout_canaries.c is out of date with Rust ABI struct layouts"
+    );
+}
+
+#[test]
+fn test_all_34_output_payload_encodings() {
+    let key = OrderKey::from_raw(0x0001_0000_0000_0007).expect("key");
+    let cl = ClOrdId::try_new(b"CL1").expect("cl");
+    let cl2 = ClOrdId::try_new(b"CL0").expect("cl2");
+    let vid = VenueOrderId::try_new(b"V1").expect("vid");
+    let eid = ExecId::try_new(b"E1").expect("eid");
+    let eid2 = ExecId::try_new(b"E0").expect("eid2");
+    let inst = InstrumentId::try_new(b"AAPL").expect("inst");
+    let qty = Qty::try_new(10, 0).expect("qty");
+    let px = Price::try_new(10_000, 2).expect("px");
+    let ts = Timestamp(123_456);
+    let drev = DeadlineRev::new(3);
+
+    let venue_outputs: Vec<(VenueOutput, u8)> = vec![
+        (
+            VenueOutput::EmitExecReport {
+                order_key: Some(key),
+                ord_status: OrdStatus::PartiallyFilled,
+                exec_type: ExecType::Trade,
+                venue_code: 42,
+                ord_rej_reason: Some(OrdRejReason::Other),
+                last_qty: qty,
+                last_px: px,
+                cum_qty: qty,
+                leaves_qty: Qty::ZERO,
+                avg_px: Some(px),
+                exec_id: eid,
+                exec_ref_id: Some(eid2),
+                cl_ord_id: cl,
+                orig_cl_ord_id: Some(cl2),
+                venue_order_id: Some(vid),
+            },
+            ORDSTATE_OUTPUT_KIND_EFFECT,
+        ),
+        (
+            VenueOutput::EmitCancelReject {
+                order_key: Some(key),
+                ord_status: OrdStatus::New,
+                venue_code: 7,
+                cl_ord_id: cl,
+                orig_cl_ord_id: cl2,
+                venue_order_id: Some(vid),
+                response_to: CxlRejResponseTo::Cancel,
+                cxl_rej_reason: CxlRejReason::TooLateToCancel,
+            },
+            ORDSTATE_OUTPUT_KIND_EFFECT,
+        ),
+        (
+            VenueOutput::ScheduleTimer {
+                order_key: key,
+                deadline_rev: drev,
+                expire_at: ts,
+            },
+            ORDSTATE_OUTPUT_KIND_EFFECT,
+        ),
+        (
+            VenueOutput::CancelTimer {
+                order_key: key,
+                deadline_rev: drev,
+            },
+            ORDSTATE_OUTPUT_KIND_EFFECT,
+        ),
+        (
+            VenueOutput::OrderStaged { order_key: key },
+            ORDSTATE_OUTPUT_KIND_NOTIFICATION,
+        ),
+        (
+            VenueOutput::RequestStaged {
+                order_key: key,
+                req_cl_ord_id: cl,
+                req_kind: RequestKind::Replace,
+            },
+            ORDSTATE_OUTPUT_KIND_NOTIFICATION,
+        ),
+        (
+            VenueOutput::StopTriggered { order_key: key },
+            ORDSTATE_OUTPUT_KIND_NOTIFICATION,
+        ),
+        (
+            VenueOutput::ExpiryDue {
+                order_key: key,
+                deadline_rev: drev,
+            },
+            ORDSTATE_OUTPUT_KIND_NOTIFICATION,
+        ),
+        (
+            VenueOutput::OrderImported { order_key: key },
+            ORDSTATE_OUTPUT_KIND_NOTIFICATION,
+        ),
+        (
+            VenueOutput::OrderPurged { order_key: key },
+            ORDSTATE_OUTPUT_KIND_NOTIFICATION,
+        ),
+    ];
+    assert_eq!(venue_outputs.len(), 10);
+
+    for (out, expected_kind) in venue_outputs {
+        let mut arena = [0u8; 1024];
+        let mut writer = ArenaWriter::new(&mut arena);
+        let encoded = encode_venue_output(&out, &mut writer).expect("encode venue");
+        assert_eq!(encoded.struct_size, 128);
+        assert_eq!(encoded.kind, expected_kind);
+        assert_eq!(encoded.order_key, key.to_raw());
+        assert_eq!(writer.written(), out.arena_bytes());
+    }
+
+    let client_outputs: Vec<(ClientOutput, u8)> = vec![
+        (
+            ClientOutput::SendNewOrder {
+                order_key: key,
+                cl_ord_id: cl,
+                instrument_id: inst,
+                side: Side::Buy,
+                ord_type: OrdType::Limit,
+                tif: TimeInForce::Day,
+                term_price_scale: 2,
+                term_qty_scale: 0,
+                qty,
+                limit_px: Some(px),
+                stop_px: None,
+                expire_at: Some(ts),
+            },
+            ORDSTATE_OUTPUT_KIND_EFFECT,
+        ),
+        (
+            ClientOutput::SendCancelRequest {
+                order_key: key,
+                req_cl_ord_id: cl,
+                orig_cl_ord_id: cl2,
+                venue_order_id: Some(vid),
+            },
+            ORDSTATE_OUTPUT_KIND_EFFECT,
+        ),
+        (
+            ClientOutput::SendReplaceRequest {
+                order_key: key,
+                req_cl_ord_id: cl,
+                orig_cl_ord_id: cl2,
+                venue_order_id: Some(vid),
+                term_price_scale: 2,
+                term_qty_scale: 0,
+                new_qty: qty,
+                new_limit_px: Some(px),
+                new_stop_px: None,
+                new_expire_at: Some(ts),
+            },
+            ORDSTATE_OUTPUT_KIND_EFFECT,
+        ),
+        (
+            ClientOutput::ScheduleTimer {
+                order_key: key,
+                deadline_rev: drev,
+                expire_at: ts,
+            },
+            ORDSTATE_OUTPUT_KIND_EFFECT,
+        ),
+        (
+            ClientOutput::CancelTimer {
+                order_key: key,
+                deadline_rev: drev,
+            },
+            ORDSTATE_OUTPUT_KIND_EFFECT,
+        ),
+        (
+            ClientOutput::QueryOrder {
+                order_key: key,
+                reason: QueryReason::AmbiguousDelivery,
+            },
+            ORDSTATE_OUTPUT_KIND_EFFECT,
+        ),
+        (
+            ClientOutput::OrderAcked {
+                order_key: key,
+                venue_order_id: Some(vid),
+            },
+            ORDSTATE_OUTPUT_KIND_NOTIFICATION,
+        ),
+        (
+            ClientOutput::ExecutionApplied {
+                order_key: key,
+                exec_id: eid,
+                qty,
+                px,
+            },
+            ORDSTATE_OUTPUT_KIND_NOTIFICATION,
+        ),
+        (
+            ClientOutput::ExecutionBusted {
+                order_key: key,
+                exec_id: eid,
+                exec_ref_id: eid2,
+            },
+            ORDSTATE_OUTPUT_KIND_NOTIFICATION,
+        ),
+        (
+            ClientOutput::ExecutionCorrected {
+                order_key: key,
+                exec_id: eid,
+                exec_ref_id: eid2,
+                new_qty: qty,
+                new_px: px,
+            },
+            ORDSTATE_OUTPUT_KIND_NOTIFICATION,
+        ),
+        (
+            ClientOutput::LevelAdjusted {
+                order_key: key,
+                delta_qty: -5,
+                qty_scale: 0,
+                reported_avg_px: Some(px),
+            },
+            ORDSTATE_OUTPUT_KIND_NOTIFICATION,
+        ),
+        (
+            ClientOutput::TermsConverged {
+                order_key: key,
+                order_qty: qty,
+                limit_px: Some(px),
+                stop_px: None,
+                expire_at: Some(ts),
+            },
+            ORDSTATE_OUTPUT_KIND_NOTIFICATION,
+        ),
+        (
+            ClientOutput::LocalClosureReversed { order_key: key },
+            ORDSTATE_OUTPUT_KIND_NOTIFICATION,
+        ),
+        (
+            ClientOutput::OrderClosed {
+                order_key: key,
+                closure: ClosureState::Canceled,
+                closure_source: ClosureSource::VenueFact,
+            },
+            ORDSTATE_OUTPUT_KIND_NOTIFICATION,
+        ),
+        (
+            ClientOutput::OrderAdopted { order_key: key },
+            ORDSTATE_OUTPUT_KIND_NOTIFICATION,
+        ),
+        (
+            ClientOutput::OrderPurged { order_key: key },
+            ORDSTATE_OUTPUT_KIND_NOTIFICATION,
+        ),
+        (
+            ClientOutput::Overfill {
+                order_key: key,
+                cum_qty: qty,
+                order_qty: qty,
+            },
+            ORDSTATE_OUTPUT_KIND_ANOMALY,
+        ),
+        (
+            ClientOutput::Gap {
+                order_key: key,
+                missing_qty: qty,
+            },
+            ORDSTATE_OUTPUT_KIND_ANOMALY,
+        ),
+        (
+            ClientOutput::UnsupportedStatus {
+                order_key: key,
+                fix_byte: b'6',
+            },
+            ORDSTATE_OUTPUT_KIND_ANOMALY,
+        ),
+        (
+            ClientOutput::NumericOverflow { order_key: key },
+            ORDSTATE_OUTPUT_KIND_ANOMALY,
+        ),
+        (
+            ClientOutput::ReconciliationRequired {
+                order_key: key,
+                reason: ReconcileReason::PostAckReject,
+            },
+            ORDSTATE_OUTPUT_KIND_ANOMALY,
+        ),
+        (
+            ClientOutput::LateFillAfterClose {
+                order_key: key,
+                exec_id: eid,
+            },
+            ORDSTATE_OUTPUT_KIND_ANOMALY,
+        ),
+        (
+            ClientOutput::AliasCapacityExceeded { order_key: key },
+            ORDSTATE_OUTPUT_KIND_ANOMALY,
+        ),
+        (
+            ClientOutput::AliasCollision {
+                order_key: key,
+                colliding_order_key: key,
+                colliding_id: ExtId::try_from_bytes(b"CL1").expect("ext"),
+            },
+            ORDSTATE_OUTPUT_KIND_ANOMALY,
+        ),
+    ];
+    assert_eq!(client_outputs.len(), 24);
+
+    for (out, expected_kind) in client_outputs {
+        let mut arena = [0u8; 1024];
+        let mut writer = ArenaWriter::new(&mut arena);
+        let encoded = encode_client_output(&out, &mut writer).expect("encode client");
+        assert_eq!(encoded.struct_size, 128);
+        assert_eq!(encoded.kind, expected_kind);
+        assert_eq!(encoded.order_key, key.to_raw());
+        assert_eq!(writer.written(), out.arena_bytes());
+    }
+}

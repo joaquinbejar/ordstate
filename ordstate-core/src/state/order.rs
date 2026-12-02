@@ -1,0 +1,524 @@
+//! Orthogonal product state (`OrderState`), read-only `OrderView`, and total
+//! 9-value `OrdStatus` projection.
+
+use crate::error::MathError;
+use crate::types::enums::{
+    AckState, ClosureSource, ClosureState, OrdStatus, OrdType, Side, TimeInForce,
+};
+use crate::types::fixed::{Price, Qty, RawNotional, RawPrice, RawQty, avg_px_half_even, pow10_i64};
+use crate::types::ids::{ClOrdId, InstrumentId, ObsBoundary, OrderKey, UserData, VenueOrderId};
+use crate::types::time::{DeadlineRev, Timestamp};
+
+/// In-flight cancel request (at most 1 per order in v1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct PendingCancel {
+    /// Request `ClOrdId` (FIX tag 11) of the pending cancel.
+    pub req_cl_ord_id: ClOrdId,
+}
+
+/// In-flight cancel/replace request (at most 1 per order in v1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct PendingReplace {
+    /// Request `ClOrdId` (FIX tag 11) of the pending replace.
+    pub req_cl_ord_id: ClOrdId,
+    /// Requested order quantity at the order's immutable `term_qty_scale`.
+    pub new_qty: RawQty,
+    /// Requested limit price at the order's immutable `term_price_scale`.
+    pub new_limit_px: Option<RawPrice>,
+    /// Requested stop price at the order's immutable `term_price_scale`.
+    pub new_stop_px: Option<RawPrice>,
+    /// Requested expiration timestamp.
+    pub new_expire_at: Option<Timestamp>,
+}
+
+/// Orthogonal internal order state shared by venue and client registries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OrderState {
+    // --- Lifecycle ---
+    /// Venue acknowledgement state.
+    pub ack: AckState,
+    /// Non-fill closure state.
+    pub closure: ClosureState,
+    /// Provenance of a non-fill closure (`None` when `closure == Open`).
+    pub closure_source: Option<ClosureSource>,
+
+    // --- Terms ---
+    /// Opaque instrument or package identifier (65 bytes inline).
+    pub instrument_id: InstrumentId,
+    /// Order side.
+    pub side: Side,
+    /// Order type.
+    pub ord_type: OrdType,
+    /// Time in force.
+    pub tif: TimeInForce,
+    /// Immutable command price scale fixed at admission (`0..=12`).
+    pub term_price_scale: u8,
+    /// Immutable command quantity scale fixed at admission (`0..=12`).
+    pub term_qty_scale: u8,
+    /// Accepted broker-reported price scale (`>= term_price_scale`).
+    pub accepted_price_scale: u8,
+    /// Accepted broker-reported quantity scale (`>= term_qty_scale`).
+    pub accepted_qty_scale: u8,
+    /// Active order quantity at `accepted_qty_scale`.
+    pub order_qty: RawQty,
+    /// Active limit price at `accepted_price_scale`.
+    pub limit_px: Option<RawPrice>,
+    /// Active stop price at `accepted_price_scale`.
+    pub stop_px: Option<RawPrice>,
+    /// Optional expiration timestamp (required for `Day` and `Gtd`).
+    pub expire_at: Option<Timestamp>,
+    /// Monotonic timer deadline revision (`1` when armed).
+    pub deadline_rev: DeadlineRev,
+    /// Whether a `Stop` or `StopLimit` order has been triggered.
+    pub is_triggered: bool,
+
+    // --- Accounting ---
+    /// Accounting price scale (`>= term_price_scale`).
+    pub acct_price_scale: u8,
+    /// Accounting quantity scale (`>= term_qty_scale`).
+    pub acct_qty_scale: u8,
+    /// Exact sum of active (non-busted) ledger executions at `acct_qty_scale`.
+    pub cum_executed: RawQty,
+    /// Signed net adjustment applied by authoritative snapshots at `acct_qty_scale`.
+    pub cum_adjustments: i64,
+    /// Downstream-accounted cumulative quantity (`cum_executed + cum_adjustments`) at `acct_qty_scale`.
+    pub cum_accounted: RawQty,
+    /// Exact sum of active `qty * px` at `acct_price_scale + acct_qty_scale`.
+    pub notional: RawNotional,
+    /// Latest causally ordered venue-reported cumulative quantity at `acct_qty_scale`.
+    pub cum_reported: RawQty,
+    /// Latest causally ordered venue-reported leaves quantity at `acct_qty_scale`.
+    pub reported_leaves: Option<RawQty>,
+    /// Latest venue-reported average fill price (used when `cum_adjustments != 0`).
+    pub reported_avg_px: Option<Price>,
+
+    // --- Pending requests ---
+    /// In-flight cancel slot (at most 1).
+    pub pending_cancel: Option<PendingCancel>,
+    /// In-flight replace slot (at most 1).
+    pub pending_replace: Option<PendingReplace>,
+
+    // --- Watermarks & reconciliation ---
+    /// Whether the order requires out-of-band reconciliation.
+    pub needs_reconciliation: bool,
+    /// Latched `true` after an authoritative snapshot, adoption, import, or ledger eviction.
+    pub history_incomplete: bool,
+    /// Latched `true` when a boundaryless authoritative anchor occurred since last bounded cutover.
+    pub unbounded_anchor: bool,
+    /// Authoritative snapshot inclusion boundary.
+    pub cutover: Option<ObsBoundary>,
+    /// Watermark of the latest applied execution or correction.
+    pub last_exec_boundary: Option<ObsBoundary>,
+    /// Watermark of the latest lifecycle/cumulative observation.
+    pub last_lifecycle_boundary: Option<ObsBoundary>,
+    /// Watermark of the latest order terms update.
+    pub last_terms_boundary: Option<ObsBoundary>,
+    /// Watermark of the latest snapshot.
+    pub last_snapshot_boundary: Option<ObsBoundary>,
+
+    // --- Identity & caller metadata ---
+    /// Currently active `ClOrdId`.
+    pub active_cl_ord_id: ClOrdId,
+    /// Currently active `VenueOrderId` (if assigned).
+    pub active_venue_order_id: Option<VenueOrderId>,
+    /// Cumulative quantity baseline for brokers that reset `CumQty` on replace.
+    pub cum_baseline: RawQty,
+    /// Opaque caller metadata.
+    pub user_data: UserData,
+}
+
+impl OrderState {
+    /// Computes the order's effective cumulative and leaves quantities on the **venue** side.
+    #[inline]
+    #[must_use]
+    pub fn venue_effective_quantities(&self) -> (RawQty, RawQty) {
+        let cum = self.cum_executed;
+        let leaves = if self.closure.is_closed() {
+            RawQty::ZERO
+        } else {
+            self.order_qty.checked_sub(cum).unwrap_or(RawQty::ZERO)
+        };
+        (cum, leaves)
+    }
+
+    /// Computes the order's effective cumulative and leaves quantities on the **client** side.
+    ///
+    /// Quantities are returned at `acct_qty_scale`.
+    #[inline]
+    #[must_use]
+    pub fn client_effective_quantities(&self) -> (RawQty, RawQty) {
+        let effective_cum = if self.history_incomplete {
+            self.cum_accounted
+        } else if self.cum_executed >= self.cum_reported {
+            self.cum_executed
+        } else {
+            self.cum_reported
+        };
+
+        let effective_leaves = if self.closure.is_closed() {
+            RawQty::ZERO
+        } else if let Some(rep_leaves) = self.reported_leaves {
+            rep_leaves
+        } else {
+            let order_qty_at_acct = self.order_qty_at_acct_scale().unwrap_or(self.order_qty);
+            if order_qty_at_acct > effective_cum {
+                order_qty_at_acct
+                    .checked_sub(effective_cum)
+                    .unwrap_or(RawQty::ZERO)
+            } else {
+                RawQty::ZERO
+            }
+        };
+
+        (effective_cum, effective_leaves)
+    }
+
+    /// Returns `order_qty` scaled to `acct_qty_scale` if `acct_qty_scale >= accepted_qty_scale`,
+    /// or `None` on overflow or if `accepted_qty_scale > acct_qty_scale`.
+    #[inline]
+    #[must_use]
+    pub fn order_qty_at_acct_scale(&self) -> Option<RawQty> {
+        if self.acct_qty_scale >= self.accepted_qty_scale {
+            let delta = self.acct_qty_scale - self.accepted_qty_scale;
+            let factor = pow10_i64(delta).ok()?;
+            self.order_qty.get().checked_mul(factor).map(RawQty)
+        } else {
+            // Compare at accepted_qty_scale if accepted is finer than acct.
+            None
+        }
+    }
+
+    /// Projects the 9-value [`OrdStatus`] for a **venue** order.
+    #[inline]
+    #[must_use]
+    pub fn project_venue_ord_status(&self) -> OrdStatus {
+        let (cum, leaves) = self.venue_effective_quantities();
+        project_ord_status(
+            self.ack,
+            self.closure,
+            self.pending_cancel.is_some(),
+            self.pending_replace.is_some(),
+            cum,
+            leaves,
+        )
+    }
+
+    /// Projects the 9-value [`OrdStatus`] for a **client** order.
+    #[inline]
+    #[must_use]
+    pub fn project_client_ord_status(&self) -> OrdStatus {
+        let (cum, leaves) = self.client_effective_quantities();
+        project_ord_status(
+            self.ack,
+            self.closure,
+            self.pending_cancel.is_some(),
+            self.pending_replace.is_some(),
+            cum,
+            leaves,
+        )
+    }
+
+    /// Computes the average fill price on demand.
+    ///
+    /// - When `cum_adjustments == 0` and `cum_executed > 0`: exact `notional / cum_executed`
+    ///   with integer symmetric half-even rounding.
+    /// - When `cum_adjustments != 0`: returns `reported_avg_px` if still valid, else `None`.
+    ///
+    /// # Errors
+    /// Returns [`MathError`] if half-even division overflows `i64`.
+    #[inline]
+    pub fn avg_px(&self) -> Result<Option<Price>, MathError> {
+        if self.cum_adjustments == 0 {
+            avg_px_half_even(self.notional, self.cum_executed, self.acct_price_scale)
+        } else {
+            Ok(self.reported_avg_px)
+        }
+    }
+
+    /// Returns `true` if the venue order is in a purgeable terminal state
+    /// (`Closed`, or `Open` with `cum_executed == order_qty` and no pending slots).
+    #[inline]
+    #[must_use]
+    pub fn is_venue_terminal(&self) -> bool {
+        self.closure.is_closed()
+            || (self.cum_executed == self.order_qty
+                && self.pending_cancel.is_none()
+                && self.pending_replace.is_none())
+    }
+
+    /// Returns `true` if the client order is in a purgeable terminal state
+    /// (`Closed`, or `Filled` with no pending slots).
+    #[inline]
+    #[must_use]
+    pub fn is_client_terminal(&self) -> bool {
+        if self.closure.is_closed() {
+            return true;
+        }
+        let (cum, leaves) = self.client_effective_quantities();
+        leaves.get() == 0
+            && cum.get() > 0
+            && self.pending_cancel.is_none()
+            && self.pending_replace.is_none()
+    }
+
+    /// Builds a read-only [`OrderView`] for a venue order.
+    #[inline]
+    #[must_use]
+    pub fn to_venue_view(
+        &self,
+        order_key: OrderKey,
+        ledger_remaining_share: u32,
+        seen_reports_remaining: u32,
+    ) -> OrderView {
+        let (_, leaves) = self.venue_effective_quantities();
+        self.build_view(
+            order_key,
+            self.project_venue_ord_status(),
+            leaves,
+            ledger_remaining_share,
+            seen_reports_remaining,
+        )
+    }
+
+    /// Builds a read-only [`OrderView`] for a client order.
+    #[inline]
+    #[must_use]
+    pub fn to_client_view(
+        &self,
+        order_key: OrderKey,
+        ledger_remaining_share: u32,
+        seen_reports_remaining: u32,
+    ) -> OrderView {
+        let (_, leaves) = self.client_effective_quantities();
+        self.build_view(
+            order_key,
+            self.project_client_ord_status(),
+            leaves,
+            ledger_remaining_share,
+            seen_reports_remaining,
+        )
+    }
+
+    fn build_view(
+        &self,
+        order_key: OrderKey,
+        ord_status: OrdStatus,
+        leaves_qty: RawQty,
+        ledger_remaining_share: u32,
+        seen_reports_remaining: u32,
+    ) -> OrderView {
+        let order_qty =
+            Qty::try_new(self.order_qty.get(), self.accepted_qty_scale).unwrap_or(Qty::ZERO);
+        let limit_px = self
+            .limit_px
+            .and_then(|p| Price::try_new(p.get(), self.accepted_price_scale).ok());
+        let stop_px = self
+            .stop_px
+            .and_then(|p| Price::try_new(p.get(), self.accepted_price_scale).ok());
+        let cum_executed =
+            Qty::try_new(self.cum_executed.get(), self.acct_qty_scale).unwrap_or(Qty::ZERO);
+        let cum_accounted =
+            Qty::try_new(self.cum_accounted.get(), self.acct_qty_scale).unwrap_or(Qty::ZERO);
+        let cum_reported =
+            Qty::try_new(self.cum_reported.get(), self.acct_qty_scale).unwrap_or(Qty::ZERO);
+        let leaves = Qty::try_new(leaves_qty.get(), self.acct_qty_scale).unwrap_or(Qty::ZERO);
+        let avg_px = self.avg_px().ok().flatten();
+
+        OrderView {
+            order_key,
+            ord_status,
+            ack: self.ack,
+            closure: self.closure,
+            closure_source: self.closure_source,
+            side: self.side,
+            ord_type: self.ord_type,
+            tif: self.tif,
+            is_triggered: self.is_triggered,
+            needs_reconciliation: self.needs_reconciliation,
+            history_incomplete: self.history_incomplete,
+            has_pending_cancel: self.pending_cancel.is_some(),
+            has_pending_replace: self.pending_replace.is_some(),
+            term_price_scale: self.term_price_scale,
+            term_qty_scale: self.term_qty_scale,
+            accepted_price_scale: self.accepted_price_scale,
+            accepted_qty_scale: self.accepted_qty_scale,
+            acct_price_scale: self.acct_price_scale,
+            acct_qty_scale: self.acct_qty_scale,
+            order_qty,
+            limit_px,
+            stop_px,
+            cum_executed,
+            cum_accounted,
+            cum_reported,
+            leaves_qty: leaves,
+            avg_px,
+            expire_at: self.expire_at,
+            deadline_rev: self.deadline_rev,
+            user_data: self.user_data,
+            ledger_remaining_share,
+            seen_reports_remaining,
+        }
+    }
+}
+
+/// Read-only snapshot view of an order returned by registry queries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OrderView {
+    /// Internal order handle.
+    pub order_key: OrderKey,
+    /// Projected 9-value FIX `OrdStatus`.
+    pub ord_status: OrdStatus,
+    /// Venue acknowledgement state.
+    pub ack: AckState,
+    /// Non-fill closure state.
+    pub closure: ClosureState,
+    /// Closure provenance (`None` when `Open`).
+    pub closure_source: Option<ClosureSource>,
+    /// Order side.
+    pub side: Side,
+    /// Order type.
+    pub ord_type: OrdType,
+    /// Time in force.
+    pub tif: TimeInForce,
+    /// Whether a stop order has triggered.
+    pub is_triggered: bool,
+    /// Whether reconciliation is currently required.
+    pub needs_reconciliation: bool,
+    /// Whether execution history is incomplete.
+    pub history_incomplete: bool,
+    /// Whether a cancel request is currently pending.
+    pub has_pending_cancel: bool,
+    /// Whether a replace request is currently pending.
+    pub has_pending_replace: bool,
+    /// Immutable command price scale.
+    pub term_price_scale: u8,
+    /// Immutable command quantity scale.
+    pub term_qty_scale: u8,
+    /// Accepted broker term price scale.
+    pub accepted_price_scale: u8,
+    /// Accepted broker term quantity scale.
+    pub accepted_qty_scale: u8,
+    /// Accounting price scale.
+    pub acct_price_scale: u8,
+    /// Accounting quantity scale.
+    pub acct_qty_scale: u8,
+    /// Active order quantity.
+    pub order_qty: Qty,
+    /// Active limit price.
+    pub limit_px: Option<Price>,
+    /// Active stop price.
+    pub stop_px: Option<Price>,
+    /// Sum of active ledger executions.
+    pub cum_executed: Qty,
+    /// Downstream-accounted cumulative quantity.
+    pub cum_accounted: Qty,
+    /// Latest causally ordered venue-reported cumulative quantity.
+    pub cum_reported: Qty,
+    /// Effective leaves quantity.
+    pub leaves_qty: Qty,
+    /// Average fill price (computed on demand via half-even rounding or `reported_avg_px`).
+    pub avg_px: Option<Price>,
+    /// Optional expiration timestamp.
+    pub expire_at: Option<Timestamp>,
+    /// Current timer deadline revision.
+    pub deadline_rev: DeadlineRev,
+    /// Opaque caller metadata.
+    pub user_data: UserData,
+    /// Remaining ledger slots usable by this order (`min(per_order_rem, free_pool)`).
+    pub ledger_remaining_share: u32,
+    /// Remaining free slots in the book-wide seen-report pool.
+    pub seen_reports_remaining: u32,
+}
+
+/// Total 9-branch `OrdStatus` projection evaluated strictly top-to-bottom.
+///
+/// Every combination of product-state components maps to exactly one [`OrdStatus`].
+#[inline]
+#[must_use]
+pub const fn project_ord_status(
+    ack: AckState,
+    closure: ClosureState,
+    has_pending_cancel: bool,
+    has_pending_replace: bool,
+    effective_cum: RawQty,
+    effective_leaves: RawQty,
+) -> OrdStatus {
+    match closure {
+        ClosureState::Rejected => OrdStatus::Rejected,
+        ClosureState::Canceled => OrdStatus::Canceled,
+        ClosureState::Expired => OrdStatus::Expired,
+        ClosureState::Open => {
+            if has_pending_cancel {
+                OrdStatus::PendingCancel
+            } else if has_pending_replace {
+                OrdStatus::PendingReplace
+            } else if effective_leaves.0 == 0 && effective_cum.0 > 0 {
+                OrdStatus::Filled
+            } else if effective_cum.0 > 0 {
+                OrdStatus::PartiallyFilled
+            } else {
+                match ack {
+                    AckState::Acknowledged => OrdStatus::New,
+                    AckState::Unacknowledged => OrdStatus::PendingNew,
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_project_ord_status_exhaustive_totality_and_precedence() {
+        let acks = [AckState::Unacknowledged, AckState::Acknowledged];
+        let closures = [
+            ClosureState::Open,
+            ClosureState::Rejected,
+            ClosureState::Canceled,
+            ClosureState::Expired,
+        ];
+        let bools = [false, true];
+        let cums = [RawQty(0), RawQty(40), RawQty(100)];
+        let leaves_vals = [RawQty(0), RawQty(60), RawQty(100)];
+
+        for &ack in &acks {
+            for &closure in &closures {
+                for &pc in &bools {
+                    for &pr in &bools {
+                        for &cum in &cums {
+                            for &leaves in &leaves_vals {
+                                let status = project_ord_status(ack, closure, pc, pr, cum, leaves);
+                                match closure {
+                                    ClosureState::Rejected => {
+                                        assert_eq!(status, OrdStatus::Rejected)
+                                    }
+                                    ClosureState::Canceled => {
+                                        assert_eq!(status, OrdStatus::Canceled)
+                                    }
+                                    ClosureState::Expired => assert_eq!(status, OrdStatus::Expired),
+                                    ClosureState::Open => {
+                                        if pc {
+                                            assert_eq!(status, OrdStatus::PendingCancel);
+                                        } else if pr {
+                                            assert_eq!(status, OrdStatus::PendingReplace);
+                                        } else if leaves.get() == 0 && cum.get() > 0 {
+                                            assert_eq!(status, OrdStatus::Filled);
+                                        } else if cum.get() > 0 {
+                                            assert_eq!(status, OrdStatus::PartiallyFilled);
+                                        } else if ack == AckState::Acknowledged {
+                                            assert_eq!(status, OrdStatus::New);
+                                        } else {
+                                            assert_eq!(status, OrdStatus::PendingNew);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

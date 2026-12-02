@@ -1,0 +1,78 @@
+# FIX 4.4 Semantics and Documented Deviations
+
+This document specifies how `ordstate` maps FIX 4.4 Vol. 4 Appendix D order state
+transitions (`OrdStatus` tag 39 and `ExecType` tag 150) onto its orthogonal product
+state, together with every intentional deviation.
+
+## 1. `OrdStatus` (Tag 39) Precedence
+
+`ordstate` projects `OrdStatus` as a total function of the orthogonal product state
+(`ack`, `closure`, `pending_cancel`, `pending_replace`, `cum_qty`, `order_qty`).
+The first matching guard determines the projected status:
+
+| Priority | Condition | Projected `OrdStatus` | FIX Tag 39 |
+|---|---|---|---|
+| 1 | `closure == Rejected` | `Rejected` | `'8'` |
+| 2 | `closure == Canceled` | `Canceled` | `'4'` |
+| 3 | `closure == Expired` | `Expired` | `'C'` |
+| 4 | `pending_cancel.is_some()` | `PendingCancel` | `'6'` |
+| 5 | `pending_replace.is_some()` | `PendingReplace` | `'E'` |
+| 6 | `cum_qty >= order_qty` (while `closure == Open`) | `Filled` | `'2'` |
+| 7 | `ack == PendingNew` and `cum_qty == 0` | `PendingNew` | `'A'` |
+| 8 | `cum_qty > 0` (and `< order_qty`) | `PartiallyFilled` | `'1'` |
+| 9 | Otherwise (`ack == Acked`, `cum_qty == 0`, `closure == Open`) | `New` | `'0'` |
+
+### Precedence Notes vs FIX 4.4 Appendix D
+
+- **Pending cancel / pending replace over partial or full fill:** In FIX 4.4 Appendix D
+  (scenarios D19, D21, D26, D29, D31), an in-flight cancel or replace request takes
+  precedence over `PartiallyFilled` and `New` until resolved. While a cancel or replace
+  is still pending and a fill arrives that brings `cum_qty == order_qty`, `ordstate`
+  keeps `PendingCancel` / `PendingReplace` until the engine resolves the pending
+  request (either rejecting it as `TooLateToCancel` / `UnknownOrder`, which immediately
+  projects `Filled`, or closing the order).
+- **Cancel over replace:** When both a cancel and a replace request are simultaneously
+  in flight, `PendingCancel` (`'6'`) has higher priority than `PendingReplace` (`'E'`),
+  matching FIX 4.4 Appendix D priority ordering (`PendingCancel` > `PendingReplace`).
+- **Pre-ack partial fill:** If a fill arrives while `ack == PendingNew` (reordered
+  venue messages on the client side), `cum_qty > 0` projects `PartiallyFilled` (`'1'`)
+  or `Filled` (`'2'`) rather than hiding executed quantity behind `PendingNew`.
+
+## 2. Reopen by Replace or Trade Bust
+
+- **Replace raising quantity after full fill:** In FIX 4.4 Appendix D (scenario D34),
+  a replace request that increases `order_qty` above `cum_qty` on a filled order is
+  rejected by most venues unless explicitly supported. `ordstate` rejects replaces on
+  filled orders on the venue side; on the client side, if an authoritative broker
+  reports a valid replace raising `order_qty` above `cum_qty`, `closure` remains `Open`
+  and projected status becomes `PartiallyFilled`.
+- **Trade bust / cancel after full fill:** A post-fill trade bust (`ExecType = 'H'`)
+  that reduces `cum_qty` below `order_qty` while `closure == Open` naturally reopens
+  the order to `PartiallyFilled` or `New` without a special-case status override.
+
+## 3. Stop-Order Triggering and Tag 150 (`ExecType`)
+
+- FIX 4.4 does not define a dedicated `ExecType` value for stop triggering; venues
+  typically emit `ExecType = 'D'` (`Restated`, with `ExecRestatementReason`) or proceed
+  directly to execution reports.
+- On the venue side, `ordstate` models stop activation via an explicit `EngineTriggerStop`
+  input (rejecting fills against an untriggered stop order and rejecting `stop_px`
+  modifications after trigger) and emits `Restated` (`ExecType = 'D'`).
+- On the client side, `OnRestated` (`ExecType = 'D'`) updates accepted terms and
+  clears trigger-pending status when reported by the broker.
+
+## 4. Documented Deviations from Strict FIX 4.4
+
+1. **No `Stopped` (`'7'`), `Suspended` (`'9'`), `Calculated` (`'B'`), or `DoneForDay` (`'3'`) as core lifecycle states:**
+   `ordstate` models core order lifecycle states only; non-core venue statuses reported
+   on the wire are preserved as raw `ReportedStatus(u8)` bytes on client facts without
+   expanding the core product state.
+2. **Client-side overfill handling:** A structurally valid broker execution whose
+   cumulative quantity exceeds `order_qty` is applied on the client side (preserving
+   broker truth) and surfaces an explicit `Overfill` anomaly rather than rejecting the
+   broker fact. On the venue side, overfills are rejected as typed errors leaving state
+   unchanged.
+3. **Orthogonal trade correction accounting:** Trade cancels (`ExecType = 'H'`) and
+   trade corrects (`ExecType = 'G'`) operate against a bounded execution ledger and
+   freshness barrier so out-of-order reports and authoritative snapshots never double-count
+   executed quantity.

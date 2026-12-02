@@ -1,0 +1,495 @@
+//! Bounded, pinned alias index mapping `ClOrdId` and `VenueOrderId` namespaces
+//! to live [`OrderKey`]s without per-call heap allocations.
+
+use crate::error::StorageError;
+use crate::storage::table::{OpenAddrTable, TableKey, siphash_1_3};
+use crate::types::ids::{ClOrdId, ExtId, OrderKey, VenueOrderId};
+
+impl TableKey for ExtId {
+    #[inline]
+    fn keyed_hash(&self, k0: u64, k1: u64) -> u64 {
+        siphash_1_3(k0, k1, self.as_bytes())
+    }
+}
+
+/// Which namespace an alias belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AliasNamespace {
+    /// Client order / request ID (`ClOrdId`).
+    ClOrdId,
+    /// Venue-assigned order ID (`VenueOrderId`).
+    VenueOrderId,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct RetiredNode {
+    ns: AliasNamespace,
+    id: ExtId,
+}
+
+/// Per-order fixed-capacity ring buffer of retired aliases (allocated once in a flat pool).
+#[derive(Debug, Clone, Copy, Default)]
+struct OrderAliasMeta {
+    retired_head: u32,
+    retired_len: u32,
+    active_cl: Option<ClOrdId>,
+    active_venue: Option<VenueOrderId>,
+    pending_cancel: Option<ClOrdId>,
+    pending_replace: Option<ClOrdId>,
+}
+
+/// Dual-namespace alias index (`ClOrdId` and `VenueOrderId`) with active/pending pinning
+/// and a configurable per-order retired alias horizon.
+#[derive(Debug, Clone)]
+pub struct AliasIndex {
+    cl_table: OpenAddrTable<ExtId, OrderKey>,
+    venue_table: OpenAddrTable<ExtId, OrderKey>,
+    per_order: Vec<OrderAliasMeta>,
+    retired_ring: Vec<Option<RetiredNode>>,
+    max_aliases_per_order: usize,
+}
+
+impl AliasIndex {
+    /// Pre-allocates the alias index for `max_orders`, `max_aliases` per namespace,
+    /// and `max_aliases_per_order` retired aliases per order.
+    #[must_use]
+    pub fn new(
+        max_orders: u32,
+        max_aliases: u32,
+        max_aliases_per_order: u32,
+        hash_seed: [u8; 16],
+    ) -> Self {
+        let mut venue_seed = hash_seed;
+        venue_seed[0] ^= 0x5A;
+        venue_seed[15] ^= 0xA5;
+
+        let orders = max_orders as usize;
+        let per_order_cap = max_aliases_per_order as usize;
+        let ring_len = orders.saturating_mul(per_order_cap);
+        let mut retired_ring = Vec::with_capacity(ring_len);
+        retired_ring.resize_with(ring_len, || None);
+
+        Self {
+            cl_table: OpenAddrTable::new(max_aliases as usize, hash_seed, "cl_ord_id_index"),
+            venue_table: OpenAddrTable::new(
+                max_aliases as usize,
+                venue_seed,
+                "venue_order_id_index",
+            ),
+            per_order: vec![OrderAliasMeta::default(); orders],
+            retired_ring,
+            max_aliases_per_order: per_order_cap,
+        }
+    }
+
+    /// Resolves a `ClOrdId` to its live [`OrderKey`].
+    #[inline]
+    #[must_use]
+    pub fn resolve_cl_ord_id(&self, id: &ClOrdId) -> Option<OrderKey> {
+        self.cl_table.get(id.as_ext_id())
+    }
+
+    /// Resolves a `VenueOrderId` to its live [`OrderKey`].
+    #[inline]
+    #[must_use]
+    pub fn resolve_venue_order_id(&self, id: &VenueOrderId) -> Option<OrderKey> {
+        self.venue_table.get(id.as_ext_id())
+    }
+
+    /// Returns `true` if `cl_table` has room for `additional` new entries.
+    #[inline]
+    #[must_use]
+    pub const fn has_cl_capacity(&self, additional: usize) -> bool {
+        self.cl_table.has_capacity_for(additional)
+    }
+
+    /// Returns `true` if `venue_table` has room for `additional` new entries.
+    #[inline]
+    #[must_use]
+    pub const fn has_venue_capacity(&self, additional: usize) -> bool {
+        self.venue_table.has_capacity_for(additional)
+    }
+
+    /// Returns the number of live `ClOrdId` entries.
+    #[inline]
+    #[must_use]
+    pub const fn cl_len(&self) -> usize {
+        self.cl_table.len()
+    }
+
+    /// Returns the number of live `VenueOrderId` entries.
+    #[inline]
+    #[must_use]
+    pub const fn venue_len(&self) -> usize {
+        self.venue_table.len()
+    }
+
+    /// Binds and pins the initial active `ClOrdId` for a newly allocated order.
+    ///
+    /// # Errors
+    /// Returns [`StorageError::DuplicateClOrdId`] if already bound to any order,
+    /// or [`StorageError::CapacityExceeded`] if the `ClOrdId` table is full.
+    pub fn bind_initial_cl_ord_id(
+        &mut self,
+        key: OrderKey,
+        id: ClOrdId,
+    ) -> Result<(), StorageError> {
+        if self.cl_table.get(id.as_ext_id()).is_some() {
+            return Err(StorageError::DuplicateClOrdId);
+        }
+        self.cl_table.insert(*id.as_ext_id(), key)?;
+        if let Some(meta) = self.per_order.get_mut(key.slot_index() as usize) {
+            *meta = OrderAliasMeta {
+                active_cl: Some(id),
+                ..OrderAliasMeta::default()
+            };
+        }
+        Ok(())
+    }
+
+    /// Pins a pending cancel `ClOrdId` for `key`.
+    ///
+    /// # Errors
+    /// Returns [`StorageError::DuplicateClOrdId`] if already bound, or [`StorageError::CapacityExceeded`].
+    pub fn pin_pending_cancel(&mut self, key: OrderKey, id: ClOrdId) -> Result<(), StorageError> {
+        if let Some(existing) = self.cl_table.get(id.as_ext_id()) {
+            if existing != key {
+                return Err(StorageError::DuplicateClOrdId);
+            }
+            return Err(StorageError::DuplicateClOrdId);
+        }
+        self.cl_table.insert(*id.as_ext_id(), key)?;
+        if let Some(meta) = self.per_order.get_mut(key.slot_index() as usize) {
+            meta.pending_cancel = Some(id);
+        }
+        Ok(())
+    }
+
+    /// Retires the pending cancel `ClOrdId` for `key` (moving it into the retired ring).
+    pub fn retire_pending_cancel(&mut self, key: OrderKey) {
+        let Some(id) = self
+            .per_order
+            .get_mut(key.slot_index() as usize)
+            .and_then(|m| m.pending_cancel.take())
+        else {
+            return;
+        };
+        self.push_retired(key.slot_index(), AliasNamespace::ClOrdId, *id.as_ext_id());
+    }
+
+    /// Pins a pending replace `ClOrdId` for `key`.
+    ///
+    /// # Errors
+    /// Returns [`StorageError::DuplicateClOrdId`] if already bound, or [`StorageError::CapacityExceeded`].
+    pub fn pin_pending_replace(&mut self, key: OrderKey, id: ClOrdId) -> Result<(), StorageError> {
+        if self.cl_table.get(id.as_ext_id()).is_some() {
+            return Err(StorageError::DuplicateClOrdId);
+        }
+        self.cl_table.insert(*id.as_ext_id(), key)?;
+        if let Some(meta) = self.per_order.get_mut(key.slot_index() as usize) {
+            meta.pending_replace = Some(id);
+        }
+        Ok(())
+    }
+
+    /// Retires the pending replace `ClOrdId` (on reject/cancel) without promoting it to active.
+    pub fn retire_pending_replace(&mut self, key: OrderKey) {
+        let Some(id) = self
+            .per_order
+            .get_mut(key.slot_index() as usize)
+            .and_then(|m| m.pending_replace.take())
+        else {
+            return;
+        };
+        self.push_retired(key.slot_index(), AliasNamespace::ClOrdId, *id.as_ext_id());
+    }
+
+    /// Rotates `active_cl_ord_id` to `new_active` (retiring the previous active ID).
+    ///
+    /// If `new_active` was already pinned as `pending_replace` or already bound to `key`,
+    /// it is promoted cleanly without a duplicate error.
+    ///
+    /// # Errors
+    /// Returns [`StorageError::DuplicateClOrdId`] if bound to a different order, or
+    /// [`StorageError::CapacityExceeded`] if the table is full.
+    pub fn rotate_active_cl_ord_id(
+        &mut self,
+        key: OrderKey,
+        new_active: ClOrdId,
+    ) -> Result<(), StorageError> {
+        match self.cl_table.get(new_active.as_ext_id()) {
+            Some(existing) if existing != key => return Err(StorageError::DuplicateClOrdId),
+            Some(_) => {}
+            None => {
+                self.cl_table.insert(*new_active.as_ext_id(), key)?;
+            }
+        }
+        let prev_active = if let Some(meta) = self.per_order.get_mut(key.slot_index() as usize) {
+            if meta.pending_replace == Some(new_active) {
+                meta.pending_replace = None;
+            }
+            let prev = meta.active_cl.replace(new_active);
+            prev.filter(|p| *p != new_active)
+        } else {
+            None
+        };
+        if let Some(old) = prev_active {
+            self.push_retired(key.slot_index(), AliasNamespace::ClOrdId, *old.as_ext_id());
+        }
+        Ok(())
+    }
+
+    /// Binds or rotates `active_venue_order_id` for `key` (retiring any previous `VenueOrderId`).
+    ///
+    /// # Errors
+    /// Returns [`StorageError::DuplicateVenueOrderId`] if bound to a different order,
+    /// or [`StorageError::CapacityExceeded`] if the table is full.
+    pub fn bind_venue_order_id(
+        &mut self,
+        key: OrderKey,
+        id: VenueOrderId,
+    ) -> Result<(), StorageError> {
+        match self.venue_table.get(id.as_ext_id()) {
+            Some(existing) if existing != key => return Err(StorageError::DuplicateVenueOrderId),
+            Some(_) => {}
+            None => {
+                self.venue_table.insert(*id.as_ext_id(), key)?;
+            }
+        }
+        let prev_venue = if let Some(meta) = self.per_order.get_mut(key.slot_index() as usize) {
+            let prev = meta.active_venue.replace(id);
+            prev.filter(|p| *p != id)
+        } else {
+            None
+        };
+        if let Some(old) = prev_venue {
+            self.push_retired(
+                key.slot_index(),
+                AliasNamespace::VenueOrderId,
+                *old.as_ext_id(),
+            );
+        }
+        Ok(())
+    }
+
+    /// Checks whether a `ClOrdId` or `VenueOrderId` collides with a *different* live order.
+    ///
+    /// Returns `Some(colliding_order_key)` on collision, `None` otherwise.
+    #[inline]
+    #[must_use]
+    pub fn check_collision(
+        &self,
+        expected_key: OrderKey,
+        cl_ord_id: Option<&ClOrdId>,
+        venue_order_id: Option<&VenueOrderId>,
+    ) -> Option<(OrderKey, ExtId)> {
+        if let Some(cl) = cl_ord_id {
+            if let Some(other) = self.cl_table.get(cl.as_ext_id()) {
+                if other != expected_key {
+                    return Some((other, *cl.as_ext_id()));
+                }
+            }
+        }
+        if let Some(vid) = venue_order_id {
+            if let Some(other) = self.venue_table.get(vid.as_ext_id()) {
+                if other != expected_key {
+                    return Some((other, *vid.as_ext_id()));
+                }
+            }
+        }
+        None
+    }
+
+    /// Binds an optional `ClOrdId` as a retired alias for `key` if not already bound.
+    ///
+    /// # Errors
+    /// Returns [`StorageError::DuplicateClOrdId`] if bound to a different order, or
+    /// [`StorageError::CapacityExceeded`] if the table is full.
+    pub fn bind_extra_cl_ord_id(&mut self, key: OrderKey, id: ClOrdId) -> Result<(), StorageError> {
+        match self.cl_table.get(id.as_ext_id()) {
+            Some(existing) if existing != key => Err(StorageError::DuplicateClOrdId),
+            Some(_) => Ok(()),
+            None => {
+                self.cl_table.insert(*id.as_ext_id(), key)?;
+                self.push_retired(key.slot_index(), AliasNamespace::ClOrdId, *id.as_ext_id());
+                Ok(())
+            }
+        }
+    }
+
+    /// Removes all active, pending, and retired aliases belonging to `key` in `O(k)` time.
+    pub fn purge_order(&mut self, key: OrderKey) {
+        let slot = key.slot_index() as usize;
+        let Some(meta) = self.per_order.get_mut(slot) else {
+            return;
+        };
+        let taken = core::mem::take(meta);
+
+        if let Some(cl) = taken.active_cl {
+            self.cl_table.remove(cl.as_ext_id());
+        }
+        if let Some(v) = taken.active_venue {
+            self.venue_table.remove(v.as_ext_id());
+        }
+        if let Some(pc) = taken.pending_cancel {
+            self.cl_table.remove(pc.as_ext_id());
+        }
+        if let Some(pr) = taken.pending_replace {
+            self.cl_table.remove(pr.as_ext_id());
+        }
+
+        if self.max_aliases_per_order > 0 {
+            let base = slot * self.max_aliases_per_order;
+            for i in 0..self.max_aliases_per_order {
+                if let Some(node) = self.retired_ring.get_mut(base + i).and_then(Option::take) {
+                    match node.ns {
+                        AliasNamespace::ClOrdId => {
+                            self.cl_table.remove(&node.id);
+                        }
+                        AliasNamespace::VenueOrderId => {
+                            self.venue_table.remove(&node.id);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn push_retired(&mut self, slot_index: u32, ns: AliasNamespace, id: ExtId) {
+        let slot = slot_index as usize;
+        if self.max_aliases_per_order == 0 {
+            // No retired horizon: remove immediately from hash table.
+            match ns {
+                AliasNamespace::ClOrdId => {
+                    self.cl_table.remove(&id);
+                }
+                AliasNamespace::VenueOrderId => {
+                    self.venue_table.remove(&id);
+                }
+            }
+            return;
+        }
+
+        let Some(meta) = self.per_order.get_mut(slot) else {
+            return;
+        };
+        // Never retire an ID that is still pinned in active or pending slots.
+        let still_pinned = match ns {
+            AliasNamespace::ClOrdId => {
+                meta.active_cl.map(|x| *x.as_ext_id()) == Some(id)
+                    || meta.pending_cancel.map(|x| *x.as_ext_id()) == Some(id)
+                    || meta.pending_replace.map(|x| *x.as_ext_id()) == Some(id)
+            }
+            AliasNamespace::VenueOrderId => meta.active_venue.map(|x| *x.as_ext_id()) == Some(id),
+        };
+        if still_pinned {
+            return;
+        }
+
+        let cap = self.max_aliases_per_order;
+        let base = slot * cap;
+        let write_pos = if (meta.retired_len as usize) < cap {
+            let pos = ((meta.retired_head as usize) + (meta.retired_len as usize)) % cap;
+            meta.retired_len += 1;
+            pos
+        } else {
+            // Evict oldest retired alias for this order.
+            let pos = meta.retired_head as usize;
+            #[allow(clippy::cast_possible_truncation)]
+            {
+                meta.retired_head = ((pos + 1) % cap) as u32;
+            }
+            if let Some(evicted) = self.retired_ring.get_mut(base + pos).and_then(Option::take) {
+                let evicted_pinned = match evicted.ns {
+                    AliasNamespace::ClOrdId => {
+                        meta.active_cl.map(|x| *x.as_ext_id()) == Some(evicted.id)
+                            || meta.pending_cancel.map(|x| *x.as_ext_id()) == Some(evicted.id)
+                            || meta.pending_replace.map(|x| *x.as_ext_id()) == Some(evicted.id)
+                    }
+                    AliasNamespace::VenueOrderId => {
+                        meta.active_venue.map(|x| *x.as_ext_id()) == Some(evicted.id)
+                    }
+                };
+                if !evicted_pinned {
+                    match evicted.ns {
+                        AliasNamespace::ClOrdId => {
+                            self.cl_table.remove(&evicted.id);
+                        }
+                        AliasNamespace::VenueOrderId => {
+                            self.venue_table.remove(&evicted.id);
+                        }
+                    }
+                }
+            }
+            pos
+        };
+
+        if let Some(cell) = self.retired_ring.get_mut(base + write_pos) {
+            *cell = Some(RetiredNode { ns, id });
+        }
+    }
+
+    /// Iterates over all live `(ExtId, OrderKey)` entries in the `ClOrdId` table (for invariant checks).
+    #[inline]
+    pub fn iter_cl_ord_ids(&self) -> impl Iterator<Item = (ExtId, OrderKey)> + '_ {
+        self.cl_table.iter()
+    }
+
+    /// Iterates over all live `(ExtId, OrderKey)` entries in the `VenueOrderId` table (for invariant checks).
+    #[inline]
+    pub fn iter_venue_order_ids(&self) -> impl Iterator<Item = (ExtId, OrderKey)> + '_ {
+        self.venue_table.iter()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_alias_index_pinning_rotation_horizon_and_purge() {
+        let mut idx = AliasIndex::new(4, 32, 2, [0x42; 16]);
+        let k0 = OrderKey::try_new(0, 1).expect("k0");
+        let k1 = OrderKey::try_new(1, 1).expect("k1");
+
+        let c0 = ClOrdId::try_new(b"CL-0").expect("c0");
+        let c1 = ClOrdId::try_new(b"CL-1").expect("c1");
+        let c2 = ClOrdId::try_new(b"CL-2").expect("c2");
+        let c3 = ClOrdId::try_new(b"CL-3").expect("c3");
+        let cxl = ClOrdId::try_new(b"CXL-0").expect("cxl");
+        let v0 = VenueOrderId::try_new(b"VEN-0").expect("v0");
+
+        idx.bind_initial_cl_ord_id(k0, c0).expect("bind c0");
+        idx.bind_venue_order_id(k0, v0).expect("bind v0");
+        idx.pin_pending_cancel(k0, cxl).expect("pin cxl");
+
+        // Collision check against k1 detects k0's aliases.
+        assert_eq!(
+            idx.check_collision(k1, Some(&c0), None),
+            Some((k0, *c0.as_ext_id()))
+        );
+        assert_eq!(
+            idx.check_collision(k1, None, Some(&v0)),
+            Some((k0, *v0.as_ext_id()))
+        );
+        assert_eq!(idx.check_collision(k0, Some(&c0), Some(&v0)), None);
+
+        // Rotate active ClOrdId three times with retired horizon = 2:
+        // c0 is evicted once c2 retires; c1, c2 remain retired; c3 & cxl remain pinned!
+        idx.rotate_active_cl_ord_id(k0, c1).expect("rot c1");
+        idx.rotate_active_cl_ord_id(k0, c2).expect("rot c2");
+        idx.rotate_active_cl_ord_id(k0, c3).expect("rot c3");
+
+        assert_eq!(idx.resolve_cl_ord_id(&c0), None);
+        assert_eq!(idx.resolve_cl_ord_id(&c1), Some(k0));
+        assert_eq!(idx.resolve_cl_ord_id(&c2), Some(k0));
+        assert_eq!(idx.resolve_cl_ord_id(&c3), Some(k0));
+        assert_eq!(idx.resolve_cl_ord_id(&cxl), Some(k0));
+        assert_eq!(idx.resolve_venue_order_id(&v0), Some(k0));
+
+        // Purge removes all aliases for k0 cleanly.
+        idx.purge_order(k0);
+        assert_eq!(idx.cl_len(), 0);
+        assert_eq!(idx.venue_len(), 0);
+    }
+}

@@ -1,0 +1,421 @@
+//! Non-authoritative client inputs and order snapshot types.
+
+use crate::types::enums::{
+    AckState, ClosureState, CxlRejReason, CxlRejResponseTo, ExecRestatementReason,
+    LocalRejectReason, OrdRejReason, OrdType, ReportedStatus, Side, TimeInForce,
+};
+use crate::types::fixed::{NonZeroQty, Price, Qty};
+use crate::types::ids::{
+    ClOrdId, ExecId, ExtId, InstrumentId, ObsBoundary, OrderKey, OrderRef, UserData, VenueOrderId,
+};
+use crate::types::time::{DeadlineRev, Timestamp};
+
+/// Order state snapshot delivered by a broker poll/REST response or used for `AdoptOrder`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OrderSnapshot {
+    /// Order side.
+    pub side: Side,
+    /// Order type.
+    pub ord_type: OrdType,
+    /// Time in force.
+    pub tif: TimeInForce,
+    /// Acknowledgement state observed in the snapshot.
+    pub ack: AckState,
+    /// Non-fill closure state observed in the snapshot.
+    pub closure: ClosureState,
+    /// Raw FIX tag 39 status byte, if reported.
+    pub reported_status: Option<ReportedStatus>,
+    /// Active order quantity.
+    pub order_qty: NonZeroQty,
+    /// Active limit price.
+    pub limit_px: Option<Price>,
+    /// Active stop price.
+    pub stop_px: Option<Price>,
+    /// Optional expiration timestamp.
+    pub expire_at: Option<Timestamp>,
+    /// Cumulative executed quantity observed in the snapshot.
+    pub cum_qty: Qty,
+    /// Leaves quantity observed in the snapshot, if reported.
+    pub leaves_qty: Option<Qty>,
+    /// Average fill price observed in the snapshot, if reported.
+    pub avg_px: Option<Price>,
+    /// Causal observation boundary of the snapshot, if the source provides one.
+    pub obs_boundary: Option<ObsBoundary>,
+}
+
+/// All 20 inputs accepted by [`crate::client::ClientRegistry::apply`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(clippy::large_enum_variant)]
+pub enum ClientInput {
+    /// Local intent: send a new order to the venue.
+    SendNew {
+        /// Initial client order ID.
+        cl_ord_id: ClOrdId,
+        /// Opaque instrument or package ID.
+        instrument_id: InstrumentId,
+        /// Order side.
+        side: Side,
+        /// Order type.
+        ord_type: OrdType,
+        /// Time in force.
+        tif: TimeInForce,
+        /// Immutable command price scale (`0..=12`).
+        term_price_scale: u8,
+        /// Immutable command quantity scale (`0..=12`).
+        term_qty_scale: u8,
+        /// Requested order quantity (`> 0`).
+        qty: NonZeroQty,
+        /// Limit price (`Some` for `Limit`/`StopLimit`).
+        limit_px: Option<Price>,
+        /// Stop price (`Some` for `Stop`/`StopLimit`).
+        stop_px: Option<Price>,
+        /// Expiration timestamp (`Some` required for `Day`/`Gtd`).
+        expire_at: Option<Timestamp>,
+        /// Opaque caller metadata.
+        user_data: UserData,
+        /// Caller-supplied UTC timestamp (nanoseconds).
+        ts: Timestamp,
+    },
+    /// Local intent: send a cancel request for an existing order.
+    SendCancel {
+        /// Request `ClOrdId` for the cancel.
+        req_cl_ord_id: ClOrdId,
+        /// Target order reference.
+        target: OrderRef,
+        /// Caller-supplied UTC timestamp (nanoseconds).
+        ts: Timestamp,
+    },
+    /// Local intent: send a cancel/replace request for an acknowledged open order.
+    SendReplace {
+        /// Request `ClOrdId` for the replace.
+        req_cl_ord_id: ClOrdId,
+        /// Target order reference.
+        target: OrderRef,
+        /// Requested new quantity (`> 0`).
+        new_qty: NonZeroQty,
+        /// Requested new limit price.
+        new_limit_px: Option<Price>,
+        /// Requested new stop price.
+        new_stop_px: Option<Price>,
+        /// Requested new expiration timestamp.
+        new_expire_at: Option<Timestamp>,
+        /// Caller-supplied UTC timestamp (nanoseconds).
+        ts: Timestamp,
+    },
+    /// Local transport outcome: synchronous send failed before reaching the venue.
+    SendFailed {
+        /// Request `ClOrdId` whose send failed.
+        req_cl_ord_id: ClOrdId,
+        /// Local failure reason.
+        reason: LocalRejectReason,
+        /// Caller-supplied UTC timestamp (nanoseconds).
+        ts: Timestamp,
+    },
+    /// Local transport outcome: delivery was ambiguous (socket drop / timeout).
+    SendAmbiguous {
+        /// Request `ClOrdId` whose delivery is uncertain.
+        req_cl_ord_id: ClOrdId,
+        /// Caller-supplied UTC timestamp (nanoseconds).
+        ts: Timestamp,
+    },
+    /// Venue query reported the order was not found.
+    OrderNotFound {
+        /// Target order reference.
+        target: OrderRef,
+        /// Request `ClOrdId` queried.
+        req_cl_ord_id: ClOrdId,
+        /// `true` if the initial send completed before the query was issued.
+        after_completed_send: bool,
+        /// Causal observation boundary, if available.
+        obs_boundary: Option<ObsBoundary>,
+        /// Caller-supplied UTC timestamp (nanoseconds).
+        ts: Timestamp,
+    },
+    /// Counterparty fact: new order acknowledged (`ExecType = '0'`).
+    OnAckNew {
+        /// Target order reference.
+        target: OrderRef,
+        /// Optional `ClOrdId` carried by the report.
+        cl_ord_id: Option<ClOrdId>,
+        /// Optional `VenueOrderId` carried by the report.
+        venue_order_id: Option<VenueOrderId>,
+        /// Optional causal observation boundary.
+        obs_boundary: Option<ObsBoundary>,
+        /// Caller-supplied UTC timestamp (nanoseconds).
+        ts: Timestamp,
+    },
+    /// Counterparty fact: new order rejected (`ExecType = '8'`).
+    OnRejectNew {
+        /// Target order reference.
+        target: OrderRef,
+        /// Optional `ClOrdId`.
+        cl_ord_id: Option<ClOrdId>,
+        /// Optional `VenueOrderId`.
+        venue_order_id: Option<VenueOrderId>,
+        /// Optional causal observation boundary.
+        obs_boundary: Option<ObsBoundary>,
+        /// Standard reject reason.
+        reason: OrdRejReason,
+        /// Optional venue-specific numeric code.
+        venue_code: i32,
+        /// Caller-supplied UTC timestamp (nanoseconds).
+        ts: Timestamp,
+    },
+    /// Counterparty fact: trade execution (`ExecType = 'F'`).
+    OnExecution {
+        /// Target order reference.
+        target: OrderRef,
+        /// Optional `ClOrdId`.
+        cl_ord_id: Option<ClOrdId>,
+        /// Optional `VenueOrderId`.
+        venue_order_id: Option<VenueOrderId>,
+        /// Optional causal observation boundary.
+        obs_boundary: Option<ObsBoundary>,
+        /// Execution report ID (`ExecId`).
+        exec_id: ExecId,
+        /// Executed quantity (`> 0`).
+        last_qty: NonZeroQty,
+        /// Execution price.
+        last_px: Price,
+        /// Optional venue-reported cumulative quantity.
+        reported_cum: Option<Qty>,
+        /// Optional venue-reported leaves quantity.
+        reported_leaves: Option<Qty>,
+        /// Optional venue-reported average fill price.
+        reported_avg_px: Option<Price>,
+        /// Optional raw FIX tag 39 status byte.
+        reported_status: Option<ReportedStatus>,
+        /// Optional alias segment for brokers that reset `CumQty` on replace.
+        alias_segment: Option<ExtId>,
+        /// Adapter warrant: this execution has never been applied and strictly follows
+        /// the latest authoritative anchor/eviction boundary.
+        freshness_proven: bool,
+        /// Caller-supplied UTC timestamp (nanoseconds).
+        ts: Timestamp,
+    },
+    /// Counterparty fact: order canceled (`ExecType = '4'`).
+    OnCanceled {
+        /// Target order reference.
+        target: OrderRef,
+        /// Optional `ClOrdId`.
+        cl_ord_id: Option<ClOrdId>,
+        /// Optional `VenueOrderId`.
+        venue_order_id: Option<VenueOrderId>,
+        /// Optional causal observation boundary.
+        obs_boundary: Option<ObsBoundary>,
+        /// Optional venue-reported cumulative quantity.
+        reported_cum: Option<Qty>,
+        /// Optional venue-reported leaves quantity.
+        reported_leaves: Option<Qty>,
+        /// Optional venue-reported average price.
+        reported_avg_px: Option<Price>,
+        /// Caller-supplied UTC timestamp (nanoseconds).
+        ts: Timestamp,
+    },
+    /// Counterparty fact: order replaced (`ExecType = '5'`).
+    OnReplaced {
+        /// Target order reference.
+        target: OrderRef,
+        /// Optional `ClOrdId`.
+        cl_ord_id: Option<ClOrdId>,
+        /// Optional `VenueOrderId`.
+        venue_order_id: Option<VenueOrderId>,
+        /// Optional causal observation boundary.
+        obs_boundary: Option<ObsBoundary>,
+        /// Request `ClOrdId` being confirmed, or `None` for unsolicited replace.
+        req_cl_ord_id: Option<ClOrdId>,
+        /// `true` if the replace was unsolicited by the client.
+        unsolicited: bool,
+        /// Optional new `VenueOrderId` assigned by the broker (non-atomic swap).
+        new_venue_order_id: Option<VenueOrderId>,
+        /// New active order quantity (`> 0`).
+        new_qty: NonZeroQty,
+        /// New limit price.
+        new_limit_px: Option<Price>,
+        /// New stop price.
+        new_stop_px: Option<Price>,
+        /// New expiration timestamp.
+        new_expire_at: Option<Timestamp>,
+        /// `true` if the broker resets `CumQty` to `0` on the replacement order ID.
+        resets_cum_baseline: bool,
+        /// Caller-supplied UTC timestamp (nanoseconds).
+        ts: Timestamp,
+    },
+    /// Counterparty fact: order expired (`ExecType = 'C'`).
+    OnExpired {
+        /// Target order reference.
+        target: OrderRef,
+        /// Optional `ClOrdId`.
+        cl_ord_id: Option<ClOrdId>,
+        /// Optional `VenueOrderId`.
+        venue_order_id: Option<VenueOrderId>,
+        /// Optional causal observation boundary.
+        obs_boundary: Option<ObsBoundary>,
+        /// Optional venue-reported cumulative quantity.
+        reported_cum: Option<Qty>,
+        /// Caller-supplied UTC timestamp (nanoseconds).
+        ts: Timestamp,
+    },
+    /// Counterparty fact: cancel or cancel/replace rejected (`35=9`).
+    OnCancelReject {
+        /// Target order reference.
+        target: OrderRef,
+        /// Optional `ClOrdId`.
+        cl_ord_id: Option<ClOrdId>,
+        /// Optional `VenueOrderId`.
+        venue_order_id: Option<VenueOrderId>,
+        /// Optional causal observation boundary.
+        obs_boundary: Option<ObsBoundary>,
+        /// Request `ClOrdId` that was rejected.
+        req_cl_ord_id: ClOrdId,
+        /// Whether this rejects a cancel or cancel/replace.
+        response_to: CxlRejResponseTo,
+        /// Standard cancel reject reason.
+        reason: CxlRejReason,
+        /// Optional raw FIX tag 39 status byte.
+        reported_status: Option<ReportedStatus>,
+        /// Optional venue-specific numeric code.
+        venue_code: i32,
+        /// Caller-supplied UTC timestamp (nanoseconds).
+        ts: Timestamp,
+    },
+    /// Counterparty fact: order restated (`ExecType = 'D'`).
+    OnRestated {
+        /// Target order reference.
+        target: OrderRef,
+        /// Optional `ClOrdId`.
+        cl_ord_id: Option<ClOrdId>,
+        /// Optional `VenueOrderId`.
+        venue_order_id: Option<VenueOrderId>,
+        /// Optional causal observation boundary.
+        obs_boundary: Option<ObsBoundary>,
+        /// Restatement reason.
+        restatement_reason: ExecRestatementReason,
+        /// Optional updated order quantity.
+        new_qty: Option<NonZeroQty>,
+        /// Optional updated limit price.
+        new_limit_px: Option<Price>,
+        /// Optional updated stop price.
+        new_stop_px: Option<Price>,
+        /// Optional raw FIX tag 39 status byte.
+        reported_status: Option<ReportedStatus>,
+        /// Caller-supplied UTC timestamp (nanoseconds).
+        ts: Timestamp,
+    },
+    /// Counterparty fact: trade cancel / bust (`ExecType = 'H'`).
+    OnTradeCancel {
+        /// Target order reference.
+        target: OrderRef,
+        /// Optional `ClOrdId`.
+        cl_ord_id: Option<ClOrdId>,
+        /// Optional `VenueOrderId`.
+        venue_order_id: Option<VenueOrderId>,
+        /// Optional causal observation boundary.
+        obs_boundary: Option<ObsBoundary>,
+        /// Unique report `ExecId`.
+        exec_id: ExecId,
+        /// Target execution ID being busted.
+        exec_ref_id: ExecId,
+        /// Optional broker revision number.
+        rev_num: Option<u64>,
+        /// Optional venue-reported cumulative quantity.
+        reported_cum: Option<Qty>,
+        /// Optional venue-reported leaves quantity.
+        reported_leaves: Option<Qty>,
+        /// Optional raw FIX tag 39 status byte.
+        reported_status: Option<ReportedStatus>,
+        /// Adapter warrant: strictly subsequent to latest anchor/eviction boundary.
+        freshness_proven: bool,
+        /// Adapter warrant: referenced ledger entry matches the active revision included in snapshot.
+        predecessor_proven: bool,
+        /// Caller-supplied UTC timestamp (nanoseconds).
+        ts: Timestamp,
+    },
+    /// Counterparty fact: trade correct (`ExecType = 'G'`).
+    OnTradeCorrect {
+        /// Target order reference.
+        target: OrderRef,
+        /// Optional `ClOrdId`.
+        cl_ord_id: Option<ClOrdId>,
+        /// Optional `VenueOrderId`.
+        venue_order_id: Option<VenueOrderId>,
+        /// Optional causal observation boundary.
+        obs_boundary: Option<ObsBoundary>,
+        /// Unique report `ExecId`.
+        exec_id: ExecId,
+        /// Target execution ID being corrected.
+        exec_ref_id: ExecId,
+        /// Optional broker revision number.
+        rev_num: Option<u64>,
+        /// Corrected quantity (`> 0`).
+        new_qty: NonZeroQty,
+        /// Corrected price.
+        new_px: Price,
+        /// Optional venue-reported cumulative quantity.
+        reported_cum: Option<Qty>,
+        /// Optional venue-reported leaves quantity.
+        reported_leaves: Option<Qty>,
+        /// Optional raw FIX tag 39 status byte.
+        reported_status: Option<ReportedStatus>,
+        /// Adapter warrant: strictly subsequent to latest anchor/eviction boundary.
+        freshness_proven: bool,
+        /// Adapter warrant: referenced ledger entry matches the active revision included in snapshot.
+        predecessor_proven: bool,
+        /// Caller-supplied UTC timestamp (nanoseconds).
+        ts: Timestamp,
+    },
+    /// Counterparty fact: order status snapshot (`ExecType = 'I'` or REST poll).
+    OnOrderSnapshot {
+        /// Target order reference.
+        target: OrderRef,
+        /// Optional `ClOrdId` carried by snapshot.
+        cl_ord_id: Option<ClOrdId>,
+        /// Optional `VenueOrderId` carried by snapshot.
+        venue_order_id: Option<VenueOrderId>,
+        /// Observed snapshot state.
+        snapshot: OrderSnapshot,
+        /// `true` if this snapshot is authoritative (REST/reconcile response).
+        authoritative: bool,
+        /// Adapter warrant: causally newer than all previously delivered facts/snapshots.
+        cutover_proven: bool,
+        /// Exact pending cancel request ID proven resolved by this snapshot, if any.
+        resolved_cancel_req_id: Option<ClOrdId>,
+        /// Exact pending replace request ID proven refused/resolved without rotation, if any.
+        resolved_replace_req_id: Option<ClOrdId>,
+        /// Caller-supplied UTC timestamp (nanoseconds).
+        ts: Timestamp,
+    },
+    /// Adopts a pre-existing broker order as a new authoritative anchor (`history_incomplete = true`).
+    AdoptOrder {
+        /// Optional `ClOrdId` (at least one of `cl_ord_id` or `venue_order_id` must be `Some`).
+        cl_ord_id: Option<ClOrdId>,
+        /// Optional `VenueOrderId`.
+        venue_order_id: Option<VenueOrderId>,
+        /// Opaque instrument or package ID.
+        instrument_id: InstrumentId,
+        /// Authoritative broker snapshot.
+        snapshot: OrderSnapshot,
+        /// Opaque caller metadata.
+        user_data: UserData,
+        /// Caller-supplied UTC timestamp (nanoseconds).
+        ts: Timestamp,
+    },
+    /// Host timer callback checking whether an order's deadline is overdue (query-only).
+    ClientTimer {
+        /// Order handle.
+        key: OrderKey,
+        /// Armed deadline revision.
+        deadline_rev: DeadlineRev,
+        /// Current caller-supplied UTC timestamp (nanoseconds).
+        now: Timestamp,
+    },
+    /// Purges a terminal order and discards its aliases, ledger, and seen reports.
+    ClientPurge {
+        /// Order handle.
+        key: OrderKey,
+        /// Explicit confirmation required (`true`).
+        confirm_discard_history: bool,
+        /// Caller-supplied UTC timestamp (nanoseconds).
+        ts: Timestamp,
+    },
+}

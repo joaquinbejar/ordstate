@@ -1,0 +1,50 @@
+[package]
+name = "ordstate-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+ordstate-core = { path = "../ordstate-core", features = ["venue", "client"] }
+ordstate-ffi = { path = "../ordstate-ffi" }
+
+[[bin]]
+name = "fuzz_venue_apply"
+path = "fuzz_targets/fuzz_venue_apply.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_client_apply"
+path = "fuzz_targets/fuzz_client_apply.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_replay_codec"
+path = "fuzz_targets/fuzz_replay_codec.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_ffi_venue"
+path = "fuzz_targets/fuzz_ffi_venue.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_ffi_client"
+path = "fuzz_targets/fuzz_ffi_client.rs"
+test = false
+doc = false
+bench = false

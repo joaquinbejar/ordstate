@@ -1,0 +1,3570 @@
+//! Convergent client-side order registry (`ClientRegistry`).
+
+use core::cmp::Ordering;
+
+use crate::client::inputs::{ClientInput, OrderSnapshot};
+use crate::client::outputs::ClientOutput;
+use crate::client::reconcile::{WatermarkOrder, advance_watermark, compare_watermark};
+use crate::error::{MathError, OrdstateError, StorageError, TransitionError};
+use crate::replay::codec::{
+    MAX_RECORD_BYTES, PERSPECTIVE_CLIENT, decode_client_input, encode_client_input,
+};
+use crate::replay::sha256::compute_config_digest;
+use crate::state::invariants::check_client_order_invariants;
+use crate::state::ledger::{
+    ExecEntry, ExecIdScope, LedgerPool, ReportKind, SeenReportEntry, advance_exec_boundary,
+    check_freshness_barrier,
+};
+use crate::state::order::{OrderState, OrderView, PendingCancel, PendingReplace};
+use crate::storage::alias_index::AliasIndex;
+use crate::storage::slab::Slab;
+use crate::types::config::RegistryConfig;
+use crate::types::enums::{
+    AckState, ClosureSource, ClosureState, CxlRejReason, CxlRejResponseTo, ExecRestatementReason,
+    LocalRejectReason, OrdRejReason, OrdType, QueryReason, ReconcileReason, ReportedStatus, Side,
+    TimeInForce,
+};
+use crate::types::fixed::{NonZeroQty, Price, Qty, RawNotional, RawPrice, RawQty, validate_scale};
+use crate::types::ids::{
+    ClOrdId, ExecId, ExtId, InstrumentId, ObsBoundary, OrderKey, OrderRef, UserData, VenueOrderId,
+};
+use crate::types::outcomes::{ApplyResult, IgnoreReason, Outcome, UncertainReason};
+use crate::types::output_buf::StagedOutputs;
+use crate::types::time::{DeadlineRev, Timestamp};
+
+/// Convergent client-side order state machine registry.
+///
+/// Pre-allocates all slab, alias, ledger, and seen-report storage once in
+/// [`ClientRegistry::try_new`] and performs zero heap allocations on [`Self::apply`].
+#[derive(Debug, Clone)]
+pub struct ClientRegistry {
+    config: RegistryConfig,
+    config_digest: [u8; 32],
+    slab: Slab<OrderState>,
+    aliases: AliasIndex,
+    ledger: LedgerPool,
+    last_record_buf: [u8; MAX_RECORD_BYTES],
+    last_record_len: usize,
+}
+
+// Compile-time `Send` assertion.
+const _: () = {
+    const fn assert_send<T: Send>() {}
+    assert_send::<ClientRegistry>();
+};
+
+impl ClientRegistry {
+    /// Creates a new pre-allocated [`ClientRegistry`].
+    ///
+    /// # Errors
+    /// Returns [`OrdstateError::Validation`] if `config` violates capacity minimums.
+    pub fn try_new(config: RegistryConfig) -> Result<Self, OrdstateError> {
+        config.validate_client()?;
+        Ok(Self {
+            config_digest: compute_config_digest(PERSPECTIVE_CLIENT, &config),
+            slab: Slab::new(config.max_orders),
+            aliases: AliasIndex::new(
+                config.max_orders,
+                config.max_aliases,
+                config.max_aliases_per_order,
+                config.hash_seed,
+            ),
+            ledger: LedgerPool::new(
+                ExecIdScope::PerOrder,
+                config.max_orders,
+                config.max_ledger_entries,
+                config.max_execs_per_order,
+                config.max_seen_reports,
+                config.hash_seed,
+            ),
+            last_record_buf: [0u8; MAX_RECORD_BYTES],
+            last_record_len: 0,
+            config,
+        })
+    }
+
+    /// Returns the registry configuration.
+    #[inline]
+    #[must_use]
+    pub const fn config(&self) -> &RegistryConfig {
+        &self.config
+    }
+
+    /// Returns the canonical 32-byte SHA-256 `config_digest` for replay log headers.
+    #[inline]
+    #[must_use]
+    pub const fn config_digest(&self) -> [u8; 32] {
+        self.config_digest
+    }
+
+    /// Returns the canonical binary replay record cached by the most recent non-error `apply()`.
+    #[inline]
+    #[must_use]
+    pub fn last_record(&self) -> &[u8] {
+        self.last_record_buf
+            .get(..self.last_record_len)
+            .unwrap_or(&[])
+    }
+
+    /// Decodes and replays a canonical binary input record while suppressing all side-effect outputs.
+    ///
+    /// # Errors
+    /// Returns [`OrdstateError::Replay`] on malformed/unsupported bytes, or any domain error from `apply`.
+    #[must_use = "ignoring replay results is always a bug"]
+    pub fn replay_record(
+        &mut self,
+        record: &[u8],
+        out_buf: &mut [Option<ClientOutput>],
+    ) -> Result<ApplyResult, OrdstateError> {
+        let input = decode_client_input(record)?;
+        let mut tmp = [None; crate::types::output_buf::MAX_OUTPUTS_PER_CALL];
+        let mut res = self.apply(input, &mut tmp)?;
+        let mut staged = StagedOutputs::new();
+        for out in tmp.iter().take(res.outputs_written).flatten() {
+            if !out.is_side_effect() {
+                staged.push(*out)?;
+            }
+        }
+        let written = staged.flush_to(out_buf, ClientOutput::arena_bytes)?;
+        res.outputs_written = written;
+        Ok(res)
+    }
+
+    /// Returns the number of currently live orders.
+    #[inline]
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        self.slab.len()
+    }
+
+    /// Returns `true` if no live orders are stored.
+    #[inline]
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.slab.is_empty()
+    }
+
+    /// Resolves a `ClOrdId` to its live [`OrderKey`].
+    #[inline]
+    #[must_use]
+    pub fn resolve_cl_ord_id(&self, id: &ClOrdId) -> Option<OrderKey> {
+        self.aliases.resolve_cl_ord_id(id)
+    }
+
+    /// Resolves a `VenueOrderId` to its live [`OrderKey`].
+    #[inline]
+    #[must_use]
+    pub fn resolve_venue_order_id(&self, id: &VenueOrderId) -> Option<OrderKey> {
+        self.aliases.resolve_venue_order_id(id)
+    }
+
+    /// Returns a read-only [`OrderView`] for `key`.
+    ///
+    /// # Errors
+    /// Returns [`OrdstateError::Storage`] (`StaleOrderKey`) if `key` is not live.
+    #[inline]
+    pub fn get_order(&self, key: OrderKey) -> Result<OrderView, OrdstateError> {
+        let order = self.slab.get(key)?;
+        Ok(order.to_client_view(
+            key,
+            self.ledger.ledger_remaining_share(key.slot_index()),
+            self.ledger.seen_reports_remaining(),
+        ))
+    }
+
+    /// Returns the active `ClOrdId` for `key`.
+    ///
+    /// # Errors
+    /// Returns [`OrdstateError::Storage`] (`StaleOrderKey`) if `key` is not live.
+    #[inline]
+    pub fn get_cl_ord_id(&self, key: OrderKey) -> Result<ClOrdId, OrdstateError> {
+        Ok(self.slab.get(key)?.active_cl_ord_id)
+    }
+
+    /// Returns the active `VenueOrderId` for `key`, if assigned.
+    ///
+    /// # Errors
+    /// Returns [`OrdstateError::Storage`] (`StaleOrderKey`) if `key` is not live.
+    #[inline]
+    pub fn get_venue_order_id(&self, key: OrderKey) -> Result<Option<VenueOrderId>, OrdstateError> {
+        Ok(self.slab.get(key)?.active_venue_order_id)
+    }
+
+    /// Returns the `InstrumentId` for `key`.
+    ///
+    /// # Errors
+    /// Returns [`OrdstateError::Storage`] (`StaleOrderKey`) if `key` is not live.
+    #[inline]
+    pub fn get_instrument_id(&self, key: OrderKey) -> Result<InstrumentId, OrdstateError> {
+        Ok(self.slab.get(key)?.instrument_id)
+    }
+
+    /// Returns the in-flight pending cancel request `ClOrdId`, if any.
+    ///
+    /// # Errors
+    /// Returns [`OrdstateError::Storage`] (`StaleOrderKey`) if `key` is not live.
+    #[inline]
+    pub fn get_pending_cancel_id(&self, key: OrderKey) -> Result<Option<ClOrdId>, OrdstateError> {
+        Ok(self.slab.get(key)?.pending_cancel.map(|p| p.req_cl_ord_id))
+    }
+
+    /// Returns the in-flight pending replace request `ClOrdId`, if any.
+    ///
+    /// # Errors
+    /// Returns [`OrdstateError::Storage`] (`StaleOrderKey`) if `key` is not live.
+    #[inline]
+    pub fn get_pending_replace_id(&self, key: OrderKey) -> Result<Option<ClOrdId>, OrdstateError> {
+        Ok(self.slab.get(key)?.pending_replace.map(|p| p.req_cl_ord_id))
+    }
+
+    /// Iterates over all live [`OrderKey`]s in ascending `slot_index` order.
+    #[inline]
+    pub fn iter_orders(&self) -> impl Iterator<Item = OrderKey> + '_ {
+        self.slab.iter_keys()
+    }
+
+    /// Exports an [`OrderSnapshot`] suitable for [`ClientInput::AdoptOrder`] in a fresh registry.
+    ///
+    /// # Errors
+    /// Returns [`OrdstateError::Storage`] (`StaleOrderKey`) if `key` is not live.
+    #[inline(never)]
+    pub fn export_order(&self, key: OrderKey) -> Result<OrderSnapshot, OrdstateError> {
+        let o = self.slab.get(key)?;
+        let (eff_cum, eff_leaves) = o.client_effective_quantities();
+        Ok(OrderSnapshot {
+            side: o.side,
+            ord_type: o.ord_type,
+            tif: o.tif,
+            ack: o.ack,
+            closure: o.closure,
+            reported_status: Some(ReportedStatus::new(
+                o.project_client_ord_status().to_fix_byte(),
+            )),
+            order_qty: NonZeroQty::try_new(o.order_qty.get(), o.accepted_qty_scale)?,
+            limit_px: match o.limit_px {
+                Some(p) => Some(Price::try_new(p.get(), o.accepted_price_scale)?),
+                None => None,
+            },
+            stop_px: match o.stop_px {
+                Some(p) => Some(Price::try_new(p.get(), o.accepted_price_scale)?),
+                None => None,
+            },
+            expire_at: o.expire_at,
+            cum_qty: Qty::try_new(eff_cum.get(), o.acct_qty_scale)?,
+            leaves_qty: Some(Qty::try_new(eff_leaves.get(), o.acct_qty_scale)?),
+            avg_px: o.avg_px()?,
+            obs_boundary: o
+                .cutover
+                .or(o.last_exec_boundary)
+                .or(o.last_lifecycle_boundary),
+        })
+    }
+
+    /// Applies one [`ClientInput`], writing emitted outputs into `out_buf`.
+    ///
+    /// # Errors
+    /// Returns [`OrdstateError`] on invalid local commands, stale `OrderKey`,
+    /// capacity exhaustion on commands, or insufficient `out_buf` length.
+    #[must_use = "ignoring client apply results and outputs is always a bug"]
+    pub fn apply(
+        &mut self,
+        input: ClientInput,
+        out_buf: &mut [Option<ClientOutput>],
+    ) -> Result<ApplyResult, OrdstateError> {
+        let res = match input {
+            ClientInput::SendNew {
+                cl_ord_id,
+                instrument_id,
+                side,
+                ord_type,
+                tif,
+                term_price_scale,
+                term_qty_scale,
+                qty,
+                limit_px,
+                stop_px,
+                expire_at,
+                user_data,
+                ts,
+            } => self.on_send_new(
+                cl_ord_id,
+                instrument_id,
+                side,
+                ord_type,
+                tif,
+                term_price_scale,
+                term_qty_scale,
+                qty,
+                limit_px,
+                stop_px,
+                expire_at,
+                user_data,
+                ts,
+                out_buf,
+            ),
+            ClientInput::SendCancel {
+                req_cl_ord_id,
+                target,
+                ts,
+            } => self.on_send_cancel(req_cl_ord_id, target, ts, out_buf),
+            ClientInput::SendReplace {
+                req_cl_ord_id,
+                target,
+                new_qty,
+                new_limit_px,
+                new_stop_px,
+                new_expire_at,
+                ts,
+            } => self.on_send_replace(
+                req_cl_ord_id,
+                target,
+                new_qty,
+                new_limit_px,
+                new_stop_px,
+                new_expire_at,
+                ts,
+                out_buf,
+            ),
+            ClientInput::SendFailed {
+                req_cl_ord_id,
+                reason,
+                ts,
+            } => self.on_send_failed(req_cl_ord_id, reason, ts, out_buf),
+            ClientInput::SendAmbiguous { req_cl_ord_id, ts } => {
+                self.on_send_ambiguous(req_cl_ord_id, ts, out_buf)
+            }
+            ClientInput::OrderNotFound {
+                target,
+                req_cl_ord_id,
+                after_completed_send,
+                obs_boundary,
+                ts,
+            } => self.on_order_not_found(
+                target,
+                req_cl_ord_id,
+                after_completed_send,
+                obs_boundary,
+                ts,
+                out_buf,
+            ),
+            ClientInput::OnAckNew {
+                target,
+                cl_ord_id,
+                venue_order_id,
+                obs_boundary,
+                ts,
+            } => self.on_ack_new(target, cl_ord_id, venue_order_id, obs_boundary, ts, out_buf),
+            ClientInput::OnRejectNew {
+                target,
+                cl_ord_id,
+                venue_order_id,
+                obs_boundary,
+                reason,
+                venue_code,
+                ts,
+            } => self.on_reject_new(
+                target,
+                cl_ord_id,
+                venue_order_id,
+                obs_boundary,
+                reason,
+                venue_code,
+                ts,
+                out_buf,
+            ),
+            ClientInput::OnExecution {
+                target,
+                cl_ord_id,
+                venue_order_id,
+                obs_boundary,
+                exec_id,
+                last_qty,
+                last_px,
+                reported_cum,
+                reported_leaves,
+                reported_avg_px,
+                reported_status,
+                alias_segment,
+                freshness_proven,
+                ts,
+            } => self.on_execution(
+                target,
+                cl_ord_id,
+                venue_order_id,
+                obs_boundary,
+                exec_id,
+                last_qty,
+                last_px,
+                reported_cum,
+                reported_leaves,
+                reported_avg_px,
+                reported_status,
+                alias_segment,
+                freshness_proven,
+                ts,
+                out_buf,
+            ),
+            ClientInput::OnCanceled {
+                target,
+                cl_ord_id,
+                venue_order_id,
+                obs_boundary,
+                reported_cum,
+                reported_leaves,
+                reported_avg_px,
+                ts,
+            } => self.on_canceled(
+                target,
+                cl_ord_id,
+                venue_order_id,
+                obs_boundary,
+                reported_cum,
+                reported_leaves,
+                reported_avg_px,
+                ts,
+                out_buf,
+            ),
+            ClientInput::OnReplaced {
+                target,
+                cl_ord_id,
+                venue_order_id,
+                obs_boundary,
+                req_cl_ord_id,
+                unsolicited,
+                new_venue_order_id,
+                new_qty,
+                new_limit_px,
+                new_stop_px,
+                new_expire_at,
+                resets_cum_baseline,
+                ts,
+            } => self.on_replaced(
+                target,
+                cl_ord_id,
+                venue_order_id,
+                obs_boundary,
+                req_cl_ord_id,
+                unsolicited,
+                new_venue_order_id,
+                new_qty,
+                new_limit_px,
+                new_stop_px,
+                new_expire_at,
+                resets_cum_baseline,
+                ts,
+                out_buf,
+            ),
+            ClientInput::OnExpired {
+                target,
+                cl_ord_id,
+                venue_order_id,
+                obs_boundary,
+                reported_cum,
+                ts,
+            } => self.on_expired(
+                target,
+                cl_ord_id,
+                venue_order_id,
+                obs_boundary,
+                reported_cum,
+                ts,
+                out_buf,
+            ),
+            ClientInput::OnCancelReject {
+                target,
+                cl_ord_id,
+                venue_order_id,
+                obs_boundary,
+                req_cl_ord_id,
+                response_to,
+                reason,
+                reported_status,
+                venue_code,
+                ts,
+            } => self.on_cancel_reject(
+                target,
+                cl_ord_id,
+                venue_order_id,
+                obs_boundary,
+                req_cl_ord_id,
+                response_to,
+                reason,
+                reported_status,
+                venue_code,
+                ts,
+                out_buf,
+            ),
+            ClientInput::OnRestated {
+                target,
+                cl_ord_id,
+                venue_order_id,
+                obs_boundary,
+                restatement_reason,
+                new_qty,
+                new_limit_px,
+                new_stop_px,
+                reported_status,
+                ts,
+            } => self.on_restated(
+                target,
+                cl_ord_id,
+                venue_order_id,
+                obs_boundary,
+                restatement_reason,
+                new_qty,
+                new_limit_px,
+                new_stop_px,
+                reported_status,
+                ts,
+                out_buf,
+            ),
+            ClientInput::OnTradeCancel {
+                target,
+                cl_ord_id,
+                venue_order_id,
+                obs_boundary,
+                exec_id,
+                exec_ref_id,
+                rev_num,
+                reported_cum,
+                reported_leaves,
+                reported_status,
+                freshness_proven,
+                predecessor_proven,
+                ts,
+            } => self.on_trade_cancel(
+                target,
+                cl_ord_id,
+                venue_order_id,
+                obs_boundary,
+                exec_id,
+                exec_ref_id,
+                rev_num,
+                reported_cum,
+                reported_leaves,
+                reported_status,
+                freshness_proven,
+                predecessor_proven,
+                ts,
+                out_buf,
+            ),
+            ClientInput::OnTradeCorrect {
+                target,
+                cl_ord_id,
+                venue_order_id,
+                obs_boundary,
+                exec_id,
+                exec_ref_id,
+                rev_num,
+                new_qty,
+                new_px,
+                reported_cum,
+                reported_leaves,
+                reported_status,
+                freshness_proven,
+                predecessor_proven,
+                ts,
+            } => self.on_trade_correct(
+                target,
+                cl_ord_id,
+                venue_order_id,
+                obs_boundary,
+                exec_id,
+                exec_ref_id,
+                rev_num,
+                new_qty,
+                new_px,
+                reported_cum,
+                reported_leaves,
+                reported_status,
+                freshness_proven,
+                predecessor_proven,
+                ts,
+                out_buf,
+            ),
+            ClientInput::OnOrderSnapshot {
+                target,
+                cl_ord_id,
+                venue_order_id,
+                snapshot,
+                authoritative,
+                cutover_proven,
+                resolved_cancel_req_id,
+                resolved_replace_req_id,
+                ts,
+            } => self.on_order_snapshot(
+                target,
+                cl_ord_id,
+                venue_order_id,
+                snapshot,
+                authoritative,
+                cutover_proven,
+                resolved_cancel_req_id,
+                resolved_replace_req_id,
+                ts,
+                out_buf,
+            ),
+            ClientInput::AdoptOrder {
+                cl_ord_id,
+                venue_order_id,
+                instrument_id,
+                snapshot,
+                user_data,
+                ts,
+            } => self.on_adopt_order(
+                cl_ord_id,
+                venue_order_id,
+                instrument_id,
+                snapshot,
+                user_data,
+                ts,
+                out_buf,
+            ),
+            ClientInput::ClientTimer {
+                key,
+                deadline_rev,
+                now,
+            } => self.on_client_timer(key, deadline_rev, now, out_buf),
+            ClientInput::ClientPurge {
+                key,
+                confirm_discard_history,
+                ts,
+            } => self.on_client_purge(key, confirm_discard_history, ts, out_buf),
+        };
+
+        if res.is_ok() {
+            if let Ok(len) = encode_client_input(&input, &mut self.last_record_buf) {
+                self.last_record_len = len;
+            }
+        }
+
+        #[cfg(feature = "strict-invariants")]
+        if res.is_ok() {
+            self.check_invariants()?;
+        }
+
+        res
+    }
+
+    /// Validates all order-local and registry-level invariants.
+    ///
+    /// # Errors
+    /// Returns [`OrdstateError::Validation`] if any invariant is violated.
+    pub fn check_invariants(&self) -> Result<(), OrdstateError> {
+        for (key, order) in self.slab.iter() {
+            check_client_order_invariants(order)?;
+            if !order.history_incomplete {
+                let expected = self
+                    .ledger
+                    .sum_order_notional(key.slot_index(), order.acct_price_scale)?;
+                if order.notional != expected {
+                    return Err(OrdstateError::validation(
+                        "client order notional disagrees with active ledger sum",
+                    ));
+                }
+            }
+        }
+        for (_, key) in self.aliases.iter_cl_ord_ids() {
+            if self.slab.get(key).is_err() {
+                return Err(OrdstateError::validation(
+                    "dangling ClOrdId in client alias index",
+                ));
+            }
+        }
+        for (_, key) in self.aliases.iter_venue_order_ids() {
+            if self.slab.get(key).is_err() {
+                return Err(OrdstateError::validation(
+                    "dangling VenueOrderId in client alias index",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn resolve_target(&self, target: OrderRef) -> Result<Option<OrderKey>, OrdstateError> {
+        match target {
+            OrderRef::Key(k) => {
+                let _ = self.slab.get(k)?;
+                Ok(Some(k))
+            }
+            OrderRef::ClOrdId(id) => Ok(self.aliases.resolve_cl_ord_id(&id)),
+            OrderRef::VenueOrderId(id) => Ok(self.aliases.resolve_venue_order_id(&id)),
+        }
+    }
+
+    fn check_staged_collision(
+        &mut self,
+        key: OrderKey,
+        cl_ord_id: Option<ClOrdId>,
+        venue_order_id: Option<VenueOrderId>,
+        out_buf: &mut [Option<ClientOutput>],
+    ) -> Result<Option<ApplyResult>, OrdstateError> {
+        let Some((colliding_order_key, colliding_id)) =
+            self.aliases
+                .check_collision(key, cl_ord_id.as_ref(), venue_order_id.as_ref())
+        else {
+            return Ok(None);
+        };
+
+        let mut staged = StagedOutputs::new();
+        staged.push(ClientOutput::AliasCollision {
+            order_key: key,
+            colliding_order_key,
+            colliding_id,
+        })?;
+        staged.push(ClientOutput::ReconciliationRequired {
+            order_key: key,
+            reason: ReconcileReason::AliasCollision,
+        })?;
+        staged.push(ClientOutput::QueryOrder {
+            order_key: key,
+            reason: QueryReason::ReconciliationRequired,
+        })?;
+        let written = staged.flush_to(out_buf, ClientOutput::arena_bytes)?;
+
+        if let Ok(o) = self.slab.get_mut(key) {
+            o.needs_reconciliation = true;
+        }
+
+        Ok(Some(ApplyResult {
+            key: Some(key),
+            outcome: Outcome::Uncertain(UncertainReason::AliasCollision),
+            outputs_written: written,
+        }))
+    }
+
+    fn bind_fact_aliases(
+        &mut self,
+        key: OrderKey,
+        order: &mut OrderState,
+        cl_ord_id: Option<ClOrdId>,
+        venue_order_id: Option<VenueOrderId>,
+        staged: &mut StagedOutputs<ClientOutput>,
+    ) -> Result<(), OrdstateError> {
+        let mut cap_hit = false;
+        if let Some(vid) = venue_order_id {
+            if order.active_venue_order_id.is_none() || order.active_venue_order_id != Some(vid) {
+                match self.aliases.bind_venue_order_id(key, vid) {
+                    Ok(()) => {
+                        if order.active_venue_order_id.is_none() {
+                            order.active_venue_order_id = Some(vid);
+                        }
+                    }
+                    Err(StorageError::CapacityExceeded { .. }) => {
+                        cap_hit = true;
+                    }
+                    Err(_) => {}
+                }
+            }
+        }
+        if let Some(cl) = cl_ord_id {
+            if let Err(StorageError::CapacityExceeded { .. }) =
+                self.aliases.bind_extra_cl_ord_id(key, cl)
+            {
+                cap_hit = true;
+            }
+        }
+        if cap_hit {
+            order.needs_reconciliation = true;
+            staged.push(ClientOutput::AliasCapacityExceeded { order_key: key })?;
+            staged.push(ClientOutput::ReconciliationRequired {
+                order_key: key,
+                reason: ReconcileReason::AliasCapacityExceeded,
+            })?;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn on_send_new(
+        &mut self,
+        cl_ord_id: ClOrdId,
+        instrument_id: InstrumentId,
+        side: Side,
+        ord_type: OrdType,
+        tif: TimeInForce,
+        term_price_scale: u8,
+        term_qty_scale: u8,
+        qty: NonZeroQty,
+        limit_px: Option<Price>,
+        stop_px: Option<Price>,
+        expire_at: Option<Timestamp>,
+        user_data: UserData,
+        _ts: Timestamp,
+        out_buf: &mut [Option<ClientOutput>],
+    ) -> Result<ApplyResult, OrdstateError> {
+        validate_scale(term_price_scale)?;
+        validate_scale(term_qty_scale)?;
+        if tif.requires_expire_at() && expire_at.is_none() {
+            return Err(OrdstateError::validation("day/gtd requires expire_at"));
+        }
+        validate_ord_type_prices(ord_type, limit_px, stop_px)?;
+        let raw_qty = qty.rescale_to_command_scale(term_qty_scale)?;
+        let raw_limit = match limit_px {
+            Some(p) => Some(p.rescale_to_command_scale(term_price_scale)?),
+            None => None,
+        };
+        let raw_stop = match stop_px {
+            Some(p) => Some(p.rescale_to_command_scale(term_price_scale)?),
+            None => None,
+        };
+
+        if self.aliases.resolve_cl_ord_id(&cl_ord_id).is_some() {
+            return Err(StorageError::DuplicateClOrdId.into());
+        }
+        if !self.slab.has_capacity() {
+            return Err(StorageError::CapacityExceeded {
+                resource: "order_slab",
+            }
+            .into());
+        }
+        if !self.aliases.has_cl_capacity(1) {
+            return Err(StorageError::CapacityExceeded {
+                resource: "cl_ord_id_index",
+            }
+            .into());
+        }
+
+        let req_outputs = if expire_at.is_some() { 2 } else { 1 };
+        if out_buf.len() < req_outputs {
+            return Err(StorageError::BufferTooSmall {
+                outputs_required: req_outputs,
+                arena_required: cl_ord_id.len() + instrument_id.len(),
+            }
+            .into());
+        }
+
+        let order = OrderState {
+            ack: AckState::Unacknowledged,
+            closure: ClosureState::Open,
+            closure_source: None,
+            instrument_id,
+            side,
+            ord_type,
+            tif,
+            term_price_scale,
+            term_qty_scale,
+            accepted_price_scale: term_price_scale,
+            accepted_qty_scale: term_qty_scale,
+            order_qty: raw_qty,
+            limit_px: raw_limit,
+            stop_px: raw_stop,
+            expire_at,
+            deadline_rev: DeadlineRev::INITIAL,
+            is_triggered: false,
+            acct_price_scale: term_price_scale,
+            acct_qty_scale: term_qty_scale,
+            cum_executed: RawQty::ZERO,
+            cum_adjustments: 0,
+            cum_accounted: RawQty::ZERO,
+            notional: RawNotional::ZERO,
+            cum_reported: RawQty::ZERO,
+            reported_leaves: None,
+            reported_avg_px: None,
+            pending_cancel: None,
+            pending_replace: None,
+            needs_reconciliation: false,
+            history_incomplete: false,
+            unbounded_anchor: false,
+            cutover: None,
+            last_exec_boundary: None,
+            last_lifecycle_boundary: None,
+            last_terms_boundary: None,
+            last_snapshot_boundary: None,
+            active_cl_ord_id: cl_ord_id,
+            active_venue_order_id: None,
+            cum_baseline: RawQty::ZERO,
+            user_data,
+        };
+
+        let key = self.slab.alloc(order)?;
+        self.aliases.bind_initial_cl_ord_id(key, cl_ord_id)?;
+
+        let mut staged = StagedOutputs::new();
+        staged.push(ClientOutput::SendNewOrder {
+            order_key: key,
+            cl_ord_id,
+            instrument_id,
+            side,
+            ord_type,
+            tif,
+            term_price_scale,
+            term_qty_scale,
+            qty: qty.as_qty(),
+            limit_px,
+            stop_px,
+            expire_at,
+        })?;
+        if let Some(exp) = expire_at {
+            staged.push(ClientOutput::ScheduleTimer {
+                order_key: key,
+                deadline_rev: DeadlineRev::INITIAL,
+                expire_at: exp,
+            })?;
+        }
+        let written = staged.flush_to(out_buf, ClientOutput::arena_bytes)?;
+
+        Ok(ApplyResult {
+            key: Some(key),
+            outcome: Outcome::Applied,
+            outputs_written: written,
+        })
+    }
+
+    fn on_send_cancel(
+        &mut self,
+        req_cl_ord_id: ClOrdId,
+        target: OrderRef,
+        _ts: Timestamp,
+        out_buf: &mut [Option<ClientOutput>],
+    ) -> Result<ApplyResult, OrdstateError> {
+        let Some(key) = self.resolve_target(target)? else {
+            return Ok(ApplyResult {
+                key: None,
+                outcome: Outcome::Ignored(IgnoreReason::UnknownOrder),
+                outputs_written: 0,
+            });
+        };
+        let order = *self.slab.get(key)?;
+
+        if self.aliases.resolve_cl_ord_id(&req_cl_ord_id).is_some() {
+            return Err(StorageError::DuplicateClOrdId.into());
+        }
+        if order.pending_cancel.is_some() {
+            return Err(TransitionError::AlreadyPending.into());
+        }
+        if order.closure.is_closed() {
+            let local_reconcile = order.closure_source == Some(ClosureSource::LocalInference)
+                && order.needs_reconciliation;
+            if !local_reconcile {
+                return Err(TransitionError::OrderClosed.into());
+            }
+        } else {
+            let (cum, leaves) = order.client_effective_quantities();
+            if leaves.get() == 0 && cum.get() > 0 && !order.needs_reconciliation {
+                return Err(TransitionError::AlreadyFilled.into());
+            }
+        }
+        if !self.aliases.has_cl_capacity(1) {
+            return Err(StorageError::CapacityExceeded {
+                resource: "cl_ord_id_index",
+            }
+            .into());
+        }
+
+        let mut staged = StagedOutputs::new();
+        staged.push(ClientOutput::SendCancelRequest {
+            order_key: key,
+            req_cl_ord_id,
+            orig_cl_ord_id: order.active_cl_ord_id,
+            venue_order_id: order.active_venue_order_id,
+        })?;
+        let written = staged.flush_to(out_buf, ClientOutput::arena_bytes)?;
+
+        self.aliases.pin_pending_cancel(key, req_cl_ord_id)?;
+        self.slab.get_mut(key)?.pending_cancel = Some(PendingCancel { req_cl_ord_id });
+
+        Ok(ApplyResult {
+            key: Some(key),
+            outcome: Outcome::Applied,
+            outputs_written: written,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn on_send_replace(
+        &mut self,
+        req_cl_ord_id: ClOrdId,
+        target: OrderRef,
+        new_qty: NonZeroQty,
+        new_limit_px: Option<Price>,
+        new_stop_px: Option<Price>,
+        new_expire_at: Option<Timestamp>,
+        _ts: Timestamp,
+        out_buf: &mut [Option<ClientOutput>],
+    ) -> Result<ApplyResult, OrdstateError> {
+        let Some(key) = self.resolve_target(target)? else {
+            return Ok(ApplyResult {
+                key: None,
+                outcome: Outcome::Ignored(IgnoreReason::UnknownOrder),
+                outputs_written: 0,
+            });
+        };
+        let order = *self.slab.get(key)?;
+
+        if order.needs_reconciliation {
+            return Err(TransitionError::ReconciliationPending.into());
+        }
+        if order.closure.is_closed() {
+            return Err(TransitionError::OrderClosed.into());
+        }
+        if order.pending_replace.is_some() || order.pending_cancel.is_some() {
+            return Err(TransitionError::AlreadyPending.into());
+        }
+        if order.ack == AckState::Unacknowledged {
+            return Err(OrdstateError::invalid_transition(
+                "cannot replace unacknowledged order",
+            ));
+        }
+        let (cum, leaves) = order.client_effective_quantities();
+        if leaves.get() == 0 && cum.get() > 0 {
+            return Err(TransitionError::AlreadyFilled.into());
+        }
+        if order.tif.requires_expire_at() && new_expire_at.is_none() {
+            return Err(OrdstateError::validation(
+                "day/gtd replace requires expire_at",
+            ));
+        }
+        validate_ord_type_prices(order.ord_type, new_limit_px, new_stop_px)?;
+        let raw_qty = new_qty.rescale_to_command_scale(order.term_qty_scale)?;
+        let raw_limit = match new_limit_px {
+            Some(p) => Some(p.rescale_to_command_scale(order.term_price_scale)?),
+            None => None,
+        };
+        let raw_stop = match new_stop_px {
+            Some(p) => Some(p.rescale_to_command_scale(order.term_price_scale)?),
+            None => None,
+        };
+        if self.aliases.resolve_cl_ord_id(&req_cl_ord_id).is_some() {
+            return Err(StorageError::DuplicateClOrdId.into());
+        }
+        if !self.aliases.has_cl_capacity(1) {
+            return Err(StorageError::CapacityExceeded {
+                resource: "cl_ord_id_index",
+            }
+            .into());
+        }
+
+        let mut staged = StagedOutputs::new();
+        staged.push(ClientOutput::SendReplaceRequest {
+            order_key: key,
+            req_cl_ord_id,
+            orig_cl_ord_id: order.active_cl_ord_id,
+            venue_order_id: order.active_venue_order_id,
+            term_price_scale: order.term_price_scale,
+            term_qty_scale: order.term_qty_scale,
+            new_qty: new_qty.as_qty(),
+            new_limit_px,
+            new_stop_px,
+            new_expire_at,
+        })?;
+        let written = staged.flush_to(out_buf, ClientOutput::arena_bytes)?;
+
+        self.aliases.pin_pending_replace(key, req_cl_ord_id)?;
+        self.slab.get_mut(key)?.pending_replace = Some(PendingReplace {
+            req_cl_ord_id,
+            new_qty: raw_qty,
+            new_limit_px: raw_limit,
+            new_stop_px: raw_stop,
+            new_expire_at,
+        });
+
+        Ok(ApplyResult {
+            key: Some(key),
+            outcome: Outcome::Applied,
+            outputs_written: written,
+        })
+    }
+
+    fn on_send_failed(
+        &mut self,
+        req_cl_ord_id: ClOrdId,
+        _reason: LocalRejectReason,
+        _ts: Timestamp,
+        out_buf: &mut [Option<ClientOutput>],
+    ) -> Result<ApplyResult, OrdstateError> {
+        let Some(key) = self.aliases.resolve_cl_ord_id(&req_cl_ord_id) else {
+            return Ok(ApplyResult {
+                key: None,
+                outcome: Outcome::Ignored(IgnoreReason::UnknownOrder),
+                outputs_written: 0,
+            });
+        };
+        let mut next = *self.slab.get(key)?;
+        let mut staged = StagedOutputs::new();
+
+        if next.pending_cancel.map(|p| p.req_cl_ord_id) == Some(req_cl_ord_id) {
+            next.pending_cancel = None;
+            self.aliases.retire_pending_cancel(key);
+            *self.slab.get_mut(key)? = next;
+            return Ok(ApplyResult {
+                key: Some(key),
+                outcome: Outcome::Applied,
+                outputs_written: 0,
+            });
+        }
+        if next.pending_replace.map(|p| p.req_cl_ord_id) == Some(req_cl_ord_id) {
+            next.pending_replace = None;
+            self.aliases.retire_pending_replace(key);
+            *self.slab.get_mut(key)? = next;
+            return Ok(ApplyResult {
+                key: Some(key),
+                outcome: Outcome::Applied,
+                outputs_written: 0,
+            });
+        }
+        if next.ack == AckState::Unacknowledged
+            && !next.closure.is_closed()
+            && next.active_cl_ord_id == req_cl_ord_id
+        {
+            next.closure = ClosureState::Rejected;
+            next.closure_source = Some(ClosureSource::LocalInference);
+            if next.expire_at.is_some() {
+                staged.push(ClientOutput::CancelTimer {
+                    order_key: key,
+                    deadline_rev: next.deadline_rev,
+                })?;
+            }
+            staged.push(ClientOutput::OrderClosed {
+                order_key: key,
+                closure: ClosureState::Rejected,
+                closure_source: ClosureSource::LocalInference,
+            })?;
+            let written = staged.flush_to(out_buf, ClientOutput::arena_bytes)?;
+            *self.slab.get_mut(key)? = next;
+            return Ok(ApplyResult {
+                key: Some(key),
+                outcome: Outcome::Applied,
+                outputs_written: written,
+            });
+        }
+
+        Ok(ApplyResult {
+            key: Some(key),
+            outcome: Outcome::Ignored(IgnoreReason::Stale),
+            outputs_written: 0,
+        })
+    }
+
+    fn on_send_ambiguous(
+        &mut self,
+        req_cl_ord_id: ClOrdId,
+        _ts: Timestamp,
+        out_buf: &mut [Option<ClientOutput>],
+    ) -> Result<ApplyResult, OrdstateError> {
+        let Some(key) = self.aliases.resolve_cl_ord_id(&req_cl_ord_id) else {
+            return Ok(ApplyResult {
+                key: None,
+                outcome: Outcome::Ignored(IgnoreReason::UnknownOrder),
+                outputs_written: 0,
+            });
+        };
+        let order = *self.slab.get(key)?;
+        let matches = (order.ack == AckState::Unacknowledged
+            && !order.closure.is_closed()
+            && order.active_cl_ord_id == req_cl_ord_id)
+            || order.pending_cancel.map(|p| p.req_cl_ord_id) == Some(req_cl_ord_id)
+            || order.pending_replace.map(|p| p.req_cl_ord_id) == Some(req_cl_ord_id);
+
+        if !matches {
+            return Ok(ApplyResult {
+                key: Some(key),
+                outcome: Outcome::Ignored(IgnoreReason::Stale),
+                outputs_written: 0,
+            });
+        }
+
+        let mut staged = StagedOutputs::new();
+        staged.push(ClientOutput::ReconciliationRequired {
+            order_key: key,
+            reason: ReconcileReason::AmbiguousDelivery,
+        })?;
+        staged.push(ClientOutput::QueryOrder {
+            order_key: key,
+            reason: QueryReason::AmbiguousDelivery,
+        })?;
+        let written = staged.flush_to(out_buf, ClientOutput::arena_bytes)?;
+
+        self.slab.get_mut(key)?.needs_reconciliation = true;
+        Ok(ApplyResult {
+            key: Some(key),
+            outcome: Outcome::Applied,
+            outputs_written: written,
+        })
+    }
+
+    fn on_order_not_found(
+        &mut self,
+        target: OrderRef,
+        req_cl_ord_id: ClOrdId,
+        after_completed_send: bool,
+        obs_boundary: Option<ObsBoundary>,
+        _ts: Timestamp,
+        out_buf: &mut [Option<ClientOutput>],
+    ) -> Result<ApplyResult, OrdstateError> {
+        let Some(key) = self.resolve_target(target)? else {
+            return Ok(ApplyResult {
+                key: None,
+                outcome: Outcome::Ignored(IgnoreReason::UnknownOrder),
+                outputs_written: 0,
+            });
+        };
+        let mut next = *self.slab.get(key)?;
+        if next.closure.is_closed() {
+            return Ok(ApplyResult {
+                key: Some(key),
+                outcome: Outcome::Ignored(IgnoreReason::AlreadyTerminal),
+                outputs_written: 0,
+            });
+        }
+
+        let wm = compare_watermark(next.last_lifecycle_boundary, obs_boundary);
+        if next.ack == AckState::Unacknowledged
+            && next.cum_executed.get() == 0
+            && next.cum_accounted.get() == 0
+            && next.active_cl_ord_id == req_cl_ord_id
+            && after_completed_send
+            && wm != WatermarkOrder::Stale
+        {
+            next.closure = ClosureState::Rejected;
+            next.closure_source = Some(ClosureSource::LocalInference);
+            let mut staged = StagedOutputs::new();
+            if next.expire_at.is_some() {
+                staged.push(ClientOutput::CancelTimer {
+                    order_key: key,
+                    deadline_rev: next.deadline_rev,
+                })?;
+            }
+            staged.push(ClientOutput::OrderClosed {
+                order_key: key,
+                closure: ClosureState::Rejected,
+                closure_source: ClosureSource::LocalInference,
+            })?;
+            let written = staged.flush_to(out_buf, ClientOutput::arena_bytes)?;
+            *self.slab.get_mut(key)? = next;
+            return Ok(ApplyResult {
+                key: Some(key),
+                outcome: Outcome::Applied,
+                outputs_written: written,
+            });
+        }
+
+        let mut staged = StagedOutputs::new();
+        staged.push(ClientOutput::ReconciliationRequired {
+            order_key: key,
+            reason: ReconcileReason::AmbiguousOrderNotFound,
+        })?;
+        staged.push(ClientOutput::QueryOrder {
+            order_key: key,
+            reason: QueryReason::ReconciliationRequired,
+        })?;
+        let written = staged.flush_to(out_buf, ClientOutput::arena_bytes)?;
+        self.slab.get_mut(key)?.needs_reconciliation = true;
+
+        Ok(ApplyResult {
+            key: Some(key),
+            outcome: Outcome::Uncertain(UncertainReason::AmbiguousOrderNotFound),
+            outputs_written: written,
+        })
+    }
+
+    fn on_ack_new(
+        &mut self,
+        target: OrderRef,
+        cl_ord_id: Option<ClOrdId>,
+        venue_order_id: Option<VenueOrderId>,
+        obs_boundary: Option<ObsBoundary>,
+        _ts: Timestamp,
+        out_buf: &mut [Option<ClientOutput>],
+    ) -> Result<ApplyResult, OrdstateError> {
+        let Some(key) = self.resolve_target(target)? else {
+            return Ok(ApplyResult {
+                key: None,
+                outcome: Outcome::Ignored(IgnoreReason::UnknownOrder),
+                outputs_written: 0,
+            });
+        };
+        if let Some(res) = self.check_staged_collision(key, cl_ord_id, venue_order_id, out_buf)? {
+            return Ok(res);
+        }
+
+        let mut next = *self.slab.get(key)?;
+        if is_pre_cutover(next.cutover, obs_boundary) {
+            return Ok(ApplyResult {
+                key: Some(key),
+                outcome: Outcome::Ignored(IgnoreReason::PreCutoverBackfill),
+                outputs_written: 0,
+            });
+        }
+        let wm = compare_watermark(next.last_lifecycle_boundary, obs_boundary);
+        if wm == WatermarkOrder::Stale {
+            return Ok(ApplyResult {
+                key: Some(key),
+                outcome: Outcome::Ignored(IgnoreReason::Stale),
+                outputs_written: 0,
+            });
+        }
+
+        let is_local_closed =
+            next.closure.is_closed() && next.closure_source == Some(ClosureSource::LocalInference);
+        let needs_ack =
+            next.ack == AckState::Unacknowledged && (!next.closure.is_closed() || is_local_closed);
+        let new_alias = venue_order_id.is_some() && next.active_venue_order_id.is_none();
+
+        if !needs_ack && !new_alias {
+            return Ok(ApplyResult {
+                key: Some(key),
+                outcome: Outcome::Ignored(IgnoreReason::Duplicate),
+                outputs_written: 0,
+            });
+        }
+
+        let mut staged = StagedOutputs::new();
+        if is_local_closed {
+            next.closure = ClosureState::Open;
+            next.closure_source = None;
+            staged.push(ClientOutput::LocalClosureReversed { order_key: key })?;
+        }
+        if needs_ack {
+            next.ack = AckState::Acknowledged;
+            staged.push(ClientOutput::OrderAcked {
+                order_key: key,
+                venue_order_id,
+            })?;
+        }
+        if wm == WatermarkOrder::ApplyFull {
+            advance_watermark(&mut next.last_lifecycle_boundary, obs_boundary);
+        }
+        self.bind_fact_aliases(key, &mut next, cl_ord_id, venue_order_id, &mut staged)?;
+        let written = staged.flush_to(out_buf, ClientOutput::arena_bytes)?;
+        *self.slab.get_mut(key)? = next;
+
+        Ok(ApplyResult {
+            key: Some(key),
+            outcome: Outcome::Applied,
+            outputs_written: written,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn on_reject_new(
+        &mut self,
+        target: OrderRef,
+        cl_ord_id: Option<ClOrdId>,
+        venue_order_id: Option<VenueOrderId>,
+        obs_boundary: Option<ObsBoundary>,
+        _reason: OrdRejReason,
+        _venue_code: i32,
+        _ts: Timestamp,
+        out_buf: &mut [Option<ClientOutput>],
+    ) -> Result<ApplyResult, OrdstateError> {
+        let Some(key) = self.resolve_target(target)? else {
+            return Ok(ApplyResult {
+                key: None,
+                outcome: Outcome::Ignored(IgnoreReason::UnknownOrder),
+                outputs_written: 0,
+            });
+        };
+        if let Some(res) = self.check_staged_collision(key, cl_ord_id, venue_order_id, out_buf)? {
+            return Ok(res);
+        }
+        let mut next = *self.slab.get(key)?;
+        if is_pre_cutover(next.cutover, obs_boundary) {
+            return Ok(ApplyResult {
+                key: Some(key),
+                outcome: Outcome::Ignored(IgnoreReason::PreCutoverBackfill),
+                outputs_written: 0,
+            });
+        }
+        let wm = compare_watermark(next.last_lifecycle_boundary, obs_boundary);
+        if wm == WatermarkOrder::Stale {
+            return Ok(ApplyResult {
+                key: Some(key),
+                outcome: Outcome::Ignored(IgnoreReason::Stale),
+                outputs_written: 0,
+            });
+        }
+        if next.closure == ClosureState::Rejected
+            && next.closure_source == Some(ClosureSource::VenueFact)
+        {
+            return Ok(ApplyResult {
+                key: Some(key),
+                outcome: Outcome::Ignored(IgnoreReason::Duplicate),
+                outputs_written: 0,
+            });
+        }
+
+        let mut staged = StagedOutputs::new();
+        let abnormal = next.ack == AckState::Acknowledged
+            || (next.closure.is_closed() && next.closure_source == Some(ClosureSource::VenueFact));
+        if abnormal {
+            next.needs_reconciliation = true;
+            staged.push(ClientOutput::ReconciliationRequired {
+                order_key: key,
+                reason: ReconcileReason::PostAckReject,
+            })?;
+        }
+        let had_pc = next.pending_cancel.take().is_some();
+        let had_pr = next.pending_replace.take().is_some();
+        let was_open = !next.closure.is_closed();
+        next.closure = ClosureState::Rejected;
+        next.closure_source = Some(ClosureSource::VenueFact);
+        if was_open && next.expire_at.is_some() {
+            staged.push(ClientOutput::CancelTimer {
+                order_key: key,
+                deadline_rev: next.deadline_rev,
+            })?;
+        }
+        staged.push(ClientOutput::OrderClosed {
+            order_key: key,
+            closure: ClosureState::Rejected,
+            closure_source: ClosureSource::VenueFact,
+        })?;
+        if wm == WatermarkOrder::ApplyFull {
+            advance_watermark(&mut next.last_lifecycle_boundary, obs_boundary);
+        }
+        let written = staged.flush_to(out_buf, ClientOutput::arena_bytes)?;
+
+        if had_pc {
+            self.aliases.retire_pending_cancel(key);
+        }
+        if had_pr {
+            self.aliases.retire_pending_replace(key);
+        }
+        *self.slab.get_mut(key)? = next;
+
+        Ok(ApplyResult {
+            key: Some(key),
+            outcome: Outcome::Applied,
+            outputs_written: written,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn on_execution(
+        &mut self,
+        target: OrderRef,
+        cl_ord_id: Option<ClOrdId>,
+        venue_order_id: Option<VenueOrderId>,
+        obs_boundary: Option<ObsBoundary>,
+        exec_id: ExecId,
+        last_qty: NonZeroQty,
+        last_px: Price,
+        reported_cum: Option<Qty>,
+        reported_leaves: Option<Qty>,
+        reported_avg_px: Option<Price>,
+        reported_status: Option<ReportedStatus>,
+        _alias_segment: Option<ExtId>,
+        freshness_proven: bool,
+        _ts: Timestamp,
+        out_buf: &mut [Option<ClientOutput>],
+    ) -> Result<ApplyResult, OrdstateError> {
+        let Some(key) = self.resolve_target(target)? else {
+            return Ok(ApplyResult {
+                key: None,
+                outcome: Outcome::Ignored(IgnoreReason::UnknownOrder),
+                outputs_written: 0,
+            });
+        };
+        if let Some(res) = self.check_staged_collision(key, cl_ord_id, venue_order_id, out_buf)? {
+            return Ok(res);
+        }
+
+        // 1. Seen-ID fingerprint check.
+        if let Some((_, seen)) = self.ledger.lookup_seen(key, exec_id) {
+            if seen.matches_fingerprint(
+                ReportKind::Execution,
+                None,
+                RawQty(last_qty.mantissa()),
+                last_qty.scale(),
+                RawPrice(last_px.mantissa()),
+                last_px.scale(),
+            ) {
+                return Ok(ApplyResult {
+                    key: Some(key),
+                    outcome: Outcome::Ignored(IgnoreReason::Duplicate),
+                    outputs_written: 0,
+                });
+            }
+            return self.emit_uncertain(
+                key,
+                UncertainReason::ConflictingExecId,
+                ReconcileReason::ConflictingExecId,
+                out_buf,
+            );
+        }
+
+        let next = *self.slab.get(key)?;
+
+        // 2. Pre-cutover check (zero mutation).
+        if is_pre_cutover(next.cutover, obs_boundary) {
+            return Ok(ApplyResult {
+                key: Some(key),
+                outcome: Outcome::Ignored(IgnoreReason::PreCutoverBackfill),
+                outputs_written: 0,
+            });
+        }
+
+        // 3. Shared freshness barrier.
+        if !check_freshness_barrier(&next, obs_boundary, freshness_proven) {
+            return self.emit_uncertain(
+                key,
+                UncertainReason::EvictedLedgerUnproven,
+                ReconcileReason::EvictedLedgerUnproven,
+                out_buf,
+            );
+        }
+
+        // 4. All-or-nothing checked accounting scale widening.
+        let target_q_scale = next.acct_qty_scale.max(last_qty.scale());
+        let target_p_scale = next.acct_price_scale.max(last_px.scale());
+        let q_delta = target_q_scale - next.acct_qty_scale;
+        let p_delta = target_p_scale - next.acct_price_scale;
+
+        let widened_res = (|| -> Result<(OrderState, RawQty, RawPrice), MathError> {
+            let mut w = next;
+            if q_delta > 0 || p_delta > 0 {
+                self.ledger
+                    .preflight_widen_order_execs(key.slot_index(), q_delta)?;
+                w.cum_executed = w.cum_executed.checked_widen(q_delta)?;
+                w.cum_adjustments = RawQty(w.cum_adjustments).checked_widen(q_delta)?.get();
+                w.cum_accounted = w.cum_accounted.checked_widen(q_delta)?;
+                w.cum_reported = w.cum_reported.checked_widen(q_delta)?;
+                w.cum_baseline = w.cum_baseline.checked_widen(q_delta)?;
+                if let Some(rl) = w.reported_leaves {
+                    w.reported_leaves = Some(rl.checked_widen(q_delta)?);
+                }
+                w.notional = w.notional.checked_widen(q_delta + p_delta)?;
+                w.acct_qty_scale = target_q_scale;
+                w.acct_price_scale = target_p_scale;
+            }
+            let rq = last_qty.widen_to(w.acct_qty_scale)?;
+            let rp = last_px.widen_to(w.acct_price_scale)?;
+            w.cum_executed = w.cum_executed.checked_add(rq)?;
+            w.cum_accounted = w.cum_accounted.checked_add(rq)?;
+            let term = rq.checked_mul_price(rp)?;
+            w.notional = w.notional.checked_add(term)?;
+            Ok((w, rq, rp))
+        })();
+
+        let (mut next, raw_qty, raw_px) = match widened_res {
+            Ok(v) => v,
+            Err(_) => {
+                let mut staged = StagedOutputs::new();
+                staged.push(ClientOutput::NumericOverflow { order_key: key })?;
+                staged.push(ClientOutput::ReconciliationRequired {
+                    order_key: key,
+                    reason: ReconcileReason::NumericOverflow,
+                })?;
+                staged.push(ClientOutput::QueryOrder {
+                    order_key: key,
+                    reason: QueryReason::ReconciliationRequired,
+                })?;
+                let written = staged.flush_to(out_buf, ClientOutput::arena_bytes)?;
+                self.slab.get_mut(key)?.needs_reconciliation = true;
+                return Ok(ApplyResult {
+                    key: Some(key),
+                    outcome: Outcome::Applied,
+                    outputs_written: written,
+                });
+            }
+        };
+
+        let mut staged = StagedOutputs::new();
+
+        // Implicit ack & LocalInference reversal.
+        let is_local_closed =
+            next.closure.is_closed() && next.closure_source == Some(ClosureSource::LocalInference);
+        if is_local_closed {
+            next.closure = ClosureState::Open;
+            next.closure_source = None;
+            staged.push(ClientOutput::LocalClosureReversed { order_key: key })?;
+        }
+        next.ack = AckState::Acknowledged;
+
+        advance_exec_boundary(&mut next, obs_boundary, true);
+
+        // Gated lifecycle observation updates.
+        let wm = compare_watermark(next.last_lifecycle_boundary, obs_boundary);
+        if wm == WatermarkOrder::ApplyFull {
+            if let Some(rc) = reported_cum {
+                if let Ok(rc_raw) = rc.widen_to(next.acct_qty_scale) {
+                    if let Ok(total_rc) = next.cum_baseline.checked_add(rc_raw) {
+                        next.cum_reported = total_rc;
+                    }
+                }
+            }
+            if compare_watermark(next.last_terms_boundary, obs_boundary)
+                == WatermarkOrder::ApplyFull
+            {
+                next.reported_leaves =
+                    reported_leaves.and_then(|rl| rl.widen_to(next.acct_qty_scale).ok());
+            }
+            if next.cum_adjustments != 0 {
+                next.reported_avg_px = reported_avg_px;
+            }
+            advance_watermark(&mut next.last_lifecycle_boundary, obs_boundary);
+        } else if wm == WatermarkOrder::ForwardOnly {
+            if let Some(rc) = reported_cum {
+                if let Ok(rc_raw) = rc.widen_to(next.acct_qty_scale) {
+                    if let Ok(total_rc) = next.cum_baseline.checked_add(rc_raw) {
+                        if total_rc > next.cum_reported {
+                            next.cum_reported = total_rc;
+                        }
+                    }
+                }
+            }
+            if reported_leaves.is_some() || next.reported_leaves.is_some() {
+                next.needs_reconciliation = true;
+                staged.push(ClientOutput::QueryOrder {
+                    order_key: key,
+                    reason: QueryReason::ReconciliationRequired,
+                })?;
+            }
+        }
+
+        staged.push(ClientOutput::ExecutionApplied {
+            order_key: key,
+            exec_id,
+            qty: last_qty.as_qty(),
+            px: last_px,
+        })?;
+
+        if let Some(rs) = reported_status {
+            if rs.to_ord_status().is_none() {
+                staged.push(ClientOutput::UnsupportedStatus {
+                    order_key: key,
+                    fix_byte: rs.fix_byte(),
+                })?;
+            }
+        }
+
+        if next.cum_reported > next.cum_accounted {
+            let missing = next.cum_reported.checked_sub(next.cum_accounted)?;
+            staged.push(ClientOutput::Gap {
+                order_key: key,
+                missing_qty: Qty::try_new(missing.get(), next.acct_qty_scale)?,
+            })?;
+        }
+
+        if let Some(oq_at_acct) = next.order_qty_at_acct_scale() {
+            if next.cum_accounted > oq_at_acct {
+                staged.push(ClientOutput::Overfill {
+                    order_key: key,
+                    cum_qty: Qty::try_new(next.cum_accounted.get(), next.acct_qty_scale)?,
+                    order_qty: Qty::try_new(next.order_qty.get(), next.accepted_qty_scale)?,
+                })?;
+            }
+        }
+
+        if next.closure.is_closed() && next.closure_source == Some(ClosureSource::VenueFact) {
+            staged.push(ClientOutput::LateFillAfterClose {
+                order_key: key,
+                exec_id,
+            })?;
+        }
+
+        self.bind_fact_aliases(key, &mut next, cl_ord_id, venue_order_id, &mut staged)?;
+        let written = staged.flush_to(out_buf, ClientOutput::arena_bytes)?;
+
+        // Commit widening & ledger allocation (non-preflight fallback on client).
+        if q_delta > 0 {
+            self.ledger
+                .commit_widen_order_execs(key.slot_index(), q_delta);
+        }
+        match self.ledger.alloc_seen_report(
+            SeenReportEntry {
+                order_key: key,
+                exec_id,
+                kind: ReportKind::Execution,
+                ref_exec_id: None,
+                qty: RawQty(last_qty.mantissa()),
+                qty_scale: last_qty.scale(),
+                px: RawPrice(last_px.mantissa()),
+                px_scale: last_px.scale(),
+                pinned_refs: 0,
+            },
+            true,
+        ) {
+            Ok(sr) => {
+                if let Some(ev_key) = sr.evicted_order {
+                    if let Ok(ev_o) = self.slab.get_mut(ev_key) {
+                        ev_o.history_incomplete = true;
+                    }
+                }
+                match self.ledger.alloc_exec_entry(
+                    ExecEntry {
+                        order_key: key,
+                        orig_report_slot: sr.slot,
+                        curr_report_slot: sr.slot,
+                        qty: raw_qty,
+                        px: raw_px,
+                        px_scale: next.acct_price_scale,
+                        rev_count: 0,
+                        last_rev_num: None,
+                        pre_anchor_untrusted: false,
+                        busted: false,
+                    },
+                    true,
+                ) {
+                    Ok(er) => {
+                        if er.evicted_self {
+                            next.history_incomplete = true;
+                        }
+                    }
+                    Err(_) => {
+                        next.history_incomplete = true;
+                    }
+                }
+            }
+            Err(_) => {
+                // Fingerprint pool full (all pinned): omit both and latch history_incomplete.
+                next.history_incomplete = true;
+            }
+        }
+
+        *self.slab.get_mut(key)? = next;
+
+        Ok(ApplyResult {
+            key: Some(key),
+            outcome: Outcome::Applied,
+            outputs_written: written,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn on_canceled(
+        &mut self,
+        target: OrderRef,
+        cl_ord_id: Option<ClOrdId>,
+        venue_order_id: Option<VenueOrderId>,
+        obs_boundary: Option<ObsBoundary>,
+        reported_cum: Option<Qty>,
+        reported_leaves: Option<Qty>,
+        reported_avg_px: Option<Price>,
+        _ts: Timestamp,
+        out_buf: &mut [Option<ClientOutput>],
+    ) -> Result<ApplyResult, OrdstateError> {
+        let Some(key) = self.resolve_target(target)? else {
+            return Ok(ApplyResult {
+                key: None,
+                outcome: Outcome::Ignored(IgnoreReason::UnknownOrder),
+                outputs_written: 0,
+            });
+        };
+        if let Some(res) = self.check_staged_collision(key, cl_ord_id, venue_order_id, out_buf)? {
+            return Ok(res);
+        }
+        let mut next = *self.slab.get(key)?;
+        if is_pre_cutover(next.cutover, obs_boundary) {
+            return Ok(ApplyResult {
+                key: Some(key),
+                outcome: Outcome::Ignored(IgnoreReason::PreCutoverBackfill),
+                outputs_written: 0,
+            });
+        }
+        let wm = compare_watermark(next.last_lifecycle_boundary, obs_boundary);
+        if wm == WatermarkOrder::Stale {
+            return Ok(ApplyResult {
+                key: Some(key),
+                outcome: Outcome::Ignored(IgnoreReason::Stale),
+                outputs_written: 0,
+            });
+        }
+
+        let prev_cum_rep = next.cum_reported;
+        if let Some(rc) = reported_cum {
+            if let Ok(rc_raw) = rc.widen_to(next.acct_qty_scale) {
+                if let Ok(total_rc) = next.cum_baseline.checked_add(rc_raw) {
+                    if total_rc > next.cum_reported {
+                        next.cum_reported = total_rc;
+                    }
+                }
+            }
+        }
+
+        if next.closure == ClosureState::Canceled
+            && next.closure_source == Some(ClosureSource::VenueFact)
+            && next.cum_reported == prev_cum_rep
+        {
+            return Ok(ApplyResult {
+                key: Some(key),
+                outcome: Outcome::Ignored(IgnoreReason::Duplicate),
+                outputs_written: 0,
+            });
+        }
+
+        let mut staged = StagedOutputs::new();
+        let was_open = !next.closure.is_closed();
+        let had_pc = next.pending_cancel.take().is_some();
+        let had_pr = next.pending_replace.take().is_some();
+
+        if was_open || next.closure_source == Some(ClosureSource::LocalInference) {
+            next.closure = ClosureState::Canceled;
+            next.closure_source = Some(ClosureSource::VenueFact);
+            if was_open && next.expire_at.is_some() {
+                staged.push(ClientOutput::CancelTimer {
+                    order_key: key,
+                    deadline_rev: next.deadline_rev,
+                })?;
+            }
+            staged.push(ClientOutput::OrderClosed {
+                order_key: key,
+                closure: ClosureState::Canceled,
+                closure_source: ClosureSource::VenueFact,
+            })?;
+        } else if next.closure != ClosureState::Canceled {
+            next.needs_reconciliation = true;
+            staged.push(ClientOutput::ReconciliationRequired {
+                order_key: key,
+                reason: ReconcileReason::UnexpectedFactOnClosed,
+            })?;
+        }
+
+        if wm == WatermarkOrder::ApplyFull {
+            if let Some(rl) = reported_leaves {
+                if let Ok(rl_raw) = rl.widen_to(next.acct_qty_scale) {
+                    next.reported_leaves = Some(rl_raw);
+                }
+            }
+            if reported_avg_px.is_some() {
+                next.reported_avg_px = reported_avg_px;
+            }
+            advance_watermark(&mut next.last_lifecycle_boundary, obs_boundary);
+        }
+
+        if next.cum_reported > next.cum_accounted {
+            let missing = next.cum_reported.checked_sub(next.cum_accounted)?;
+            staged.push(ClientOutput::Gap {
+                order_key: key,
+                missing_qty: Qty::try_new(missing.get(), next.acct_qty_scale)?,
+            })?;
+        }
+
+        self.bind_fact_aliases(key, &mut next, cl_ord_id, venue_order_id, &mut staged)?;
+        let written = staged.flush_to(out_buf, ClientOutput::arena_bytes)?;
+
+        if had_pc {
+            self.aliases.retire_pending_cancel(key);
+        }
+        if had_pr {
+            self.aliases.retire_pending_replace(key);
+        }
+        *self.slab.get_mut(key)? = next;
+
+        Ok(ApplyResult {
+            key: Some(key),
+            outcome: Outcome::Applied,
+            outputs_written: written,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn on_replaced(
+        &mut self,
+        target: OrderRef,
+        cl_ord_id: Option<ClOrdId>,
+        venue_order_id: Option<VenueOrderId>,
+        obs_boundary: Option<ObsBoundary>,
+        req_cl_ord_id: Option<ClOrdId>,
+        unsolicited: bool,
+        new_venue_order_id: Option<VenueOrderId>,
+        new_qty: NonZeroQty,
+        new_limit_px: Option<Price>,
+        new_stop_px: Option<Price>,
+        new_expire_at: Option<Timestamp>,
+        resets_cum_baseline: bool,
+        _ts: Timestamp,
+        out_buf: &mut [Option<ClientOutput>],
+    ) -> Result<ApplyResult, OrdstateError> {
+        let Some(key) = self.resolve_target(target)? else {
+            return Ok(ApplyResult {
+                key: None,
+                outcome: Outcome::Ignored(IgnoreReason::UnknownOrder),
+                outputs_written: 0,
+            });
+        };
+        if let Some(res) = self.check_staged_collision(
+            key,
+            cl_ord_id,
+            new_venue_order_id.or(venue_order_id),
+            out_buf,
+        )? {
+            return Ok(res);
+        }
+
+        let mut next = *self.slab.get(key)?;
+        if next.closure.is_closed() && next.closure_source == Some(ClosureSource::VenueFact) {
+            let mut staged = StagedOutputs::new();
+            next.needs_reconciliation = true;
+            staged.push(ClientOutput::ReconciliationRequired {
+                order_key: key,
+                reason: ReconcileReason::UnexpectedFactOnClosed,
+            })?;
+            let written = staged.flush_to(out_buf, ClientOutput::arena_bytes)?;
+            *self.slab.get_mut(key)? = next;
+            return Ok(ApplyResult {
+                key: Some(key),
+                outcome: Outcome::Applied,
+                outputs_written: written,
+            });
+        }
+
+        let matched_pending = req_cl_ord_id.is_some()
+            && next.pending_replace.map(|p| p.req_cl_ord_id) == req_cl_ord_id;
+
+        if !matched_pending {
+            if let Some(req) = req_cl_ord_id {
+                if !unsolicited {
+                    if self.aliases.resolve_cl_ord_id(&req) == Some(key) {
+                        return Ok(ApplyResult {
+                            key: Some(key),
+                            outcome: Outcome::Ignored(IgnoreReason::Duplicate),
+                            outputs_written: 0,
+                        });
+                    }
+                    return self.emit_uncertain(
+                        key,
+                        UncertainReason::UnknownReplaceRequest,
+                        ReconcileReason::UnknownReplaceRequest,
+                        out_buf,
+                    );
+                }
+            } else if !unsolicited {
+                return self.emit_uncertain(
+                    key,
+                    UncertainReason::UnknownReplaceRequest,
+                    ReconcileReason::UnknownReplaceRequest,
+                    out_buf,
+                );
+            }
+        }
+
+        let terms_wm = compare_watermark(next.last_terms_boundary, obs_boundary);
+        if !matched_pending && terms_wm == WatermarkOrder::Stale {
+            return Ok(ApplyResult {
+                key: Some(key),
+                outcome: Outcome::Ignored(IgnoreReason::Stale),
+                outputs_written: 0,
+            });
+        }
+
+        let mut staged = StagedOutputs::new();
+        if next.closure.is_closed() && next.closure_source == Some(ClosureSource::LocalInference) {
+            next.closure = ClosureState::Open;
+            next.closure_source = None;
+            staged.push(ClientOutput::LocalClosureReversed { order_key: key })?;
+        }
+        next.ack = AckState::Acknowledged;
+
+        // Decoupled pending_replace completion (preserves pending_cancel!).
+        if matched_pending {
+            next.pending_replace = None;
+        }
+        if let Some(vid) = new_venue_order_id {
+            let _ = self.aliases.bind_venue_order_id(key, vid);
+            next.active_venue_order_id = Some(vid);
+        }
+
+        // Apply terms & active ClOrdId rotation only if terms watermark permits.
+        if terms_wm == WatermarkOrder::ApplyFull {
+            let new_acc_q = next.accepted_qty_scale.max(new_qty.scale());
+            let mut new_acc_p = next.accepted_price_scale;
+            if let Some(lp) = new_limit_px {
+                new_acc_p = new_acc_p.max(lp.scale());
+            }
+            if let Some(sp) = new_stop_px {
+                new_acc_p = new_acc_p.max(sp.scale());
+            }
+
+            let term_res =
+                (|| -> Result<(RawQty, Option<RawPrice>, Option<RawPrice>), MathError> {
+                    let rq = new_qty.widen_to(new_acc_q)?;
+                    let rl = match new_limit_px {
+                        Some(p) => Some(p.widen_to(new_acc_p)?),
+                        None => None,
+                    };
+                    let rs = match new_stop_px {
+                        Some(p) => Some(p.widen_to(new_acc_p)?),
+                        None => None,
+                    };
+                    Ok((rq, rl, rs))
+                })();
+
+            match term_res {
+                Ok((rq, rl, rs)) => {
+                    next.accepted_qty_scale = new_acc_q;
+                    next.accepted_price_scale = new_acc_p;
+                    next.order_qty = rq;
+                    next.reported_leaves = None;
+                    next.limit_px = rl;
+                    next.stop_px = rs;
+                    if let Some(req) = req_cl_ord_id {
+                        let _ = self.aliases.rotate_active_cl_ord_id(key, req);
+                        next.active_cl_ord_id = req;
+                    }
+                    if resets_cum_baseline {
+                        next.cum_baseline = next.cum_reported;
+                    }
+                    if new_expire_at != next.expire_at {
+                        let old_exp = next.expire_at;
+                        let old_rev = next.deadline_rev;
+                        next.expire_at = new_expire_at;
+                        next.deadline_rev = old_rev.checked_next()?;
+                        if old_exp.is_some() {
+                            staged.push(ClientOutput::CancelTimer {
+                                order_key: key,
+                                deadline_rev: old_rev,
+                            })?;
+                        }
+                        if let Some(exp) = new_expire_at {
+                            staged.push(ClientOutput::ScheduleTimer {
+                                order_key: key,
+                                deadline_rev: next.deadline_rev,
+                                expire_at: exp,
+                            })?;
+                        }
+                    }
+                    advance_watermark(&mut next.last_terms_boundary, obs_boundary);
+                    staged.push(ClientOutput::TermsConverged {
+                        order_key: key,
+                        order_qty: new_qty.as_qty(),
+                        limit_px: new_limit_px,
+                        stop_px: new_stop_px,
+                        expire_at: new_expire_at,
+                    })?;
+                }
+                Err(_) => {
+                    next.needs_reconciliation = true;
+                    staged.push(ClientOutput::NumericOverflow { order_key: key })?;
+                    staged.push(ClientOutput::ReconciliationRequired {
+                        order_key: key,
+                        reason: ReconcileReason::NumericOverflow,
+                    })?;
+                }
+            }
+        } else if matched_pending {
+            self.aliases.retire_pending_replace(key);
+            next.needs_reconciliation = true;
+            staged.push(ClientOutput::QueryOrder {
+                order_key: key,
+                reason: QueryReason::ReconciliationRequired,
+            })?;
+        }
+
+        self.bind_fact_aliases(key, &mut next, cl_ord_id, venue_order_id, &mut staged)?;
+        let written = staged.flush_to(out_buf, ClientOutput::arena_bytes)?;
+        *self.slab.get_mut(key)? = next;
+
+        Ok(ApplyResult {
+            key: Some(key),
+            outcome: Outcome::Applied,
+            outputs_written: written,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn on_expired(
+        &mut self,
+        target: OrderRef,
+        cl_ord_id: Option<ClOrdId>,
+        venue_order_id: Option<VenueOrderId>,
+        obs_boundary: Option<ObsBoundary>,
+        reported_cum: Option<Qty>,
+        _ts: Timestamp,
+        out_buf: &mut [Option<ClientOutput>],
+    ) -> Result<ApplyResult, OrdstateError> {
+        let Some(key) = self.resolve_target(target)? else {
+            return Ok(ApplyResult {
+                key: None,
+                outcome: Outcome::Ignored(IgnoreReason::UnknownOrder),
+                outputs_written: 0,
+            });
+        };
+        if let Some(res) = self.check_staged_collision(key, cl_ord_id, venue_order_id, out_buf)? {
+            return Ok(res);
+        }
+        let mut next = *self.slab.get(key)?;
+        if is_pre_cutover(next.cutover, obs_boundary) {
+            return Ok(ApplyResult {
+                key: Some(key),
+                outcome: Outcome::Ignored(IgnoreReason::PreCutoverBackfill),
+                outputs_written: 0,
+            });
+        }
+        let wm = compare_watermark(next.last_lifecycle_boundary, obs_boundary);
+        if wm == WatermarkOrder::Stale {
+            return Ok(ApplyResult {
+                key: Some(key),
+                outcome: Outcome::Ignored(IgnoreReason::Stale),
+                outputs_written: 0,
+            });
+        }
+
+        let prev_cum_rep = next.cum_reported;
+        if let Some(rc) = reported_cum {
+            if let Ok(rc_raw) = rc.widen_to(next.acct_qty_scale) {
+                if let Ok(total_rc) = next.cum_baseline.checked_add(rc_raw) {
+                    if total_rc > next.cum_reported {
+                        next.cum_reported = total_rc;
+                    }
+                }
+            }
+        }
+
+        if next.closure == ClosureState::Expired
+            && next.closure_source == Some(ClosureSource::VenueFact)
+            && next.cum_reported == prev_cum_rep
+        {
+            return Ok(ApplyResult {
+                key: Some(key),
+                outcome: Outcome::Ignored(IgnoreReason::Duplicate),
+                outputs_written: 0,
+            });
+        }
+
+        let mut staged = StagedOutputs::new();
+        let was_open = !next.closure.is_closed();
+        let had_pc = next.pending_cancel.take().is_some();
+        let had_pr = next.pending_replace.take().is_some();
+
+        if was_open || next.closure_source == Some(ClosureSource::LocalInference) {
+            next.closure = ClosureState::Expired;
+            next.closure_source = Some(ClosureSource::VenueFact);
+            if was_open && next.expire_at.is_some() {
+                staged.push(ClientOutput::CancelTimer {
+                    order_key: key,
+                    deadline_rev: next.deadline_rev,
+                })?;
+            }
+            staged.push(ClientOutput::OrderClosed {
+                order_key: key,
+                closure: ClosureState::Expired,
+                closure_source: ClosureSource::VenueFact,
+            })?;
+        } else if next.closure != ClosureState::Expired {
+            next.needs_reconciliation = true;
+            staged.push(ClientOutput::ReconciliationRequired {
+                order_key: key,
+                reason: ReconcileReason::UnexpectedFactOnClosed,
+            })?;
+        }
+
+        if wm == WatermarkOrder::ApplyFull {
+            advance_watermark(&mut next.last_lifecycle_boundary, obs_boundary);
+        }
+        if next.cum_reported > next.cum_accounted {
+            let missing = next.cum_reported.checked_sub(next.cum_accounted)?;
+            staged.push(ClientOutput::Gap {
+                order_key: key,
+                missing_qty: Qty::try_new(missing.get(), next.acct_qty_scale)?,
+            })?;
+        }
+        self.bind_fact_aliases(key, &mut next, cl_ord_id, venue_order_id, &mut staged)?;
+        let written = staged.flush_to(out_buf, ClientOutput::arena_bytes)?;
+
+        if had_pc {
+            self.aliases.retire_pending_cancel(key);
+        }
+        if had_pr {
+            self.aliases.retire_pending_replace(key);
+        }
+        *self.slab.get_mut(key)? = next;
+
+        Ok(ApplyResult {
+            key: Some(key),
+            outcome: Outcome::Applied,
+            outputs_written: written,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn on_cancel_reject(
+        &mut self,
+        target: OrderRef,
+        cl_ord_id: Option<ClOrdId>,
+        venue_order_id: Option<VenueOrderId>,
+        _obs_boundary: Option<ObsBoundary>,
+        req_cl_ord_id: ClOrdId,
+        response_to: CxlRejResponseTo,
+        reason: CxlRejReason,
+        reported_status: Option<ReportedStatus>,
+        _venue_code: i32,
+        _ts: Timestamp,
+        out_buf: &mut [Option<ClientOutput>],
+    ) -> Result<ApplyResult, OrdstateError> {
+        let Some(key) = self.resolve_target(target)? else {
+            return Ok(ApplyResult {
+                key: None,
+                outcome: Outcome::Ignored(IgnoreReason::UnknownOrder),
+                outputs_written: 0,
+            });
+        };
+        if let Some(res) = self.check_staged_collision(key, cl_ord_id, venue_order_id, out_buf)? {
+            return Ok(res);
+        }
+        let mut next = *self.slab.get(key)?;
+        let matched = match response_to {
+            CxlRejResponseTo::Cancel => {
+                if next.pending_cancel.map(|p| p.req_cl_ord_id) == Some(req_cl_ord_id) {
+                    next.pending_cancel = None;
+                    true
+                } else {
+                    false
+                }
+            }
+            CxlRejResponseTo::CancelReplace => {
+                if next.pending_replace.map(|p| p.req_cl_ord_id) == Some(req_cl_ord_id) {
+                    next.pending_replace = None;
+                    true
+                } else {
+                    false
+                }
+            }
+        };
+        if !matched {
+            return Ok(ApplyResult {
+                key: Some(key),
+                outcome: Outcome::Ignored(IgnoreReason::Stale),
+                outputs_written: 0,
+            });
+        }
+
+        let mut staged = StagedOutputs::new();
+        if let Some(rs) = reported_status {
+            if rs.to_ord_status().is_none() {
+                staged.push(ClientOutput::UnsupportedStatus {
+                    order_key: key,
+                    fix_byte: rs.fix_byte(),
+                })?;
+            }
+        }
+        if reason == CxlRejReason::UnknownOrder
+            && next.ack == AckState::Acknowledged
+            && !next.closure.is_closed()
+        {
+            next.needs_reconciliation = true;
+            staged.push(ClientOutput::ReconciliationRequired {
+                order_key: key,
+                reason: ReconcileReason::CancelRejectUnknownOrder,
+            })?;
+            staged.push(ClientOutput::QueryOrder {
+                order_key: key,
+                reason: QueryReason::CancelRejectUnknownOrder,
+            })?;
+        }
+
+        let written = staged.flush_to(out_buf, ClientOutput::arena_bytes)?;
+        match response_to {
+            CxlRejResponseTo::Cancel => self.aliases.retire_pending_cancel(key),
+            CxlRejResponseTo::CancelReplace => self.aliases.retire_pending_replace(key),
+        }
+        *self.slab.get_mut(key)? = next;
+
+        Ok(ApplyResult {
+            key: Some(key),
+            outcome: Outcome::Applied,
+            outputs_written: written,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn on_restated(
+        &mut self,
+        target: OrderRef,
+        cl_ord_id: Option<ClOrdId>,
+        venue_order_id: Option<VenueOrderId>,
+        obs_boundary: Option<ObsBoundary>,
+        _restatement_reason: ExecRestatementReason,
+        new_qty: Option<NonZeroQty>,
+        new_limit_px: Option<Price>,
+        new_stop_px: Option<Price>,
+        reported_status: Option<ReportedStatus>,
+        _ts: Timestamp,
+        out_buf: &mut [Option<ClientOutput>],
+    ) -> Result<ApplyResult, OrdstateError> {
+        let Some(key) = self.resolve_target(target)? else {
+            return Ok(ApplyResult {
+                key: None,
+                outcome: Outcome::Ignored(IgnoreReason::UnknownOrder),
+                outputs_written: 0,
+            });
+        };
+        if let Some(res) = self.check_staged_collision(key, cl_ord_id, venue_order_id, out_buf)? {
+            return Ok(res);
+        }
+        let mut next = *self.slab.get(key)?;
+        let terms_wm = compare_watermark(next.last_terms_boundary, obs_boundary);
+        let life_wm = compare_watermark(next.last_lifecycle_boundary, obs_boundary);
+        if terms_wm == WatermarkOrder::Stale && life_wm == WatermarkOrder::Stale {
+            return Ok(ApplyResult {
+                key: Some(key),
+                outcome: Outcome::Ignored(IgnoreReason::Stale),
+                outputs_written: 0,
+            });
+        }
+
+        let mut staged = StagedOutputs::new();
+        if next.closure.is_closed() && next.closure_source == Some(ClosureSource::VenueFact) {
+            next.needs_reconciliation = true;
+            staged.push(ClientOutput::ReconciliationRequired {
+                order_key: key,
+                reason: ReconcileReason::UnexpectedFactOnClosed,
+            })?;
+            let written = staged.flush_to(out_buf, ClientOutput::arena_bytes)?;
+            *self.slab.get_mut(key)? = next;
+            return Ok(ApplyResult {
+                key: Some(key),
+                outcome: Outcome::Applied,
+                outputs_written: written,
+            });
+        }
+
+        next.ack = AckState::Acknowledged;
+        if let Some(rs) = reported_status {
+            if rs.to_ord_status().is_none() {
+                staged.push(ClientOutput::UnsupportedStatus {
+                    order_key: key,
+                    fix_byte: rs.fix_byte(),
+                })?;
+            }
+        }
+
+        let has_term_updates = new_qty.is_some() || new_limit_px.is_some() || new_stop_px.is_some();
+        if has_term_updates && terms_wm == WatermarkOrder::ApplyFull {
+            let new_acc_q = new_qty.map_or(next.accepted_qty_scale, |q| {
+                next.accepted_qty_scale.max(q.scale())
+            });
+            let mut new_acc_p = next.accepted_price_scale;
+            if let Some(lp) = new_limit_px {
+                new_acc_p = new_acc_p.max(lp.scale());
+            }
+            if let Some(sp) = new_stop_px {
+                new_acc_p = new_acc_p.max(sp.scale());
+            }
+            let q_delta = new_acc_q - next.accepted_qty_scale;
+            let p_delta = new_acc_p - next.accepted_price_scale;
+
+            let widen_res =
+                (|| -> Result<(RawQty, Option<RawPrice>, Option<RawPrice>), MathError> {
+                    let oq = match new_qty {
+                        Some(q) => q.widen_to(new_acc_q)?,
+                        None => next.order_qty.checked_widen(q_delta)?,
+                    };
+                    let lp = match new_limit_px {
+                        Some(p) => Some(p.widen_to(new_acc_p)?),
+                        None => match next.limit_px {
+                            Some(old) => Some(old.checked_widen(p_delta)?),
+                            None => None,
+                        },
+                    };
+                    let sp = match new_stop_px {
+                        Some(p) => Some(p.widen_to(new_acc_p)?),
+                        None => match next.stop_px {
+                            Some(old) => Some(old.checked_widen(p_delta)?),
+                            None => None,
+                        },
+                    };
+                    Ok((oq, lp, sp))
+                })();
+
+            match widen_res {
+                Ok((oq, lp, sp)) => {
+                    next.accepted_qty_scale = new_acc_q;
+                    next.accepted_price_scale = new_acc_p;
+                    next.order_qty = oq;
+                    if new_qty.is_some() {
+                        next.reported_leaves = None;
+                    }
+                    next.limit_px = lp;
+                    next.stop_px = sp;
+                    advance_watermark(&mut next.last_terms_boundary, obs_boundary);
+                    staged.push(ClientOutput::TermsConverged {
+                        order_key: key,
+                        order_qty: Qty::try_new(oq.get(), new_acc_q)?,
+                        limit_px: match lp {
+                            Some(p) => Some(Price::try_new(p.get(), new_acc_p)?),
+                            None => None,
+                        },
+                        stop_px: match sp {
+                            Some(p) => Some(Price::try_new(p.get(), new_acc_p)?),
+                            None => None,
+                        },
+                        expire_at: next.expire_at,
+                    })?;
+                }
+                Err(_) => {
+                    next.needs_reconciliation = true;
+                    staged.push(ClientOutput::NumericOverflow { order_key: key })?;
+                    staged.push(ClientOutput::ReconciliationRequired {
+                        order_key: key,
+                        reason: ReconcileReason::NumericOverflow,
+                    })?;
+                }
+            }
+        } else if has_term_updates && terms_wm == WatermarkOrder::ForwardOnly {
+            next.needs_reconciliation = true;
+            staged.push(ClientOutput::QueryOrder {
+                order_key: key,
+                reason: QueryReason::ReconciliationRequired,
+            })?;
+        }
+
+        if life_wm == WatermarkOrder::ApplyFull {
+            advance_watermark(&mut next.last_lifecycle_boundary, obs_boundary);
+        }
+        self.bind_fact_aliases(key, &mut next, cl_ord_id, venue_order_id, &mut staged)?;
+        let written = staged.flush_to(out_buf, ClientOutput::arena_bytes)?;
+        *self.slab.get_mut(key)? = next;
+
+        Ok(ApplyResult {
+            key: Some(key),
+            outcome: Outcome::Applied,
+            outputs_written: written,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn on_trade_cancel(
+        &mut self,
+        target: OrderRef,
+        cl_ord_id: Option<ClOrdId>,
+        venue_order_id: Option<VenueOrderId>,
+        obs_boundary: Option<ObsBoundary>,
+        exec_id: ExecId,
+        exec_ref_id: ExecId,
+        rev_num: Option<u64>,
+        reported_cum: Option<Qty>,
+        reported_leaves: Option<Qty>,
+        reported_status: Option<ReportedStatus>,
+        freshness_proven: bool,
+        predecessor_proven: bool,
+        _ts: Timestamp,
+        out_buf: &mut [Option<ClientOutput>],
+    ) -> Result<ApplyResult, OrdstateError> {
+        let Some(key) = self.resolve_target(target)? else {
+            return Ok(ApplyResult {
+                key: None,
+                outcome: Outcome::Ignored(IgnoreReason::UnknownOrder),
+                outputs_written: 0,
+            });
+        };
+        if let Some(res) = self.check_staged_collision(key, cl_ord_id, venue_order_id, out_buf)? {
+            return Ok(res);
+        }
+
+        if let Some((_, seen)) = self.ledger.lookup_seen(key, exec_id) {
+            if seen.matches_fingerprint(
+                ReportKind::TradeCancel,
+                Some(exec_ref_id),
+                RawQty::ZERO,
+                0,
+                RawPrice(0),
+                0,
+            ) {
+                return Ok(ApplyResult {
+                    key: Some(key),
+                    outcome: Outcome::Ignored(IgnoreReason::Duplicate),
+                    outputs_written: 0,
+                });
+            }
+            return self.emit_uncertain(
+                key,
+                UncertainReason::ConflictingExecId,
+                ReconcileReason::ConflictingExecId,
+                out_buf,
+            );
+        }
+
+        let mut next = *self.slab.get(key)?;
+        if is_pre_cutover(next.cutover, obs_boundary) {
+            return Ok(ApplyResult {
+                key: Some(key),
+                outcome: Outcome::Ignored(IgnoreReason::PreCutoverBackfill),
+                outputs_written: 0,
+            });
+        }
+        if !check_freshness_barrier(&next, obs_boundary, freshness_proven) {
+            return self.emit_uncertain(
+                key,
+                UncertainReason::EvictedLedgerUnproven,
+                ReconcileReason::EvictedLedgerUnproven,
+                out_buf,
+            );
+        }
+
+        let Some((exec_slot, matched_orig_only)) = self.ledger.find_exec_by_ref(key, exec_ref_id)
+        else {
+            return self.emit_uncertain(
+                key,
+                UncertainReason::UnknownExecRef,
+                ReconcileReason::UnknownExecRef,
+                out_buf,
+            );
+        };
+        let entry = *self
+            .ledger
+            .get_exec(exec_slot)
+            .ok_or(TransitionError::UnknownExecRef)?;
+
+        if entry.pre_anchor_untrusted && !predecessor_proven {
+            return self.emit_uncertain(
+                key,
+                UncertainReason::UntrustedCorrectionBase,
+                ReconcileReason::UntrustedCorrectionBase,
+                out_buf,
+            );
+        }
+        if entry.busted {
+            return Ok(ApplyResult {
+                key: Some(key),
+                outcome: Outcome::Ignored(IgnoreReason::Duplicate),
+                outputs_written: 0,
+            });
+        }
+        if matched_orig_only && entry.rev_count > 0 {
+            let rev_ok = match (rev_num, entry.last_rev_num) {
+                (Some(rn), Some(last)) => rn > last,
+                _ => false,
+            };
+            let obs_ok = match (obs_boundary, next.last_exec_boundary) {
+                (Some(b), Some(le)) => b.cmp_in_epoch(le) == Some(Ordering::Greater),
+                _ => false,
+            };
+            if !rev_ok && !obs_ok {
+                return self.emit_uncertain(
+                    key,
+                    UncertainReason::ConflictingCorrection,
+                    ReconcileReason::ConflictingCorrection,
+                    out_buf,
+                );
+            }
+        }
+
+        let old_px = entry
+            .px
+            .checked_widen(next.acct_price_scale.saturating_sub(entry.px_scale))?;
+        let old_term = entry.qty.checked_mul_price(old_px)?;
+        next.cum_executed = next.cum_executed.checked_sub(entry.qty)?;
+        next.cum_accounted = next.cum_accounted.checked_sub(entry.qty)?;
+        next.notional = next.notional.checked_sub(old_term)?;
+        advance_exec_boundary(&mut next, obs_boundary, true);
+
+        let mut staged = StagedOutputs::new();
+        let wm = compare_watermark(next.last_lifecycle_boundary, obs_boundary);
+        let adj_bust = (i128::from(next.cum_reported.get()) - i128::from(entry.qty.get())).max(0);
+        let adj_bust_raw =
+            RawQty(
+                i64::try_from(adj_bust).map_err(|_| MathError::ArithmeticOverflow {
+                    op: "cum_reported delta",
+                })?,
+            );
+        if wm == WatermarkOrder::ApplyFull {
+            if compare_watermark(next.last_terms_boundary, obs_boundary)
+                == WatermarkOrder::ApplyFull
+            {
+                next.reported_leaves =
+                    reported_leaves.and_then(|rl| rl.widen_to(next.acct_qty_scale).ok());
+            }
+            if let Some(rc) = reported_cum {
+                if let Ok(rc_raw) = rc.widen_to(next.acct_qty_scale) {
+                    next.cum_reported = next.cum_baseline.checked_add(rc_raw).unwrap_or(rc_raw);
+                }
+            } else {
+                // When reported_cum is absent, adjust cum_reported by the net bust delta (floored at 0).
+                next.cum_reported = adj_bust_raw;
+            }
+            advance_watermark(&mut next.last_lifecycle_boundary, obs_boundary);
+        } else if wm == WatermarkOrder::ForwardOnly {
+            // Incomparable/boundaryless bust: always apply the net bust delta to cum_reported
+            // and clear any pre-bust reported_leaves that is now stale.
+            next.cum_reported = adj_bust_raw;
+            next.reported_leaves = None;
+        }
+        staged.push(ClientOutput::ExecutionBusted {
+            order_key: key,
+            exec_id,
+            exec_ref_id,
+        })?;
+        if let Some(rs) = reported_status {
+            if rs.to_ord_status().is_none() {
+                staged.push(ClientOutput::UnsupportedStatus {
+                    order_key: key,
+                    fix_byte: rs.fix_byte(),
+                })?;
+            }
+        }
+        self.bind_fact_aliases(key, &mut next, cl_ord_id, venue_order_id, &mut staged)?;
+        let written = staged.flush_to(out_buf, ClientOutput::arena_bytes)?;
+
+        if let Ok(sr) = self.ledger.alloc_seen_report(
+            SeenReportEntry {
+                order_key: key,
+                exec_id,
+                kind: ReportKind::TradeCancel,
+                ref_exec_id: Some(exec_ref_id),
+                qty: RawQty::ZERO,
+                qty_scale: 0,
+                px: RawPrice(0),
+                px_scale: 0,
+                pinned_refs: 0,
+            },
+            true,
+        ) {
+            if let Some(ev_key) = sr.evicted_order {
+                if let Ok(ev_o) = self.slab.get_mut(ev_key) {
+                    ev_o.history_incomplete = true;
+                }
+            }
+            self.ledger.update_exec_curr_report(exec_slot, sr.slot);
+        } else {
+            next.history_incomplete = true;
+        }
+        if let Some(e) = self.ledger.get_exec_mut(exec_slot) {
+            e.qty = RawQty::ZERO;
+            e.busted = true;
+            e.rev_count = e.rev_count.saturating_add(1);
+            if let Some(rn) = rev_num {
+                e.last_rev_num = Some(e.last_rev_num.map_or(rn, |old| old.max(rn)));
+            }
+        }
+        *self.slab.get_mut(key)? = next;
+
+        Ok(ApplyResult {
+            key: Some(key),
+            outcome: Outcome::Applied,
+            outputs_written: written,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn on_trade_correct(
+        &mut self,
+        target: OrderRef,
+        cl_ord_id: Option<ClOrdId>,
+        venue_order_id: Option<VenueOrderId>,
+        obs_boundary: Option<ObsBoundary>,
+        exec_id: ExecId,
+        exec_ref_id: ExecId,
+        rev_num: Option<u64>,
+        new_qty: NonZeroQty,
+        new_px: Price,
+        reported_cum: Option<Qty>,
+        reported_leaves: Option<Qty>,
+        reported_status: Option<ReportedStatus>,
+        freshness_proven: bool,
+        predecessor_proven: bool,
+        _ts: Timestamp,
+        out_buf: &mut [Option<ClientOutput>],
+    ) -> Result<ApplyResult, OrdstateError> {
+        let Some(key) = self.resolve_target(target)? else {
+            return Ok(ApplyResult {
+                key: None,
+                outcome: Outcome::Ignored(IgnoreReason::UnknownOrder),
+                outputs_written: 0,
+            });
+        };
+        if let Some(res) = self.check_staged_collision(key, cl_ord_id, venue_order_id, out_buf)? {
+            return Ok(res);
+        }
+
+        if let Some((_, seen)) = self.ledger.lookup_seen(key, exec_id) {
+            if seen.matches_fingerprint(
+                ReportKind::TradeCorrect,
+                Some(exec_ref_id),
+                RawQty(new_qty.mantissa()),
+                new_qty.scale(),
+                RawPrice(new_px.mantissa()),
+                new_px.scale(),
+            ) {
+                return Ok(ApplyResult {
+                    key: Some(key),
+                    outcome: Outcome::Ignored(IgnoreReason::Duplicate),
+                    outputs_written: 0,
+                });
+            }
+            return self.emit_uncertain(
+                key,
+                UncertainReason::ConflictingExecId,
+                ReconcileReason::ConflictingExecId,
+                out_buf,
+            );
+        }
+
+        let next_orig = *self.slab.get(key)?;
+        if is_pre_cutover(next_orig.cutover, obs_boundary) {
+            return Ok(ApplyResult {
+                key: Some(key),
+                outcome: Outcome::Ignored(IgnoreReason::PreCutoverBackfill),
+                outputs_written: 0,
+            });
+        }
+        if !check_freshness_barrier(&next_orig, obs_boundary, freshness_proven) {
+            return self.emit_uncertain(
+                key,
+                UncertainReason::EvictedLedgerUnproven,
+                ReconcileReason::EvictedLedgerUnproven,
+                out_buf,
+            );
+        }
+
+        let Some((exec_slot, matched_orig_only)) = self.ledger.find_exec_by_ref(key, exec_ref_id)
+        else {
+            return self.emit_uncertain(
+                key,
+                UncertainReason::UnknownExecRef,
+                ReconcileReason::UnknownExecRef,
+                out_buf,
+            );
+        };
+        let entry = *self
+            .ledger
+            .get_exec(exec_slot)
+            .ok_or(TransitionError::UnknownExecRef)?;
+
+        if entry.pre_anchor_untrusted && !predecessor_proven {
+            return self.emit_uncertain(
+                key,
+                UncertainReason::UntrustedCorrectionBase,
+                ReconcileReason::UntrustedCorrectionBase,
+                out_buf,
+            );
+        }
+        if entry.busted {
+            return self.emit_uncertain(
+                key,
+                UncertainReason::ConflictingCorrection,
+                ReconcileReason::ConflictingCorrection,
+                out_buf,
+            );
+        }
+        if matched_orig_only && entry.rev_count > 0 {
+            let rev_ok = match (rev_num, entry.last_rev_num) {
+                (Some(rn), Some(last)) => rn > last,
+                _ => false,
+            };
+            let obs_ok = match (obs_boundary, next_orig.last_exec_boundary) {
+                (Some(b), Some(le)) => b.cmp_in_epoch(le) == Some(Ordering::Greater),
+                _ => false,
+            };
+            if !rev_ok && !obs_ok {
+                return self.emit_uncertain(
+                    key,
+                    UncertainReason::ConflictingCorrection,
+                    ReconcileReason::ConflictingCorrection,
+                    out_buf,
+                );
+            }
+        }
+
+        let target_q_scale = next_orig.acct_qty_scale.max(new_qty.scale());
+        let target_p_scale = next_orig.acct_price_scale.max(new_px.scale());
+        let q_delta = target_q_scale - next_orig.acct_qty_scale;
+        let p_delta = target_p_scale - next_orig.acct_price_scale;
+
+        let wm = compare_watermark(next_orig.last_lifecycle_boundary, obs_boundary);
+        let apply_delta_to_cum_reported = (wm == WatermarkOrder::ApplyFull
+            && reported_cum.is_none())
+            || wm == WatermarkOrder::ForwardOnly;
+
+        let widen_res = (|| -> Result<(OrderState, RawQty, RawPrice), MathError> {
+            let mut w = next_orig;
+            if q_delta > 0 || p_delta > 0 {
+                self.ledger
+                    .preflight_widen_order_execs(key.slot_index(), q_delta)?;
+                w.cum_executed = w.cum_executed.checked_widen(q_delta)?;
+                w.cum_adjustments = RawQty(w.cum_adjustments).checked_widen(q_delta)?.get();
+                w.cum_accounted = w.cum_accounted.checked_widen(q_delta)?;
+                w.cum_reported = w.cum_reported.checked_widen(q_delta)?;
+                w.cum_baseline = w.cum_baseline.checked_widen(q_delta)?;
+                if let Some(rl) = w.reported_leaves {
+                    w.reported_leaves = Some(rl.checked_widen(q_delta)?);
+                }
+                w.notional = w.notional.checked_widen(q_delta + p_delta)?;
+                w.acct_qty_scale = target_q_scale;
+                w.acct_price_scale = target_p_scale;
+            }
+            let old_q = entry.qty.checked_widen(q_delta)?;
+            let old_p = entry
+                .px
+                .checked_widen(w.acct_price_scale.saturating_sub(entry.px_scale))?;
+            let old_term = old_q.checked_mul_price(old_p)?;
+            let rq = new_qty.widen_to(w.acct_qty_scale)?;
+            let rp = new_px.widen_to(w.acct_price_scale)?;
+            let new_term = rq.checked_mul_price(rp)?;
+
+            w.cum_executed = w.cum_executed.checked_sub(old_q)?.checked_add(rq)?;
+            w.cum_accounted = w.cum_accounted.checked_sub(old_q)?.checked_add(rq)?;
+            w.notional = w.notional.checked_sub(old_term)?.checked_add(new_term)?;
+            if apply_delta_to_cum_reported {
+                let delta = i128::from(rq.get()) - i128::from(old_q.get());
+                let next_val = (i128::from(w.cum_reported.get()) + delta).max(0);
+                let adj = i64::try_from(next_val).map_err(|_| MathError::ArithmeticOverflow {
+                    op: "cum_reported delta",
+                })?;
+                w.cum_reported = RawQty(adj);
+            }
+            Ok((w, rq, rp))
+        })();
+
+        let (mut next, raw_qty, raw_px) = match widen_res {
+            Ok(v) => v,
+            Err(_) => {
+                let mut staged = StagedOutputs::new();
+                staged.push(ClientOutput::NumericOverflow { order_key: key })?;
+                staged.push(ClientOutput::ReconciliationRequired {
+                    order_key: key,
+                    reason: ReconcileReason::NumericOverflow,
+                })?;
+                staged.push(ClientOutput::QueryOrder {
+                    order_key: key,
+                    reason: QueryReason::ReconciliationRequired,
+                })?;
+                let written = staged.flush_to(out_buf, ClientOutput::arena_bytes)?;
+                self.slab.get_mut(key)?.needs_reconciliation = true;
+                return Ok(ApplyResult {
+                    key: Some(key),
+                    outcome: Outcome::Applied,
+                    outputs_written: written,
+                });
+            }
+        };
+
+        advance_exec_boundary(&mut next, obs_boundary, true);
+
+        let mut staged = StagedOutputs::new();
+        if wm == WatermarkOrder::ApplyFull {
+            if compare_watermark(next.last_terms_boundary, obs_boundary)
+                == WatermarkOrder::ApplyFull
+            {
+                next.reported_leaves =
+                    reported_leaves.and_then(|rl| rl.widen_to(next.acct_qty_scale).ok());
+            }
+            if let Some(rc) = reported_cum {
+                if let Ok(rc_raw) = rc.widen_to(next.acct_qty_scale) {
+                    next.cum_reported = next.cum_baseline.checked_add(rc_raw).unwrap_or(rc_raw);
+                }
+            }
+            advance_watermark(&mut next.last_lifecycle_boundary, obs_boundary);
+        } else if wm == WatermarkOrder::ForwardOnly {
+            next.reported_leaves = None;
+        }
+        staged.push(ClientOutput::ExecutionCorrected {
+            order_key: key,
+            exec_id,
+            exec_ref_id,
+            new_qty: new_qty.as_qty(),
+            new_px,
+        })?;
+        if let Some(rs) = reported_status {
+            if rs.to_ord_status().is_none() {
+                staged.push(ClientOutput::UnsupportedStatus {
+                    order_key: key,
+                    fix_byte: rs.fix_byte(),
+                })?;
+            }
+        }
+        self.bind_fact_aliases(key, &mut next, cl_ord_id, venue_order_id, &mut staged)?;
+        let written = staged.flush_to(out_buf, ClientOutput::arena_bytes)?;
+
+        if q_delta > 0 {
+            self.ledger
+                .commit_widen_order_execs(key.slot_index(), q_delta);
+        }
+        if let Ok(sr) = self.ledger.alloc_seen_report(
+            SeenReportEntry {
+                order_key: key,
+                exec_id,
+                kind: ReportKind::TradeCorrect,
+                ref_exec_id: Some(exec_ref_id),
+                qty: RawQty(new_qty.mantissa()),
+                qty_scale: new_qty.scale(),
+                px: RawPrice(new_px.mantissa()),
+                px_scale: new_px.scale(),
+                pinned_refs: 0,
+            },
+            true,
+        ) {
+            if let Some(ev_key) = sr.evicted_order {
+                if let Ok(ev_o) = self.slab.get_mut(ev_key) {
+                    ev_o.history_incomplete = true;
+                }
+            }
+            self.ledger.update_exec_curr_report(exec_slot, sr.slot);
+        } else {
+            next.history_incomplete = true;
+        }
+        if let Some(e) = self.ledger.get_exec_mut(exec_slot) {
+            e.qty = raw_qty;
+            e.px = raw_px;
+            e.px_scale = next.acct_price_scale;
+            e.rev_count = e.rev_count.saturating_add(1);
+            if let Some(rn) = rev_num {
+                e.last_rev_num = Some(e.last_rev_num.map_or(rn, |old| old.max(rn)));
+            }
+        }
+        *self.slab.get_mut(key)? = next;
+
+        Ok(ApplyResult {
+            key: Some(key),
+            outcome: Outcome::Applied,
+            outputs_written: written,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn on_order_snapshot(
+        &mut self,
+        target: OrderRef,
+        cl_ord_id: Option<ClOrdId>,
+        venue_order_id: Option<VenueOrderId>,
+        snapshot: OrderSnapshot,
+        authoritative: bool,
+        cutover_proven: bool,
+        resolved_cancel_req_id: Option<ClOrdId>,
+        resolved_replace_req_id: Option<ClOrdId>,
+        _ts: Timestamp,
+        out_buf: &mut [Option<ClientOutput>],
+    ) -> Result<ApplyResult, OrdstateError> {
+        let Some(key) = self.resolve_target(target)? else {
+            return Ok(ApplyResult {
+                key: None,
+                outcome: Outcome::Ignored(IgnoreReason::UnknownOrder),
+                outputs_written: 0,
+            });
+        };
+        if let Some(res) = self.check_staged_collision(key, cl_ord_id, venue_order_id, out_buf)? {
+            return Ok(res);
+        }
+        let mut next = *self.slab.get(key)?;
+
+        // 1. Ordering check against ALL 5 watermarks (authoritative NEVER bypasses ordering!).
+        if let Some(b) = snapshot.obs_boundary {
+            for wm in [
+                next.cutover,
+                next.last_exec_boundary,
+                next.last_snapshot_boundary,
+                next.last_lifecycle_boundary,
+                next.last_terms_boundary,
+            ]
+            .into_iter()
+            .flatten()
+            {
+                if let Some(ord) = b.cmp_in_epoch(wm) {
+                    if ord != Ordering::Greater {
+                        return Ok(ApplyResult {
+                            key: Some(key),
+                            outcome: Outcome::Ignored(IgnoreReason::Stale),
+                            outputs_written: 0,
+                        });
+                    }
+                }
+            }
+        }
+
+        // Non-authoritative snapshots may only move components forward.
+        if !authoritative {
+            let snap_cum = snapshot
+                .cum_qty
+                .widen_to(next.acct_qty_scale)
+                .unwrap_or(RawQty::ZERO);
+            let regressed = snap_cum < next.cum_reported
+                || (next.closure.is_closed() && !snapshot.closure.is_closed());
+            if regressed {
+                return Ok(ApplyResult {
+                    key: Some(key),
+                    outcome: Outcome::Ignored(IgnoreReason::Stale),
+                    outputs_written: 0,
+                });
+            }
+            if snap_cum > next.cum_reported {
+                next.cum_reported = snap_cum;
+            }
+            if !next.closure.is_closed() && snapshot.closure.is_closed() {
+                next.closure = snapshot.closure;
+                next.closure_source = Some(ClosureSource::VenueFact);
+            }
+            if snapshot.ack == AckState::Acknowledged {
+                next.ack = AckState::Acknowledged;
+            }
+            advance_watermark(&mut next.last_snapshot_boundary, snapshot.obs_boundary);
+            *self.slab.get_mut(key)? = next;
+            return Ok(ApplyResult {
+                key: Some(key),
+                outcome: Outcome::Applied,
+                outputs_written: 0,
+            });
+        }
+
+        // 2. Authoritative cutover preservation & rollback guards.
+        if let Some(c) = next.cutover {
+            let comparable_newer =
+                snapshot.obs_boundary.and_then(|b| b.cmp_in_epoch(c)) == Some(Ordering::Greater);
+            if !comparable_newer && !cutover_proven {
+                return self.emit_uncertain(
+                    key,
+                    UncertainReason::UnorderedSnapshotRollback,
+                    ReconcileReason::UnorderedSnapshotRollback,
+                    out_buf,
+                );
+            }
+        }
+
+        let has_proven_inclusion = cutover_proven
+            || snapshot.obs_boundary.is_some_and(|b| {
+                next.cutover
+                    .is_some_and(|c| b.cmp_in_epoch(c) == Some(Ordering::Greater))
+                    || next
+                        .last_exec_boundary
+                        .is_some_and(|le| b.cmp_in_epoch(le) == Some(Ordering::Greater))
+                    || next
+                        .last_lifecycle_boundary
+                        .is_some_and(|ll| b.cmp_in_epoch(ll) == Some(Ordering::Greater))
+            });
+
+        // Accounting scale widening for snapshot.cum_qty.
+        let target_q_scale = next.acct_qty_scale.max(snapshot.cum_qty.scale());
+        let q_delta = target_q_scale - next.acct_qty_scale;
+        if q_delta > 0 {
+            if self
+                .ledger
+                .preflight_widen_order_execs(key.slot_index(), q_delta)
+                .is_err()
+            {
+                let mut staged = StagedOutputs::new();
+                staged.push(ClientOutput::NumericOverflow { order_key: key })?;
+                staged.push(ClientOutput::ReconciliationRequired {
+                    order_key: key,
+                    reason: ReconcileReason::NumericOverflow,
+                })?;
+                let written = staged.flush_to(out_buf, ClientOutput::arena_bytes)?;
+                self.slab.get_mut(key)?.needs_reconciliation = true;
+                return Ok(ApplyResult {
+                    key: Some(key),
+                    outcome: Outcome::Applied,
+                    outputs_written: written,
+                });
+            }
+            next.cum_executed = next.cum_executed.checked_widen(q_delta)?;
+            next.cum_adjustments = RawQty(next.cum_adjustments).checked_widen(q_delta)?.get();
+            next.cum_accounted = next.cum_accounted.checked_widen(q_delta)?;
+            next.cum_reported = next.cum_reported.checked_widen(q_delta)?;
+            next.cum_baseline = next.cum_baseline.checked_widen(q_delta)?;
+            next.notional = next.notional.checked_widen(q_delta)?;
+            next.acct_qty_scale = target_q_scale;
+        }
+        let snap_cum = snapshot.cum_qty.widen_to(next.acct_qty_scale)?;
+
+        // Quantity & lifecycle rollback guards when inclusion is NOT proven.
+        if !has_proven_inclusion {
+            let qty_rollback = snap_cum < next.cum_accounted;
+            let closure_rollback = next.closure.is_closed()
+                && next.closure_source == Some(ClosureSource::VenueFact)
+                && !snapshot.closure.is_closed();
+            let ack_rollback =
+                next.ack == AckState::Acknowledged && snapshot.ack == AckState::Unacknowledged;
+            if qty_rollback || closure_rollback || ack_rollback {
+                return self.emit_uncertain(
+                    key,
+                    UncertainReason::UnorderedSnapshotRollback,
+                    ReconcileReason::UnorderedSnapshotRollback,
+                    out_buf,
+                );
+            }
+        }
+
+        let mut staged = StagedOutputs::new();
+
+        // Converge ack & closure.
+        if next.closure.is_closed()
+            && next.closure_source == Some(ClosureSource::LocalInference)
+            && !snapshot.closure.is_closed()
+        {
+            staged.push(ClientOutput::LocalClosureReversed { order_key: key })?;
+        }
+        next.ack = snapshot.ack;
+        let was_open = !next.closure.is_closed();
+        next.closure = snapshot.closure;
+        next.closure_source = if snapshot.closure.is_closed() {
+            Some(ClosureSource::VenueFact)
+        } else {
+            None
+        };
+        if was_open && snapshot.closure.is_closed() {
+            if next.expire_at.is_some() {
+                staged.push(ClientOutput::CancelTimer {
+                    order_key: key,
+                    deadline_rev: next.deadline_rev,
+                })?;
+            }
+            staged.push(ClientOutput::OrderClosed {
+                order_key: key,
+                closure: snapshot.closure,
+                closure_source: ClosureSource::VenueFact,
+            })?;
+        }
+
+        // Exact request-ID pending-slot resolution.
+        let mut clear_pc = false;
+        let mut clear_pr_retire = false;
+        let mut rotate_pr_cl: Option<ClOrdId> = None;
+
+        if let Some(pr) = next.pending_replace {
+            if cl_ord_id == Some(pr.req_cl_ord_id) {
+                next.pending_replace = None;
+                next.active_cl_ord_id = pr.req_cl_ord_id;
+                rotate_pr_cl = Some(pr.req_cl_ord_id);
+            } else if resolved_replace_req_id == Some(pr.req_cl_ord_id) {
+                next.pending_replace = None;
+                clear_pr_retire = true;
+            }
+        }
+        if let Some(pc) = next.pending_cancel {
+            if resolved_cancel_req_id == Some(pc.req_cl_ord_id) {
+                next.pending_cancel = None;
+                clear_pc = true;
+            }
+        }
+
+        let mut preserved_unmatched_pending = false;
+        if snapshot.closure.is_closed() {
+            if has_proven_inclusion {
+                if next.pending_cancel.take().is_some() {
+                    clear_pc = true;
+                }
+                if next.pending_replace.take().is_some() {
+                    clear_pr_retire = true;
+                }
+            } else if next.pending_cancel.is_some() || next.pending_replace.is_some() {
+                preserved_unmatched_pending = true;
+            }
+        }
+
+        // Converge terms.
+        let new_acc_q = next.accepted_qty_scale.max(snapshot.order_qty.scale());
+        let mut new_acc_p = next.accepted_price_scale;
+        if let Some(lp) = snapshot.limit_px {
+            new_acc_p = new_acc_p.max(lp.scale());
+        }
+        if let Some(sp) = snapshot.stop_px {
+            new_acc_p = new_acc_p.max(sp.scale());
+        }
+        if let (Ok(oq), Ok(lp), Ok(sp)) = (
+            snapshot.order_qty.widen_to(new_acc_q),
+            snapshot.limit_px.map(|p| p.widen_to(new_acc_p)).transpose(),
+            snapshot.stop_px.map(|p| p.widen_to(new_acc_p)).transpose(),
+        ) {
+            next.accepted_qty_scale = new_acc_q;
+            next.accepted_price_scale = new_acc_p;
+            next.order_qty = oq;
+            next.limit_px = lp;
+            next.stop_px = sp;
+            next.expire_at = snapshot.expire_at;
+        }
+
+        // Compute once-only LevelAdjusted delta.
+        let delta = snap_cum
+            .get()
+            .checked_sub(next.cum_accounted.get())
+            .ok_or_else(|| OrdstateError::overflow("snapshot.cum_qty - cum_accounted"))?;
+        if delta != 0 {
+            next.cum_adjustments = next
+                .cum_adjustments
+                .checked_add(delta)
+                .ok_or_else(|| OrdstateError::overflow("cum_adjustments + delta"))?;
+            next.cum_accounted = snap_cum;
+            staged.push(ClientOutput::LevelAdjusted {
+                order_key: key,
+                delta_qty: delta,
+                qty_scale: next.acct_qty_scale,
+                reported_avg_px: snapshot.avg_px,
+            })?;
+        }
+        next.cum_reported = snap_cum;
+        next.reported_leaves = snapshot
+            .leaves_qty
+            .and_then(|rl| rl.widen_to(next.acct_qty_scale).ok());
+        next.reported_avg_px = snapshot.avg_px;
+
+        // Anchor cutover / unbounded_anchor & latch history_incomplete.
+        if let Some(b) = snapshot.obs_boundary {
+            next.cutover = Some(b);
+            next.unbounded_anchor = false;
+            next.last_snapshot_boundary = Some(b);
+            next.last_lifecycle_boundary = Some(b);
+            next.last_terms_boundary = Some(b);
+        } else {
+            next.unbounded_anchor = true;
+            if cutover_proven {
+                next.cutover = None;
+            }
+        }
+        next.history_incomplete = true;
+        next.needs_reconciliation = preserved_unmatched_pending;
+
+        if preserved_unmatched_pending {
+            staged.push(ClientOutput::QueryOrder {
+                order_key: key,
+                reason: QueryReason::ReconciliationRequired,
+            })?;
+        }
+
+        if let Some(rs) = snapshot.reported_status {
+            if rs.to_ord_status().is_none() {
+                staged.push(ClientOutput::UnsupportedStatus {
+                    order_key: key,
+                    fix_byte: rs.fix_byte(),
+                })?;
+            }
+        }
+
+        self.bind_fact_aliases(key, &mut next, cl_ord_id, venue_order_id, &mut staged)?;
+        if has_proven_inclusion {
+            if let Some(vid) = venue_order_id {
+                if self.aliases.resolve_venue_order_id(&vid) == Some(key) {
+                    next.active_venue_order_id = Some(vid);
+                }
+            }
+            if let Some(cid) = cl_ord_id {
+                if rotate_pr_cl.is_none()
+                    && next.active_cl_ord_id != cid
+                    && self.aliases.rotate_active_cl_ord_id(key, cid).is_ok()
+                {
+                    next.active_cl_ord_id = cid;
+                }
+            }
+        }
+        let written = staged.flush_to(out_buf, ClientOutput::arena_bytes)?;
+
+        // Commit widening, pending alias updates, and mark ALL existing ExecEntry rows untrusted!
+        if q_delta > 0 {
+            self.ledger
+                .commit_widen_order_execs(key.slot_index(), q_delta);
+        }
+        if let Some(rot_cl) = rotate_pr_cl {
+            let _ = self.aliases.rotate_active_cl_ord_id(key, rot_cl);
+        }
+        if clear_pr_retire {
+            self.aliases.retire_pending_replace(key);
+        }
+        if clear_pc {
+            self.aliases.retire_pending_cancel(key);
+        }
+        self.ledger
+            .mark_order_pre_anchor_untrusted(key.slot_index());
+        *self.slab.get_mut(key)? = next;
+
+        Ok(ApplyResult {
+            key: Some(key),
+            outcome: Outcome::Applied,
+            outputs_written: written,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn on_adopt_order(
+        &mut self,
+        cl_ord_id: Option<ClOrdId>,
+        venue_order_id: Option<VenueOrderId>,
+        instrument_id: InstrumentId,
+        snapshot: OrderSnapshot,
+        user_data: UserData,
+        _ts: Timestamp,
+        out_buf: &mut [Option<ClientOutput>],
+    ) -> Result<ApplyResult, OrdstateError> {
+        if cl_ord_id.is_none() && venue_order_id.is_none() {
+            return Err(OrdstateError::validation(
+                "adopt_order requires cl_ord_id or venue_order_id",
+            ));
+        }
+        if snapshot.tif.requires_expire_at() && snapshot.expire_at.is_none() {
+            return Err(OrdstateError::validation(
+                "adopt_order day/gtd requires expire_at",
+            ));
+        }
+        validate_ord_type_prices(snapshot.ord_type, snapshot.limit_px, snapshot.stop_px)?;
+
+        let p_scale = snapshot
+            .limit_px
+            .map_or(0, Price::scale)
+            .max(snapshot.stop_px.map_or(0, Price::scale));
+        let q_scale = snapshot.order_qty.scale().max(snapshot.cum_qty.scale());
+        let raw_qty = snapshot.order_qty.widen_to(q_scale)?;
+        let raw_cum = snapshot.cum_qty.widen_to(q_scale)?;
+        let raw_limit = snapshot.limit_px.map(|p| p.widen_to(p_scale)).transpose()?;
+        let raw_stop = snapshot.stop_px.map(|p| p.widen_to(p_scale)).transpose()?;
+        let raw_leaves = snapshot.leaves_qty.and_then(|rl| rl.widen_to(q_scale).ok());
+
+        if let Some(cl) = cl_ord_id {
+            if self.aliases.resolve_cl_ord_id(&cl).is_some() {
+                return Err(StorageError::DuplicateClOrdId.into());
+            }
+        }
+        if let Some(vid) = venue_order_id {
+            if self.aliases.resolve_venue_order_id(&vid).is_some() {
+                return Err(StorageError::DuplicateVenueOrderId.into());
+            }
+        }
+        if !self.slab.has_capacity() {
+            return Err(StorageError::CapacityExceeded {
+                resource: "order_slab",
+            }
+            .into());
+        }
+        if cl_ord_id.is_some() && !self.aliases.has_cl_capacity(1) {
+            return Err(StorageError::CapacityExceeded {
+                resource: "cl_ord_id_index",
+            }
+            .into());
+        }
+        if venue_order_id.is_some() && !self.aliases.has_venue_capacity(1) {
+            return Err(StorageError::CapacityExceeded {
+                resource: "venue_order_id_index",
+            }
+            .into());
+        }
+
+        let needs_timer = !snapshot.closure.is_closed() && snapshot.expire_at.is_some();
+        let req_outputs = if needs_timer { 2 } else { 1 };
+        if out_buf.len() < req_outputs {
+            return Err(StorageError::BufferTooSmall {
+                outputs_required: req_outputs,
+                arena_required: 0,
+            }
+            .into());
+        }
+
+        let active_cl = cl_ord_id.unwrap_or_else(|| {
+            ClOrdId::from_ext_id(
+                ExtId::try_from_bytes(&[]).unwrap_or_else(|_| *instrument_id.as_ext_id()),
+            )
+        });
+
+        let order = OrderState {
+            ack: snapshot.ack,
+            closure: snapshot.closure,
+            closure_source: if snapshot.closure.is_closed() {
+                Some(ClosureSource::VenueFact)
+            } else {
+                None
+            },
+            instrument_id,
+            side: snapshot.side,
+            ord_type: snapshot.ord_type,
+            tif: snapshot.tif,
+            term_price_scale: p_scale,
+            term_qty_scale: q_scale,
+            accepted_price_scale: p_scale,
+            accepted_qty_scale: q_scale,
+            order_qty: raw_qty,
+            limit_px: raw_limit,
+            stop_px: raw_stop,
+            expire_at: snapshot.expire_at,
+            deadline_rev: DeadlineRev::INITIAL,
+            is_triggered: false,
+            acct_price_scale: p_scale,
+            acct_qty_scale: q_scale,
+            cum_executed: RawQty::ZERO,
+            cum_adjustments: raw_cum.get(),
+            cum_accounted: raw_cum,
+            notional: RawNotional::ZERO,
+            cum_reported: raw_cum,
+            reported_leaves: raw_leaves,
+            reported_avg_px: snapshot.avg_px,
+            pending_cancel: None,
+            pending_replace: None,
+            needs_reconciliation: false,
+            history_incomplete: true,
+            unbounded_anchor: snapshot.obs_boundary.is_none(),
+            cutover: snapshot.obs_boundary,
+            last_exec_boundary: snapshot.obs_boundary,
+            last_lifecycle_boundary: snapshot.obs_boundary,
+            last_terms_boundary: snapshot.obs_boundary,
+            last_snapshot_boundary: snapshot.obs_boundary,
+            active_cl_ord_id: active_cl,
+            active_venue_order_id: venue_order_id,
+            cum_baseline: RawQty::ZERO,
+            user_data,
+        };
+
+        let key = self.slab.alloc(order)?;
+        if let Some(cl) = cl_ord_id {
+            self.aliases.bind_initial_cl_ord_id(key, cl)?;
+        }
+        if let Some(vid) = venue_order_id {
+            self.aliases.bind_venue_order_id(key, vid)?;
+        }
+
+        let mut staged = StagedOutputs::new();
+        staged.push(ClientOutput::OrderAdopted { order_key: key })?;
+        if needs_timer {
+            if let Some(exp) = snapshot.expire_at {
+                staged.push(ClientOutput::ScheduleTimer {
+                    order_key: key,
+                    deadline_rev: DeadlineRev::INITIAL,
+                    expire_at: exp,
+                })?;
+            }
+        }
+        let written = staged.flush_to(out_buf, ClientOutput::arena_bytes)?;
+
+        Ok(ApplyResult {
+            key: Some(key),
+            outcome: Outcome::Applied,
+            outputs_written: written,
+        })
+    }
+
+    fn on_client_timer(
+        &self,
+        key: OrderKey,
+        deadline_rev: DeadlineRev,
+        now: Timestamp,
+        out_buf: &mut [Option<ClientOutput>],
+    ) -> Result<ApplyResult, OrdstateError> {
+        let order = self.slab.get(key)?;
+        if order.closure.is_closed() {
+            return Ok(ApplyResult {
+                key: Some(key),
+                outcome: Outcome::Ignored(IgnoreReason::AlreadyTerminal),
+                outputs_written: 0,
+            });
+        }
+        let (cum, leaves) = order.client_effective_quantities();
+        if leaves.get() == 0 && cum.get() > 0 {
+            return Ok(ApplyResult {
+                key: Some(key),
+                outcome: Outcome::Ignored(IgnoreReason::AlreadyTerminal),
+                outputs_written: 0,
+            });
+        }
+        let Some(exp) = order.expire_at else {
+            return Ok(ApplyResult {
+                key: Some(key),
+                outcome: Outcome::Ignored(IgnoreReason::StaleTimer),
+                outputs_written: 0,
+            });
+        };
+        if deadline_rev != order.deadline_rev {
+            return Ok(ApplyResult {
+                key: Some(key),
+                outcome: Outcome::Ignored(IgnoreReason::StaleTimer),
+                outputs_written: 0,
+            });
+        }
+        if now < exp {
+            return Ok(ApplyResult {
+                key: Some(key),
+                outcome: Outcome::Ignored(IgnoreReason::NotDue),
+                outputs_written: 0,
+            });
+        }
+
+        let mut staged = StagedOutputs::new();
+        staged.push(ClientOutput::QueryOrder {
+            order_key: key,
+            reason: QueryReason::ExpiryOverdue,
+        })?;
+        let written = staged.flush_to(out_buf, ClientOutput::arena_bytes)?;
+
+        Ok(ApplyResult {
+            key: Some(key),
+            outcome: Outcome::Applied,
+            outputs_written: written,
+        })
+    }
+
+    fn on_client_purge(
+        &mut self,
+        key: OrderKey,
+        confirm_discard_history: bool,
+        _ts: Timestamp,
+        out_buf: &mut [Option<ClientOutput>],
+    ) -> Result<ApplyResult, OrdstateError> {
+        let order = self.slab.get(key)?;
+        if !order.is_client_terminal() {
+            return Err(TransitionError::OrderNotTerminal.into());
+        }
+        if !confirm_discard_history {
+            return Err(TransitionError::PurgeUnconfirmed.into());
+        }
+
+        let mut staged = StagedOutputs::new();
+        staged.push(ClientOutput::OrderPurged { order_key: key })?;
+        let written = staged.flush_to(out_buf, ClientOutput::arena_bytes)?;
+
+        self.slab.remove(key)?;
+        self.aliases.purge_order(key);
+        self.ledger.purge_order(key);
+
+        Ok(ApplyResult {
+            key: Some(key),
+            outcome: Outcome::Applied,
+            outputs_written: written,
+        })
+    }
+
+    fn emit_uncertain(
+        &mut self,
+        key: OrderKey,
+        uncertain: UncertainReason,
+        reconcile: ReconcileReason,
+        out_buf: &mut [Option<ClientOutput>],
+    ) -> Result<ApplyResult, OrdstateError> {
+        let mut staged = StagedOutputs::new();
+        staged.push(ClientOutput::ReconciliationRequired {
+            order_key: key,
+            reason: reconcile,
+        })?;
+        staged.push(ClientOutput::QueryOrder {
+            order_key: key,
+            reason: QueryReason::ReconciliationRequired,
+        })?;
+        let written = staged.flush_to(out_buf, ClientOutput::arena_bytes)?;
+
+        if let Ok(o) = self.slab.get_mut(key) {
+            o.needs_reconciliation = true;
+        }
+        Ok(ApplyResult {
+            key: Some(key),
+            outcome: Outcome::Uncertain(uncertain),
+            outputs_written: written,
+        })
+    }
+}
+
+#[inline]
+fn is_pre_cutover(cutover: Option<ObsBoundary>, obs: Option<ObsBoundary>) -> bool {
+    match (cutover, obs) {
+        (Some(c), Some(b)) => matches!(b.cmp_in_epoch(c), Some(Ordering::Less | Ordering::Equal)),
+        _ => false,
+    }
+}
+
+fn validate_ord_type_prices(
+    ord_type: OrdType,
+    limit_px: Option<Price>,
+    stop_px: Option<Price>,
+) -> Result<(), OrdstateError> {
+    match ord_type {
+        OrdType::Market => {
+            if limit_px.is_some() || stop_px.is_some() {
+                return Err(OrdstateError::validation(
+                    "market order forbids limit_px/stop_px",
+                ));
+            }
+        }
+        OrdType::Limit => {
+            if limit_px.is_none() || stop_px.is_some() {
+                return Err(OrdstateError::validation(
+                    "limit order requires limit_px and no stop_px",
+                ));
+            }
+        }
+        OrdType::Stop => {
+            if limit_px.is_some() || stop_px.is_none() {
+                return Err(OrdstateError::validation(
+                    "stop order requires stop_px and no limit_px",
+                ));
+            }
+        }
+        OrdType::StopLimit => {
+            if limit_px.is_none() || stop_px.is_none() {
+                return Err(OrdstateError::validation(
+                    "stop-limit order requires both limit_px and stop_px",
+                ));
+            }
+        }
+    }
+    Ok(())
+}

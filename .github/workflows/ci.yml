@@ -1,0 +1,122 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rust-check:
+    name: Rust (fmt, clippy, test, release, hygiene)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Public hygiene check
+        run: bash scripts/check_public_hygiene.sh
+      - name: Format check
+        run: cargo fmt --all --check
+      - name: Clippy
+        run: cargo clippy --all-targets --all-features --workspace -- -D warnings
+      - name: Test
+        run: cargo test --all-features --workspace
+      - name: Release build
+        run: cargo build --release --workspace
+      - name: Bench compile check
+        run: cargo bench --workspace --no-run
+      - name: Transitions check
+        run: make transitions-check
+
+  msrv:
+    name: MSRV (1.85.0)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.85.0
+      - name: Check workspace on MSRV
+        run: cargo check --workspace
+
+  feature-matrix:
+    name: Single-feature matrix
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - name: No default features
+        run: cargo clippy -p ordstate-core --no-default-features -- -D warnings
+      - name: Venue only
+        run: cargo clippy -p ordstate-core --no-default-features --features venue -- -D warnings
+      - name: Client only
+        run: cargo clippy -p ordstate-core --no-default-features --features client -- -D warnings
+
+  ffi-sanitizers:
+    name: FFI header-check & C/C++ ASan+UBSan
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install clang and cbindgen
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang
+          cargo install --locked cbindgen
+      - name: Header diff check
+        run: make header-check
+      - name: C11 ASan+UBSan tests
+        run: make c-test CC=clang
+      - name: C++20 ASan+UBSan tests
+        run: make cpp-test CXX=clang++
+
+  miri:
+    name: Miri (ordstate-ffi)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: miri
+      - name: Run Miri on ordstate-ffi
+        run: cargo +nightly miri test -p ordstate-ffi
+
+  ffi-bindings:
+    name: Go (cgo) & Java 22 (Panama FFM) smoke tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.22'
+      - uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '22'
+      - name: Build ordstate-ffi
+        run: cargo build -p ordstate-ffi
+      - name: Go cgo smoke test (-race)
+        run: make go-test
+      - name: Java 22 Panama FFM smoke test
+        run: |
+          javac ordstate-ffi/tests/java/SmokeTest.java
+          java --enable-native-access=ALL-UNNAMED -cp ordstate-ffi/tests/java SmokeTest target/debug/libordstate.so
+
+  windows-llp64:
+    name: Windows LLP64 layout canaries
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build and test ordstate-ffi on LLP64
+        run: cargo test -p ordstate-ffi
+      - name: Compile and run C11 52-struct layout canaries on LLP64
+        shell: pwsh
+        run: |
+          clang -std=c11 -Wall -Wextra -Werror -Iordstate-ffi/include ordstate-ffi/tests/c/test_layout_canaries.c -o target/c_test_layout_canaries.exe
+          ./target/c_test_layout_canaries.exe
