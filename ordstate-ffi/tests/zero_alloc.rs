@@ -1,5 +1,5 @@
-//! External zero-allocation verification harness covering ALL 37 inputs
-//! (all 17 `VenueInput` variants + all 20 `ClientInput` variants).
+//! External zero-allocation verification harness covering ALL 38 inputs
+//! (all 18 `VenueInput` variants + all 20 `ClientInput` variants).
 //!
 //! Lives in `ordstate-ffi` (the only crate permitted to contain `unsafe`) so
 //! `ordstate-core` keeps `#![forbid(unsafe_code)]` with zero exceptions while
@@ -67,7 +67,7 @@ fn ob(seq: u64) -> Option<ObsBoundary> {
 }
 
 #[test]
-fn test_all_37_inputs_zero_allocations() {
+fn test_all_38_inputs_zero_allocations() {
     let _guard = TEST_LOCK.lock().expect("lock");
 
     // Pre-allocate registries outside the measured section.
@@ -100,6 +100,10 @@ fn test_all_37_inputs_zero_allocations() {
                     limit_px: Some(px(15000)),
                     stop_px: Some(px(14900)),
                     expire_at: Some(Timestamp(10_000)),
+                    exec_inst: ExecInstFlags::NONE,
+                    display_qty: None,
+                    min_qty: None,
+                    price_spec: PriceSpec::None,
                     user_data: UserData(1),
                     ts: Timestamp(1),
                 },
@@ -127,6 +131,9 @@ fn test_all_37_inputs_zero_allocations() {
             .apply(
                 VenueInput::EngineTriggerStop {
                     key: k1,
+                    exec_id: None,
+                    triggered_stop_px: None,
+                    activated_limit_px: None,
                     ts: Timestamp(3),
                 },
                 &mut vbuf,
@@ -141,9 +148,12 @@ fn test_all_37_inputs_zero_allocations() {
                     orig_cl_ord_id: cid("ZV1"),
                     report_exec_id: eid("ZVR2"),
                     new_qty: q(120),
-                    new_limit_px: Some(px(15100)),
-                    new_stop_px: Some(px(14900)),
-                    new_expire_at: Some(Timestamp(20_000)),
+                    new_limit_px: FieldUpdate::Set(px(15100)),
+                    new_stop_px: FieldUpdate::Set(px(14900)),
+                    new_expire_at: FieldUpdate::Set(Timestamp(20_000)),
+                    new_display_qty: FieldUpdate::Keep,
+                    new_min_qty: FieldUpdate::Keep,
+                    new_price_spec: FieldUpdate::Keep,
                     ts: Timestamp(4),
                 },
                 &mut vbuf,
@@ -172,9 +182,12 @@ fn test_all_37_inputs_zero_allocations() {
                     orig_cl_ord_id: cid("ZV1"),
                     report_exec_id: eid("ZVR3"),
                     new_qty: q(120),
-                    new_limit_px: Some(px(15100)),
-                    new_stop_px: Some(px(14900)),
-                    new_expire_at: Some(Timestamp(20_000)),
+                    new_limit_px: FieldUpdate::Set(px(15100)),
+                    new_stop_px: FieldUpdate::Set(px(14900)),
+                    new_expire_at: FieldUpdate::Set(Timestamp(20_000)),
+                    new_display_qty: FieldUpdate::Keep,
+                    new_min_qty: FieldUpdate::Keep,
+                    new_price_spec: FieldUpdate::Keep,
                     ts: Timestamp(6),
                 },
                 &mut vbuf,
@@ -317,6 +330,10 @@ fn test_all_37_inputs_zero_allocations() {
                     limit_px: Some(px(10000)),
                     stop_px: None,
                     expire_at: None,
+                    exec_inst: ExecInstFlags::NONE,
+                    display_qty: None,
+                    min_qty: None,
+                    price_spec: PriceSpec::None,
                     user_data: UserData(2),
                     ts: Timestamp(15),
                 },
@@ -354,6 +371,10 @@ fn test_all_37_inputs_zero_allocations() {
                     limit_px: Some(px(10000)),
                     stop_px: None,
                     expire_at: None,
+                    exec_inst: ExecInstFlags::NONE,
+                    display_qty: None,
+                    min_qty: None,
+                    price_spec: PriceSpec::None,
                     user_data: UserData(3),
                     ts: Timestamp(17),
                 },
@@ -397,6 +418,11 @@ fn test_all_37_inputs_zero_allocations() {
                         notional: RawNotional::ZERO,
                         expire_at: None,
                         deadline_rev: DeadlineRev::new(1),
+                        exec_inst: ExecInstFlags::NONE,
+                        display_qty: None,
+                        min_qty: None,
+                        price_spec: PriceSpec::None,
+                        last_restate_rev: 0,
                         user_data: UserData(4),
                         pending_cancel: None,
                         pending_replace: None,
@@ -406,11 +432,67 @@ fn test_all_37_inputs_zero_allocations() {
                 &mut vbuf,
             )
             .expect("17: VenueImportOrder");
+
+        // (18) EngineRestate (TrailingStop order)
+        let k_trail = venue
+            .apply(
+                VenueInput::ClientNewOrder {
+                    cl_ord_id: cid("ZVTRAIL1"),
+                    report_exec_id: eid("ZVR7"),
+                    instrument_id: inst("NVDA"),
+                    side: Side::Sell,
+                    ord_type: OrdType::TrailingStop,
+                    tif: TimeInForce::Gtc,
+                    term_price_scale: 2,
+                    term_qty_scale: 0,
+                    qty: q(50),
+                    limit_px: None,
+                    stop_px: None,
+                    expire_at: None,
+                    exec_inst: ExecInstFlags::NONE,
+                    display_qty: None,
+                    min_qty: None,
+                    price_spec: PriceSpec::Trail(TrailSpec {
+                        offset: TrailOffset::Bps(100),
+                        limit_offset: None,
+                    }),
+                    user_data: UserData(5),
+                    ts: Timestamp(20),
+                },
+                &mut vbuf,
+            )
+            .expect("new trail")
+            .key
+            .expect("k_trail");
+        let _ = venue
+            .apply(
+                VenueInput::EngineAcceptNew {
+                    key: k_trail,
+                    exec_id: eid("ZVTRAIL_ACK"),
+                    venue_order_id: vid("ZVV_TRAIL"),
+                    ts: Timestamp(21),
+                },
+                &mut vbuf,
+            )
+            .expect("ack trail");
+        let _ = venue
+            .apply(
+                VenueInput::EngineRestate {
+                    key: k_trail,
+                    exec_id: eid("ZVTRAIL_RS1"),
+                    reason: ExecRestatementReason::BrokerOption,
+                    restate_rev: 1,
+                    new_stop_px: px(12000),
+                    ts: Timestamp(22),
+                },
+                &mut vbuf,
+            )
+            .expect("18: EngineRestate");
     });
 
     assert_eq!(
         venue_allocs, 0,
-        "all 17 VenueInput variants must perform 0 heap allocations"
+        "all 18 VenueInput variants must perform 0 heap allocations"
     );
 
     // ========================================================================
@@ -432,6 +514,10 @@ fn test_all_37_inputs_zero_allocations() {
                     limit_px: Some(px(15000)),
                     stop_px: None,
                     expire_at: Some(Timestamp(10_000)),
+                    exec_inst: ExecInstFlags::NONE,
+                    display_qty: None,
+                    min_qty: None,
+                    price_spec: PriceSpec::None,
                     user_data: UserData(1),
                     ts: Timestamp(1),
                 },
@@ -462,9 +548,12 @@ fn test_all_37_inputs_zero_allocations() {
                     req_cl_ord_id: cid("ZCRPL1"),
                     target: OrderRef::Key(k1),
                     new_qty: nzq(120),
-                    new_limit_px: Some(px(15100)),
-                    new_stop_px: None,
-                    new_expire_at: Some(Timestamp(20_000)),
+                    new_limit_px: FieldUpdate::Set(px(15100)),
+                    new_stop_px: FieldUpdate::Keep,
+                    new_expire_at: FieldUpdate::Set(Timestamp(20_000)),
+                    new_display_qty: FieldUpdate::Keep,
+                    new_min_qty: FieldUpdate::Keep,
+                    new_price_spec: FieldUpdate::Keep,
                     ts: Timestamp(3),
                 },
                 &mut cbuf,
@@ -514,9 +603,12 @@ fn test_all_37_inputs_zero_allocations() {
                     unsolicited: false,
                     new_venue_order_id: Some(vid("ZCV2")),
                     new_qty: nzq(120),
-                    new_limit_px: Some(px(15100)),
-                    new_stop_px: None,
-                    new_expire_at: Some(Timestamp(20_000)),
+                    new_limit_px: FieldUpdate::Set(px(15100)),
+                    new_stop_px: FieldUpdate::Keep,
+                    new_expire_at: FieldUpdate::Set(Timestamp(20_000)),
+                    new_display_qty: FieldUpdate::Keep,
+                    new_min_qty: FieldUpdate::Keep,
+                    new_price_spec: FieldUpdate::Keep,
                     resets_cum_baseline: false,
                     ts: Timestamp(6),
                 },
@@ -533,9 +625,13 @@ fn test_all_37_inputs_zero_allocations() {
                     venue_order_id: Some(vid("ZCV2")),
                     obs_boundary: ob(4),
                     restatement_reason: ExecRestatementReason::BrokerOption,
+                    triggered: false,
                     new_qty: Some(nzq(110)),
                     new_limit_px: None,
                     new_stop_px: None,
+                    new_display_qty: FieldUpdate::Keep,
+                    new_min_qty: FieldUpdate::Keep,
+                    new_price_spec: FieldUpdate::Keep,
                     reported_status: None,
                     ts: Timestamp(7),
                 },
@@ -630,6 +726,11 @@ fn test_all_37_inputs_zero_allocations() {
                         limit_px: Some(px(15100)),
                         stop_px: None,
                         expire_at: Some(Timestamp(20_000)),
+                        is_triggered: false,
+                        exec_inst: ExecInstFlags::NONE,
+                        display_qty: None,
+                        min_qty: None,
+                        price_spec: PriceSpec::None,
                         cum_qty: q(0),
                         leaves_qty: Some(q(110)),
                         avg_px: None,
@@ -701,6 +802,10 @@ fn test_all_37_inputs_zero_allocations() {
                     limit_px: Some(px(10000)),
                     stop_px: None,
                     expire_at: None,
+                    exec_inst: ExecInstFlags::NONE,
+                    display_qty: None,
+                    min_qty: None,
+                    price_spec: PriceSpec::None,
                     user_data: UserData(2),
                     ts: Timestamp(14),
                 },
@@ -756,6 +861,10 @@ fn test_all_37_inputs_zero_allocations() {
                     limit_px: Some(px(10000)),
                     stop_px: None,
                     expire_at: None,
+                    exec_inst: ExecInstFlags::NONE,
+                    display_qty: None,
+                    min_qty: None,
+                    price_spec: PriceSpec::None,
                     user_data: UserData(3),
                     ts: Timestamp(18),
                 },
@@ -794,6 +903,10 @@ fn test_all_37_inputs_zero_allocations() {
                     limit_px: Some(px(10000)),
                     stop_px: None,
                     expire_at: Some(Timestamp(10_000)),
+                    exec_inst: ExecInstFlags::NONE,
+                    display_qty: None,
+                    min_qty: None,
+                    price_spec: PriceSpec::None,
                     user_data: UserData(4),
                     ts: Timestamp(20),
                 },
@@ -834,6 +947,11 @@ fn test_all_37_inputs_zero_allocations() {
                         limit_px: Some(px(20000)),
                         stop_px: None,
                         expire_at: None,
+                        is_triggered: false,
+                        exec_inst: ExecInstFlags::NONE,
+                        display_qty: None,
+                        min_qty: None,
+                        price_spec: PriceSpec::None,
                         cum_qty: q(0),
                         leaves_qty: Some(q(50)),
                         avg_px: None,

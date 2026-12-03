@@ -7,6 +7,7 @@ use crate::types::enums::{
 };
 use crate::types::fixed::{Price, Qty, RawNotional, RawPrice, RawQty, avg_px_half_even, pow10_i64};
 use crate::types::ids::{ClOrdId, InstrumentId, ObsBoundary, OrderKey, UserData, VenueOrderId};
+use crate::types::modifiers::{EventTerms, ExecInstFlags, FieldUpdate, PriceSpec};
 use crate::types::time::{DeadlineRev, Timestamp};
 
 /// In-flight cancel request (at most 1 per order in v1).
@@ -16,19 +17,29 @@ pub struct PendingCancel {
     pub req_cl_ord_id: ClOrdId,
 }
 
-/// In-flight cancel/replace request (at most 1 per order in v1).
+/// In-flight cancel/replace request (at most 1 per order in v0.2).
+///
+/// Optional fields are stored as unresolved [`FieldUpdate`]s and resolved against
+/// live [`OrderState`] at `EngineAcceptReplace` commit time so concurrent
+/// `EngineRestate` or `EngineTriggerStop` updates are never overwritten.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct PendingReplace {
     /// Request `ClOrdId` (FIX tag 11) of the pending replace.
     pub req_cl_ord_id: ClOrdId,
     /// Requested order quantity at the order's immutable `term_qty_scale`.
     pub new_qty: RawQty,
-    /// Requested limit price at the order's immutable `term_price_scale`.
-    pub new_limit_px: Option<RawPrice>,
-    /// Requested stop price at the order's immutable `term_price_scale`.
-    pub new_stop_px: Option<RawPrice>,
-    /// Requested expiration timestamp.
-    pub new_expire_at: Option<Timestamp>,
+    /// Tri-state update for limit price at `term_price_scale`.
+    pub new_limit_px: FieldUpdate<RawPrice>,
+    /// Tri-state update for stop price at `term_price_scale`.
+    pub new_stop_px: FieldUpdate<RawPrice>,
+    /// Tri-state update for expiration timestamp.
+    pub new_expire_at: FieldUpdate<Timestamp>,
+    /// Tri-state update for iceberg display quantity at `term_qty_scale`.
+    pub new_display_qty: FieldUpdate<RawQty>,
+    /// Tri-state update for minimum execution quantity at `term_qty_scale`.
+    pub new_min_qty: FieldUpdate<RawQty>,
+    /// Tri-state update for trailing/pegged price specification.
+    pub new_price_spec: FieldUpdate<PriceSpec>,
 }
 
 /// Orthogonal internal order state shared by venue and client registries.
@@ -69,8 +80,18 @@ pub struct OrderState {
     pub expire_at: Option<Timestamp>,
     /// Monotonic timer deadline revision (`1` when armed).
     pub deadline_rev: DeadlineRev,
-    /// Whether a `Stop` or `StopLimit` order has been triggered.
+    /// Whether a `Stop`, `StopLimit`, `TrailingStop`, or `TrailingStopLimit` order has triggered.
     pub is_triggered: bool,
+    /// Immutable orthogonal execution instructions (`POST_ONLY`, `ALL_OR_NONE`).
+    pub exec_inst: ExecInstFlags,
+    /// Optional iceberg display quantity (`MaxFloor`) at `accepted_qty_scale`.
+    pub display_qty: Option<RawQty>,
+    /// Optional minimum execution quantity (`MinQty`) at `accepted_qty_scale`.
+    pub min_qty: Option<RawQty>,
+    /// Mutually exclusive trailing or pegged price specification.
+    pub price_spec: PriceSpec,
+    /// Monotonic per-order `EngineRestate` revision (`0` before any restatement).
+    pub last_restate_rev: u64,
 
     // --- Accounting ---
     /// Accounting price scale (`>= term_price_scale`).
@@ -299,14 +320,10 @@ impl OrderState {
         )
     }
 
-    fn build_view(
-        &self,
-        order_key: OrderKey,
-        ord_status: OrdStatus,
-        leaves_qty: RawQty,
-        ledger_remaining_share: u32,
-        seen_reports_remaining: u32,
-    ) -> OrderView {
+    /// Builds an immutable [`EventTerms`] snapshot from the current order state.
+    #[inline]
+    #[must_use]
+    pub fn to_event_terms(&self) -> EventTerms {
         let order_qty =
             Qty::try_new(self.order_qty.get(), self.accepted_qty_scale).unwrap_or(Qty::ZERO);
         let limit_px = self
@@ -315,6 +332,36 @@ impl OrderState {
         let stop_px = self
             .stop_px
             .and_then(|p| Price::try_new(p.get(), self.accepted_price_scale).ok());
+        let display_qty = self
+            .display_qty
+            .and_then(|q| Qty::try_new(q.get(), self.accepted_qty_scale).ok());
+        let min_qty = self
+            .min_qty
+            .and_then(|q| Qty::try_new(q.get(), self.accepted_qty_scale).ok());
+        EventTerms {
+            ord_type: self.ord_type,
+            tif: self.tif,
+            is_triggered: self.is_triggered,
+            exec_inst: self.exec_inst,
+            order_qty,
+            limit_px,
+            stop_px,
+            display_qty,
+            min_qty,
+            price_spec: self.price_spec,
+            expire_at: self.expire_at,
+        }
+    }
+
+    fn build_view(
+        &self,
+        order_key: OrderKey,
+        ord_status: OrdStatus,
+        leaves_qty: RawQty,
+        ledger_remaining_share: u32,
+        seen_reports_remaining: u32,
+    ) -> OrderView {
+        let terms = self.to_event_terms();
         let cum_executed =
             Qty::try_new(self.cum_executed.get(), self.acct_qty_scale).unwrap_or(Qty::ZERO);
         let cum_accounted =
@@ -334,6 +381,7 @@ impl OrderState {
             ord_type: self.ord_type,
             tif: self.tif,
             is_triggered: self.is_triggered,
+            exec_inst: self.exec_inst,
             needs_reconciliation: self.needs_reconciliation,
             history_incomplete: self.history_incomplete,
             has_pending_cancel: self.pending_cancel.is_some(),
@@ -344,9 +392,12 @@ impl OrderState {
             accepted_qty_scale: self.accepted_qty_scale,
             acct_price_scale: self.acct_price_scale,
             acct_qty_scale: self.acct_qty_scale,
-            order_qty,
-            limit_px,
-            stop_px,
+            order_qty: terms.order_qty,
+            limit_px: terms.limit_px,
+            stop_px: terms.stop_px,
+            display_qty: terms.display_qty,
+            min_qty: terms.min_qty,
+            price_spec: self.price_spec,
             cum_executed,
             cum_accounted,
             cum_reported,
@@ -354,6 +405,7 @@ impl OrderState {
             avg_px,
             expire_at: self.expire_at,
             deadline_rev: self.deadline_rev,
+            last_restate_rev: self.last_restate_rev,
             user_data: self.user_data,
             ledger_remaining_share,
             seen_reports_remaining,
@@ -380,8 +432,10 @@ pub struct OrderView {
     pub ord_type: OrdType,
     /// Time in force.
     pub tif: TimeInForce,
-    /// Whether a stop order has triggered.
+    /// Whether a stop or trailing-stop order has triggered.
     pub is_triggered: bool,
+    /// Orthogonal execution instructions (`POST_ONLY`, `ALL_OR_NONE`).
+    pub exec_inst: ExecInstFlags,
     /// Whether reconciliation is currently required.
     pub needs_reconciliation: bool,
     /// Whether execution history is incomplete.
@@ -408,6 +462,12 @@ pub struct OrderView {
     pub limit_px: Option<Price>,
     /// Active stop price.
     pub stop_px: Option<Price>,
+    /// Optional iceberg display quantity (`MaxFloor`).
+    pub display_qty: Option<Qty>,
+    /// Optional minimum execution quantity (`MinQty`).
+    pub min_qty: Option<Qty>,
+    /// Trailing or pegged price specification.
+    pub price_spec: PriceSpec,
     /// Sum of active ledger executions.
     pub cum_executed: Qty,
     /// Downstream-accounted cumulative quantity.
@@ -422,6 +482,8 @@ pub struct OrderView {
     pub expire_at: Option<Timestamp>,
     /// Current timer deadline revision.
     pub deadline_rev: DeadlineRev,
+    /// Latest per-order `EngineRestate` revision (`0` before any restatement).
+    pub last_restate_rev: u64,
     /// Opaque caller metadata.
     pub user_data: UserData,
     /// Remaining ledger slots usable by this order (`min(per_order_rem, free_pool)`).
@@ -520,5 +582,12 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn test_order_state_exact_size() {
+        // Pin exact `OrderState` size so any accidental growth is caught immediately.
+        let sz = core::mem::size_of::<OrderState>();
+        assert_eq!(sz, 832, "unexpected OrderState size: {sz} bytes");
     }
 }

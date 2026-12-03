@@ -168,22 +168,26 @@ fn compress(h: &mut [u32; 8], block: &[u8; 64]) {
     h[7] = h[7].wrapping_add(hh);
 }
 
+/// Domain-separation prefix for v0.2 canonical `config_digest` computation.
+const CONFIG_DIGEST_DOMAIN: &[u8; 18] = b"ordstate-config-v2";
+
 /// Computes the canonical 32-byte SHA-256 `config_digest` for a registry configuration.
 ///
 /// `perspective_tag`: `0` = Venue, `1` = Client.
 #[must_use]
 pub fn compute_config_digest(perspective_tag: u8, cfg: &RegistryConfig) -> [u8; 32] {
-    let mut buf = [0u8; 43];
-    buf[0] = perspective_tag;
-    buf[1..5].copy_from_slice(&cfg.max_orders.to_le_bytes());
-    buf[5..9].copy_from_slice(&cfg.max_aliases.to_le_bytes());
-    buf[9..13].copy_from_slice(&cfg.max_aliases_per_order.to_le_bytes());
-    buf[13..17].copy_from_slice(&cfg.max_ledger_entries.to_le_bytes());
-    buf[17..21].copy_from_slice(&cfg.max_execs_per_order.to_le_bytes());
-    buf[21..25].copy_from_slice(&cfg.max_seen_reports.to_le_bytes());
-    buf[25] = u8::from(cfg.allow_venue_ledger_eviction);
-    buf[26] = u8::from(cfg.emit_pending_cancel_report);
-    buf[27..43].copy_from_slice(&cfg.hash_seed);
+    let mut buf = [0u8; 18 + 43];
+    buf[0..18].copy_from_slice(CONFIG_DIGEST_DOMAIN);
+    buf[18] = perspective_tag;
+    buf[19..23].copy_from_slice(&cfg.max_orders.to_le_bytes());
+    buf[23..27].copy_from_slice(&cfg.max_aliases.to_le_bytes());
+    buf[27..31].copy_from_slice(&cfg.max_aliases_per_order.to_le_bytes());
+    buf[31..35].copy_from_slice(&cfg.max_ledger_entries.to_le_bytes());
+    buf[35..39].copy_from_slice(&cfg.max_execs_per_order.to_le_bytes());
+    buf[39..43].copy_from_slice(&cfg.max_seen_reports.to_le_bytes());
+    buf[43] = u8::from(cfg.allow_venue_ledger_eviction);
+    buf[44] = u8::from(cfg.emit_pending_cancel_report);
+    buf[45..61].copy_from_slice(&cfg.hash_seed);
     sha256(&buf)
 }
 

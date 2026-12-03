@@ -1,9 +1,15 @@
 //! Unified tagged outputs emitted by [`crate::venue::VenueRegistry`].
 
-use crate::types::enums::{CxlRejReason, CxlRejResponseTo, ExecType, OrdRejReason, OrdStatus};
+use crate::types::enums::{
+    CxlRejReason, CxlRejResponseTo, ExecRestatementReason, ExecType, OrdRejReason, OrdStatus,
+};
 use crate::types::fixed::{Price, Qty};
 use crate::types::ids::{ClOrdId, ExecId, OrderKey, VenueOrderId};
+use crate::types::modifiers::EventTerms;
 use crate::types::time::{DeadlineRev, Timestamp};
+
+/// Exact byte size of `ordstate_event_terms_t` written into the C ABI byte arena.
+pub const EVENT_TERMS_ARENA_BYTES: usize = 144;
 
 /// Kind of pending request staged by a client command.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -31,6 +37,8 @@ pub enum VenueOutput {
         venue_code: i32,
         /// Reject reason when `exec_type == Rejected`.
         ord_rej_reason: Option<OrdRejReason>,
+        /// Restatement reason when `exec_type == Restated`.
+        restatement_reason: Option<ExecRestatementReason>,
         /// Fill quantity delta (`Qty::ZERO` for non-fill reports).
         last_qty: Qty,
         /// Fill price (`0` for non-fill reports).
@@ -51,6 +59,8 @@ pub enum VenueOutput {
         orig_cl_ord_id: Option<ClOrdId>,
         /// Venue-assigned order ID (tag 37), if assigned.
         venue_order_id: Option<VenueOrderId>,
+        /// Immutable event-scoped order terms (`None` only when rejected before slot allocation).
+        event_terms: Option<EventTerms>,
     },
     /// Effect: emit an order cancel reject (`35=9`) to the counterparty.
     EmitCancelReject {
@@ -151,6 +161,7 @@ impl VenueOutput {
                 cl_ord_id,
                 orig_cl_ord_id,
                 venue_order_id,
+                event_terms,
                 ..
             } => {
                 let mut total = exec_id.len() + cl_ord_id.len();
@@ -162,6 +173,9 @@ impl VenueOutput {
                 }
                 if let Some(v) = venue_order_id {
                     total += v.len();
+                }
+                if event_terms.is_some() {
+                    total += EVENT_TERMS_ARENA_BYTES;
                 }
                 total
             }

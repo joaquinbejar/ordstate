@@ -1,4 +1,4 @@
-//! Normative `#[repr(C)]` ABI types, input structs (36), snapshot structs, and `OrderView`.
+//! Normative `#[repr(C)]` ABI types, input structs (38), snapshot structs, and `OrderView`.
 
 #![allow(non_camel_case_types)]
 
@@ -91,6 +91,164 @@ pub struct ordstate_opt_qty_t {
     pub is_some: u8,
     /// Explicit zero padding.
     pub _pad: [u8; 6],
+}
+
+/// Tri-state field update mode: preserve current live value.
+pub const ORDSTATE_FIELD_UPDATE_KEEP: u8 = 0;
+/// Tri-state field update mode: set/overwrite field with supplied value.
+pub const ORDSTATE_FIELD_UPDATE_SET: u8 = 1;
+/// Tri-state field update mode: clear optional field to absent.
+pub const ORDSTATE_FIELD_UPDATE_CLEAR: u8 = 2;
+
+/// `ExecInstFlags` bit: Participate-don't-initiate / post-only (`1 << 0`).
+pub const ORDSTATE_EXEC_INST_POST_ONLY: u32 = 1 << 0;
+/// `ExecInstFlags` bit: All-or-none (`1 << 1`).
+pub const ORDSTATE_EXEC_INST_ALL_OR_NONE: u32 = 1 << 1;
+
+/// `ordstate_price_spec_t::kind`: no trailing or peg specification.
+pub const ORDSTATE_PRICE_SPEC_NONE: u8 = 0;
+/// `ordstate_price_spec_t::kind`: trailing stop specification.
+pub const ORDSTATE_PRICE_SPEC_TRAIL: u8 = 1;
+/// `ordstate_price_spec_t::kind`: pegged order specification.
+pub const ORDSTATE_PRICE_SPEC_PEG: u8 = 2;
+
+/// `ordstate_price_spec_t::trail_offset_kind`: absolute price offset.
+pub const ORDSTATE_TRAIL_OFFSET_ABSOLUTE: u8 = 0;
+/// `ordstate_price_spec_t::trail_offset_kind`: basis-point offset (`1..=9999`).
+pub const ORDSTATE_TRAIL_OFFSET_BPS: u8 = 1;
+
+/// Trailing or pegged price specification (`40` bytes, 8-byte aligned).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ordstate_price_spec_t {
+    /// `0 = NONE`, `1 = TRAIL`, `2 = PEG`.
+    pub kind: u8,
+    /// When `kind == 1`: `0 = ABSOLUTE`, `1 = BPS`.
+    pub trail_offset_kind: u8,
+    /// When `kind == 2`: `PegRefPrice` (`0 = Primary`, `1 = Market`, `2 = Midpoint`, `3 = Last`).
+    pub peg_ref_price: u8,
+    /// Explicit zero padding.
+    pub _pad0: u8,
+    /// When `kind == 1 && trail_offset_kind == 1`: basis points (`1..=9999`).
+    pub trail_bps: u32,
+    /// When `TRAIL/ABSOLUTE`: positive trail offset. When `PEG`: optional signed offset.
+    pub offset_px: ordstate_opt_price_t,
+    /// When `TRAIL` on `TrailingStopLimit`: signed limit offset from trigger price.
+    pub limit_offset_px: ordstate_opt_price_t,
+}
+
+/// Tri-state update for an optional `Price` field (`16` bytes, 8-byte aligned).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ordstate_field_update_price_t {
+    /// Signed mantissa (valid when `mode == 1`).
+    pub mantissa: i64,
+    /// Decimal scale (`0..=12`, valid when `mode == 1`).
+    pub scale: u8,
+    /// `0 = KEEP`, `1 = SET`, `2 = CLEAR`.
+    pub mode: u8,
+    /// Explicit zero padding.
+    pub _pad: [u8; 6],
+}
+
+/// Tri-state update for an optional `Qty` field (`16` bytes, 8-byte aligned).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ordstate_field_update_qty_t {
+    /// Non-negative mantissa (valid when `mode == 1`).
+    pub mantissa: i64,
+    /// Decimal scale (`0..=12`, valid when `mode == 1`).
+    pub scale: u8,
+    /// `0 = KEEP`, `1 = SET`, `2 = CLEAR`.
+    pub mode: u8,
+    /// Explicit zero padding.
+    pub _pad: [u8; 6],
+}
+
+/// Tri-state update for an optional `u64` timestamp field (`16` bytes, 8-byte aligned).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ordstate_field_update_u64_t {
+    /// Timestamp value in UTC nanoseconds (valid when `mode == 1`).
+    pub value: u64,
+    /// `0 = KEEP`, `1 = SET`, `2 = CLEAR`.
+    pub mode: u8,
+    /// Explicit zero padding.
+    pub _pad: [u8; 7],
+}
+
+/// Tri-state update for `ordstate_price_spec_t` (`48` bytes, 8-byte aligned).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ordstate_field_update_price_spec_t {
+    /// `0 = KEEP`, `1 = SET`, `2 = CLEAR`.
+    pub mode: u8,
+    /// Explicit zero padding.
+    pub _pad: [u8; 7],
+    /// Price specification (valid when `mode == 1`).
+    pub value: ordstate_price_spec_t,
+}
+
+/// Immutable event-scoped order terms written to `out_arena` (`144` bytes, decode via `memcpy`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ordstate_event_terms_t {
+    /// `OrdType` (`0..=6`).
+    pub ord_type: u8,
+    /// `TimeInForce` (`0..=6`).
+    pub tif: u8,
+    /// `1` if stop/trailing-stop triggered, `0` otherwise.
+    pub is_triggered: u8,
+    /// `1` if `expire_at` is set, `0` otherwise.
+    pub has_expire_at: u8,
+    /// `ExecInstFlags` raw bitmask.
+    pub exec_inst: u32,
+    /// Active order quantity at the moment of the event.
+    pub order_qty: ordstate_qty_t,
+    /// Active limit price (or cap/floor for `Pegged`, activated limit for `TrailingStopLimit`).
+    pub limit_px: ordstate_opt_price_t,
+    /// Active stop price (initial, restated, or locked at trigger).
+    pub stop_px: ordstate_opt_price_t,
+    /// Optional iceberg display quantity (`MaxFloor`).
+    pub display_qty: ordstate_opt_qty_t,
+    /// Optional minimum execution quantity (`MinQty`).
+    pub min_qty: ordstate_opt_qty_t,
+    /// Trailing or pegged price specification.
+    pub price_spec: ordstate_price_spec_t,
+    /// Optional effective expiration timestamp (UTC nanoseconds, valid when `has_expire_at == 1`).
+    pub expire_at: u64,
+    /// Reserved zero bytes.
+    pub _reserved: u64,
+}
+
+/// Immutable tri-state replace intent written to `out_arena` for `SendReplaceRequest`
+/// (`144` bytes, decode via `memcpy`).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ordstate_replace_terms_t {
+    /// Requested new order quantity.
+    pub new_qty: ordstate_qty_t,
+    /// Tri-state update for limit price.
+    pub new_limit_px: ordstate_field_update_price_t,
+    /// Tri-state update for stop price.
+    pub new_stop_px: ordstate_field_update_price_t,
+    /// Tri-state update for expiration timestamp.
+    pub new_expire_at: ordstate_field_update_u64_t,
+    /// Tri-state update for iceberg display quantity.
+    pub new_display_qty: ordstate_field_update_qty_t,
+    /// Tri-state update for minimum execution quantity.
+    pub new_min_qty: ordstate_field_update_qty_t,
+    /// Tri-state update for trailing/pegged price specification.
+    pub new_price_spec: ordstate_field_update_price_spec_t,
+}
+
+#[allow(dead_code)]
+const fn _assert_v02_arena_block_sizes() {
+    const {
+        assert!(core::mem::size_of::<ordstate_price_spec_t>() == 40);
+        assert!(core::mem::size_of::<ordstate_event_terms_t>() == 144);
+        assert!(core::mem::size_of::<ordstate_replace_terms_t>() == 144);
+    }
 }
 
 /// Optional causal observation boundary (`is_some == 1` requires `seq > 0`).
@@ -265,6 +423,18 @@ pub struct ordstate_order_view_t {
     pub seen_reports_remaining: u32,
     /// Opaque caller metadata.
     pub user_data: u64,
+    /// `ExecInstFlags` raw bitmask.
+    pub exec_inst: u32,
+    /// Explicit zero padding.
+    pub _pad2: u32,
+    /// Optional iceberg display quantity (`MaxFloor`).
+    pub display_qty: ordstate_opt_qty_t,
+    /// Optional minimum execution quantity (`MinQty`).
+    pub min_qty: ordstate_opt_qty_t,
+    /// Trailing or pegged price specification.
+    pub price_spec: ordstate_price_spec_t,
+    /// Monotonic `EngineRestate` revision counter (`0` if never restated).
+    pub last_restate_rev: u64,
 }
 
 /// Client order snapshot used by `ordstate_client_on_order_snapshot`,
@@ -308,6 +478,18 @@ pub struct ordstate_order_snapshot_t {
     pub leaves_qty: ordstate_opt_qty_t,
     /// Optional average fill price.
     pub avg_px: ordstate_opt_price_t,
+    /// `1` if stop/trailing-stop triggered.
+    pub is_triggered: u8,
+    /// Explicit zero padding.
+    pub _pad1: [u8; 3],
+    /// `ExecInstFlags` raw bitmask.
+    pub exec_inst: u32,
+    /// Optional iceberg display quantity (`MaxFloor`).
+    pub display_qty: ordstate_opt_qty_t,
+    /// Optional minimum execution quantity (`MinQty`).
+    pub min_qty: ordstate_opt_qty_t,
+    /// Trailing or pegged price specification.
+    pub price_spec: ordstate_price_spec_t,
 }
 
 /// Venue per-order snapshot **input** for `ordstate_venue_import_order` (caller-owned `ordstate_bytes_t`).
@@ -370,12 +552,30 @@ pub struct ordstate_venue_snapshot_t {
     pub pending_replace_id: ordstate_bytes_t,
     /// Pending replace requested quantity.
     pub pending_replace_qty: ordstate_opt_qty_t,
-    /// Pending replace requested limit price.
-    pub pending_replace_limit_px: ordstate_opt_price_t,
-    /// Pending replace requested stop price.
-    pub pending_replace_stop_px: ordstate_opt_price_t,
-    /// Pending replace requested expiration timestamp.
-    pub pending_replace_expire_at: u64,
+    /// Pending replace tri-state limit price update.
+    pub pending_replace_limit_px: ordstate_field_update_price_t,
+    /// Pending replace tri-state stop price update.
+    pub pending_replace_stop_px: ordstate_field_update_price_t,
+    /// Pending replace tri-state expiration timestamp update.
+    pub pending_replace_expire_at: ordstate_field_update_u64_t,
+    /// Pending replace tri-state display quantity update.
+    pub pending_replace_display_qty: ordstate_field_update_qty_t,
+    /// Pending replace tri-state min quantity update.
+    pub pending_replace_min_qty: ordstate_field_update_qty_t,
+    /// Pending replace tri-state price specification update.
+    pub pending_replace_price_spec: ordstate_field_update_price_spec_t,
+    /// `ExecInstFlags` raw bitmask.
+    pub exec_inst: u32,
+    /// Explicit zero padding.
+    pub _pad2: u32,
+    /// Optional iceberg display quantity (`MaxFloor`).
+    pub display_qty: ordstate_opt_qty_t,
+    /// Optional minimum execution quantity (`MinQty`).
+    pub min_qty: ordstate_opt_qty_t,
+    /// Trailing or pegged price specification.
+    pub price_spec: ordstate_price_spec_t,
+    /// Monotonic `EngineRestate` revision counter.
+    pub last_restate_rev: u64,
 }
 
 /// Venue per-order snapshot **output** for `ordstate_venue_export_order` (arena-backed `ordstate_span_t`).
@@ -438,12 +638,30 @@ pub struct ordstate_venue_snapshot_out_t {
     pub pending_replace_id: ordstate_span_t,
     /// Pending replace requested quantity.
     pub pending_replace_qty: ordstate_opt_qty_t,
-    /// Pending replace requested limit price.
-    pub pending_replace_limit_px: ordstate_opt_price_t,
-    /// Pending replace requested stop price.
-    pub pending_replace_stop_px: ordstate_opt_price_t,
-    /// Pending replace requested expiration timestamp.
-    pub pending_replace_expire_at: u64,
+    /// Pending replace tri-state limit price update.
+    pub pending_replace_limit_px: ordstate_field_update_price_t,
+    /// Pending replace tri-state stop price update.
+    pub pending_replace_stop_px: ordstate_field_update_price_t,
+    /// Pending replace tri-state expiration timestamp update.
+    pub pending_replace_expire_at: ordstate_field_update_u64_t,
+    /// Pending replace tri-state display quantity update.
+    pub pending_replace_display_qty: ordstate_field_update_qty_t,
+    /// Pending replace tri-state min quantity update.
+    pub pending_replace_min_qty: ordstate_field_update_qty_t,
+    /// Pending replace tri-state price specification update.
+    pub pending_replace_price_spec: ordstate_field_update_price_spec_t,
+    /// `ExecInstFlags` raw bitmask.
+    pub exec_inst: u32,
+    /// Explicit zero padding.
+    pub _pad2: u32,
+    /// Optional iceberg display quantity (`MaxFloor`).
+    pub display_qty: ordstate_opt_qty_t,
+    /// Optional minimum execution quantity (`MinQty`).
+    pub min_qty: ordstate_opt_qty_t,
+    /// Trailing or pegged price specification.
+    pub price_spec: ordstate_price_spec_t,
+    /// Monotonic `EngineRestate` revision counter.
+    pub last_restate_rev: u64,
 }
 
 // ============================================================================
@@ -486,6 +704,16 @@ pub struct ordstate_venue_client_new_t {
     pub stop_px: ordstate_opt_price_t,
     /// Expiration timestamp (UTC nanoseconds).
     pub expire_at: u64,
+    /// `ExecInstFlags` raw bitmask.
+    pub exec_inst: u32,
+    /// Explicit zero padding.
+    pub _pad2: u32,
+    /// Optional iceberg display quantity (`MaxFloor`).
+    pub display_qty: ordstate_opt_qty_t,
+    /// Optional minimum execution quantity (`MinQty`).
+    pub min_qty: ordstate_opt_qty_t,
+    /// Trailing or pegged price specification.
+    pub price_spec: ordstate_price_spec_t,
     /// Opaque caller metadata.
     pub user_data: u64,
     /// Caller timestamp (UTC nanoseconds).
@@ -526,16 +754,18 @@ pub struct ordstate_venue_client_replace_t {
     pub report_exec_id: ordstate_bytes_t,
     /// Requested new quantity.
     pub new_qty: ordstate_qty_t,
-    /// Requested new limit price.
-    pub new_limit_px: ordstate_opt_price_t,
-    /// Requested new stop price.
-    pub new_stop_px: ordstate_opt_price_t,
-    /// Requested new expiration timestamp.
-    pub new_expire_at: u64,
-    /// `1` if `new_expire_at` is set.
-    pub has_new_expire_at: u8,
-    /// Explicit padding.
-    pub _pad1: [u8; 7],
+    /// Tri-state update for limit price.
+    pub new_limit_px: ordstate_field_update_price_t,
+    /// Tri-state update for stop price.
+    pub new_stop_px: ordstate_field_update_price_t,
+    /// Tri-state update for expiration timestamp.
+    pub new_expire_at: ordstate_field_update_u64_t,
+    /// Tri-state update for iceberg display quantity.
+    pub new_display_qty: ordstate_field_update_qty_t,
+    /// Tri-state update for minimum execution quantity.
+    pub new_min_qty: ordstate_field_update_qty_t,
+    /// Tri-state update for trailing/pegged price specification.
+    pub new_price_spec: ordstate_field_update_price_spec_t,
     /// Caller timestamp (UTC nanoseconds).
     pub ts: u64,
 }
@@ -740,6 +970,36 @@ pub struct ordstate_venue_trigger_stop_t {
     pub _pad0: u32,
     /// Packed `OrderKey`.
     pub key: u64,
+    /// Report `ExecId` (required for `TrailingStop` / `TrailingStopLimit`; empty for plain stop).
+    pub exec_id: ordstate_bytes_t,
+    /// Effective stop price locked at trigger (required for trailing stop orders).
+    pub triggered_stop_px: ordstate_opt_price_t,
+    /// Activated limit price locked at trigger (required for `TrailingStopLimit`).
+    pub activated_limit_px: ordstate_opt_price_t,
+    /// Caller timestamp (UTC nanoseconds).
+    pub ts: u64,
+}
+
+/// Venue `EngineRestate` input (trailing stop price restatement).
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct ordstate_venue_restate_t {
+    /// Must equal `sizeof(ordstate_venue_restate_t)`.
+    pub struct_size: u32,
+    /// Explicit padding.
+    pub _pad0: u32,
+    /// Packed `OrderKey`.
+    pub key: u64,
+    /// Report `ExecId`.
+    pub exec_id: ordstate_bytes_t,
+    /// `ExecRestatementReason` discriminant.
+    pub reason: u8,
+    /// Explicit padding.
+    pub _pad1: [u8; 7],
+    /// Strictly positive per-order monotonic restatement revision (`>= 1`).
+    pub restate_rev: u64,
+    /// Updated trailing stop price.
+    pub new_stop_px: ordstate_price_t,
     /// Caller timestamp (UTC nanoseconds).
     pub ts: u64,
 }
@@ -852,6 +1112,16 @@ pub struct ordstate_client_send_new_t {
     pub stop_px: ordstate_opt_price_t,
     /// Expiration timestamp (UTC nanoseconds).
     pub expire_at: u64,
+    /// `ExecInstFlags` raw bitmask.
+    pub exec_inst: u32,
+    /// Explicit zero padding.
+    pub _pad2: u32,
+    /// Optional iceberg display quantity (`MaxFloor`).
+    pub display_qty: ordstate_opt_qty_t,
+    /// Optional minimum execution quantity (`MinQty`).
+    pub min_qty: ordstate_opt_qty_t,
+    /// Trailing or pegged price specification.
+    pub price_spec: ordstate_price_spec_t,
     /// Opaque caller metadata.
     pub user_data: u64,
     /// Caller timestamp (UTC nanoseconds).
@@ -888,16 +1158,18 @@ pub struct ordstate_client_send_replace_t {
     pub target: ordstate_order_ref_t,
     /// Requested new quantity (`> 0`).
     pub new_qty: ordstate_qty_t,
-    /// Requested new limit price.
-    pub new_limit_px: ordstate_opt_price_t,
-    /// Requested new stop price.
-    pub new_stop_px: ordstate_opt_price_t,
-    /// Requested new expiration timestamp.
-    pub new_expire_at: u64,
-    /// `1` if `new_expire_at` is set.
-    pub has_new_expire_at: u8,
-    /// Explicit padding.
-    pub _pad1: [u8; 7],
+    /// Tri-state update for limit price.
+    pub new_limit_px: ordstate_field_update_price_t,
+    /// Tri-state update for stop price.
+    pub new_stop_px: ordstate_field_update_price_t,
+    /// Tri-state update for expiration timestamp.
+    pub new_expire_at: ordstate_field_update_u64_t,
+    /// Tri-state update for iceberg display quantity.
+    pub new_display_qty: ordstate_field_update_qty_t,
+    /// Tri-state update for minimum execution quantity.
+    pub new_min_qty: ordstate_field_update_qty_t,
+    /// Tri-state update for trailing/pegged price specification.
+    pub new_price_spec: ordstate_field_update_price_spec_t,
     /// Caller timestamp (UTC nanoseconds).
     pub ts: u64,
 }
@@ -1093,20 +1365,24 @@ pub struct ordstate_client_replaced_t {
     pub new_venue_order_id: ordstate_bytes_t,
     /// New active order quantity (`> 0`).
     pub new_qty: ordstate_qty_t,
-    /// New limit price.
-    pub new_limit_px: ordstate_opt_price_t,
-    /// New stop price.
-    pub new_stop_px: ordstate_opt_price_t,
-    /// New expiration timestamp.
-    pub new_expire_at: u64,
+    /// Tri-state update for limit price.
+    pub new_limit_px: ordstate_field_update_price_t,
+    /// Tri-state update for stop price.
+    pub new_stop_px: ordstate_field_update_price_t,
+    /// Tri-state update for expiration timestamp.
+    pub new_expire_at: ordstate_field_update_u64_t,
+    /// Tri-state update for iceberg display quantity.
+    pub new_display_qty: ordstate_field_update_qty_t,
+    /// Tri-state update for minimum execution quantity.
+    pub new_min_qty: ordstate_field_update_qty_t,
+    /// Tri-state update for trailing/pegged price specification.
+    pub new_price_spec: ordstate_field_update_price_spec_t,
     /// `1` if unsolicited replace.
     pub unsolicited: u8,
-    /// `1` if `new_expire_at` is set.
-    pub has_new_expire_at: u8,
     /// `1` if broker resets `CumQty` to `0` on replacement order.
     pub resets_cum_baseline: u8,
     /// Explicit padding.
-    pub _pad1: [u8; 5],
+    pub _pad1: [u8; 6],
     /// Caller timestamp (UTC nanoseconds).
     pub ts: u64,
 }
@@ -1187,14 +1463,22 @@ pub struct ordstate_client_restated_t {
     pub new_limit_px: ordstate_opt_price_t,
     /// Optional updated stop price.
     pub new_stop_px: ordstate_opt_price_t,
+    /// Tri-state update for iceberg display quantity.
+    pub new_display_qty: ordstate_field_update_qty_t,
+    /// Tri-state update for minimum execution quantity.
+    pub new_min_qty: ordstate_field_update_qty_t,
+    /// Tri-state update for trailing/pegged price specification.
+    pub new_price_spec: ordstate_field_update_price_spec_t,
     /// `ExecRestatementReason` discriminant.
     pub restatement_reason: u8,
+    /// `1` if this restatement observes stop/trailing-stop trigger activation.
+    pub triggered: u8,
     /// Raw FIX tag 39 status byte.
     pub reported_status: u8,
     /// `1` if `reported_status` is set.
     pub has_reported_status: u8,
     /// Explicit padding.
-    pub _pad1: [u8; 5],
+    pub _pad1: [u8; 4],
     /// Caller timestamp (UTC nanoseconds).
     pub ts: u64,
 }

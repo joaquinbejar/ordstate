@@ -15,9 +15,9 @@
 #define ORDSTATE_ABI_VERSION_MAJOR 0
 
 /*
- Current C ABI minor version (`1` for initial pre-1.0 layout).
+ Current C ABI minor version (`2` for v0.2.0 layout).
  */
-#define ORDSTATE_ABI_VERSION_MINOR 1
+#define ORDSTATE_ABI_VERSION_MINOR 2
 
 /*
  Current C ABI capability bitmask (`0` in initial pre-1.0 layout).
@@ -38,6 +38,56 @@
  Maximum byte length of a canonical binary input-log replay record.
  */
 #define ORDSTATE_MAX_RECORD_BYTES 1024
+
+/*
+ Tri-state field update mode: preserve current live value.
+ */
+#define ORDSTATE_FIELD_UPDATE_KEEP 0
+
+/*
+ Tri-state field update mode: set/overwrite field with supplied value.
+ */
+#define ORDSTATE_FIELD_UPDATE_SET 1
+
+/*
+ Tri-state field update mode: clear optional field to absent.
+ */
+#define ORDSTATE_FIELD_UPDATE_CLEAR 2
+
+/*
+ `ExecInstFlags` bit: Participate-don't-initiate / post-only (`1 << 0`).
+ */
+#define ORDSTATE_EXEC_INST_POST_ONLY (1 << 0)
+
+/*
+ `ExecInstFlags` bit: All-or-none (`1 << 1`).
+ */
+#define ORDSTATE_EXEC_INST_ALL_OR_NONE (1 << 1)
+
+/*
+ `ordstate_price_spec_t::kind`: no trailing or peg specification.
+ */
+#define ORDSTATE_PRICE_SPEC_NONE 0
+
+/*
+ `ordstate_price_spec_t::kind`: trailing stop specification.
+ */
+#define ORDSTATE_PRICE_SPEC_TRAIL 1
+
+/*
+ `ordstate_price_spec_t::kind`: pegged order specification.
+ */
+#define ORDSTATE_PRICE_SPEC_PEG 2
+
+/*
+ `ordstate_price_spec_t::trail_offset_kind`: absolute price offset.
+ */
+#define ORDSTATE_TRAIL_OFFSET_ABSOLUTE 0
+
+/*
+ `ordstate_price_spec_t::trail_offset_kind`: basis-point offset (`1..=9999`).
+ */
+#define ORDSTATE_TRAIL_OFFSET_BPS 1
 
 /*
  Output kind: Effect (`0`).
@@ -65,7 +115,7 @@ typedef struct ordstate_client_t ordstate_client_t;
 typedef struct ordstate_venue_t ordstate_venue_t;
 
 /*
- C ABI status code (`uint32_t`, codes `0..=30`).
+ C ABI status code (`uint32_t`, codes `0..=31`).
  */
 typedef uint32_t ordstate_status_t;
 
@@ -180,6 +230,62 @@ typedef struct ordstate_opt_price_t {
      */
     uint8_t _pad[6];
 } ordstate_opt_price_t;
+
+/*
+ Optional fixed-point quantity (`is_some == 0` => absent, `1` => present).
+ */
+typedef struct ordstate_opt_qty_t {
+    /*
+     Non-negative mantissa.
+     */
+    int64_t mantissa;
+    /*
+     Decimal scale (`0..=12`).
+     */
+    uint8_t scale;
+    /*
+     `0` = None, `1` = Some.
+     */
+    uint8_t is_some;
+    /*
+     Explicit zero padding.
+     */
+    uint8_t _pad[6];
+} ordstate_opt_qty_t;
+
+/*
+ Trailing or pegged price specification (`40` bytes, 8-byte aligned).
+ */
+typedef struct ordstate_price_spec_t {
+    /*
+     `0 = NONE`, `1 = TRAIL`, `2 = PEG`.
+     */
+    uint8_t kind;
+    /*
+     When `kind == 1`: `0 = ABSOLUTE`, `1 = BPS`.
+     */
+    uint8_t trail_offset_kind;
+    /*
+     When `kind == 2`: `PegRefPrice` (`0 = Primary`, `1 = Market`, `2 = Midpoint`, `3 = Last`).
+     */
+    uint8_t peg_ref_price;
+    /*
+     Explicit zero padding.
+     */
+    uint8_t _pad0;
+    /*
+     When `kind == 1 && trail_offset_kind == 1`: basis points (`1..=9999`).
+     */
+    uint32_t trail_bps;
+    /*
+     When `TRAIL/ABSOLUTE`: positive trail offset. When `PEG`: optional signed offset.
+     */
+    struct ordstate_opt_price_t offset_px;
+    /*
+     When `TRAIL` on `TrailingStopLimit`: signed limit offset from trigger price.
+     */
+    struct ordstate_opt_price_t limit_offset_px;
+} ordstate_price_spec_t;
 
 /*
  Read-only view of an order's current state.
@@ -329,6 +435,30 @@ typedef struct ordstate_order_view_t {
      Opaque caller metadata.
      */
     uint64_t user_data;
+    /*
+     `ExecInstFlags` raw bitmask.
+     */
+    uint32_t exec_inst;
+    /*
+     Explicit zero padding.
+     */
+    uint32_t _pad2;
+    /*
+     Optional iceberg display quantity (`MaxFloor`).
+     */
+    struct ordstate_opt_qty_t display_qty;
+    /*
+     Optional minimum execution quantity (`MinQty`).
+     */
+    struct ordstate_opt_qty_t min_qty;
+    /*
+     Trailing or pegged price specification.
+     */
+    struct ordstate_price_spec_t price_spec;
+    /*
+     Monotonic `EngineRestate` revision counter (`0` if never restated).
+     */
+    uint64_t last_restate_rev;
 } ordstate_order_view_t;
 
 /*
@@ -352,28 +482,6 @@ typedef struct ordstate_obs_boundary_t {
      */
     uint8_t _pad[7];
 } ordstate_obs_boundary_t;
-
-/*
- Optional fixed-point quantity (`is_some == 0` => absent, `1` => present).
- */
-typedef struct ordstate_opt_qty_t {
-    /*
-     Non-negative mantissa.
-     */
-    int64_t mantissa;
-    /*
-     Decimal scale (`0..=12`).
-     */
-    uint8_t scale;
-    /*
-     `0` = None, `1` = Some.
-     */
-    uint8_t is_some;
-    /*
-     Explicit zero padding.
-     */
-    uint8_t _pad[6];
-} ordstate_opt_qty_t;
 
 /*
  Client order snapshot used by `ordstate_client_on_order_snapshot`,
@@ -452,6 +560,30 @@ typedef struct ordstate_order_snapshot_t {
      Optional average fill price.
      */
     struct ordstate_opt_price_t avg_px;
+    /*
+     `1` if stop/trailing-stop triggered.
+     */
+    uint8_t is_triggered;
+    /*
+     Explicit zero padding.
+     */
+    uint8_t _pad1[3];
+    /*
+     `ExecInstFlags` raw bitmask.
+     */
+    uint32_t exec_inst;
+    /*
+     Optional iceberg display quantity (`MaxFloor`).
+     */
+    struct ordstate_opt_qty_t display_qty;
+    /*
+     Optional minimum execution quantity (`MinQty`).
+     */
+    struct ordstate_opt_qty_t min_qty;
+    /*
+     Trailing or pegged price specification.
+     */
+    struct ordstate_price_spec_t price_spec;
 } ordstate_order_snapshot_t;
 
 /*
@@ -625,6 +757,26 @@ typedef struct ordstate_client_send_new_t {
      */
     uint64_t expire_at;
     /*
+     `ExecInstFlags` raw bitmask.
+     */
+    uint32_t exec_inst;
+    /*
+     Explicit zero padding.
+     */
+    uint32_t _pad2;
+    /*
+     Optional iceberg display quantity (`MaxFloor`).
+     */
+    struct ordstate_opt_qty_t display_qty;
+    /*
+     Optional minimum execution quantity (`MinQty`).
+     */
+    struct ordstate_opt_qty_t min_qty;
+    /*
+     Trailing or pegged price specification.
+     */
+    struct ordstate_price_spec_t price_spec;
+    /*
      Opaque caller metadata.
      */
     uint64_t user_data;
@@ -687,6 +839,86 @@ typedef struct ordstate_client_send_cancel_t {
 } ordstate_client_send_cancel_t;
 
 /*
+ Tri-state update for an optional `Price` field (`16` bytes, 8-byte aligned).
+ */
+typedef struct ordstate_field_update_price_t {
+    /*
+     Signed mantissa (valid when `mode == 1`).
+     */
+    int64_t mantissa;
+    /*
+     Decimal scale (`0..=12`, valid when `mode == 1`).
+     */
+    uint8_t scale;
+    /*
+     `0 = KEEP`, `1 = SET`, `2 = CLEAR`.
+     */
+    uint8_t mode;
+    /*
+     Explicit zero padding.
+     */
+    uint8_t _pad[6];
+} ordstate_field_update_price_t;
+
+/*
+ Tri-state update for an optional `u64` timestamp field (`16` bytes, 8-byte aligned).
+ */
+typedef struct ordstate_field_update_u64_t {
+    /*
+     Timestamp value in UTC nanoseconds (valid when `mode == 1`).
+     */
+    uint64_t value;
+    /*
+     `0 = KEEP`, `1 = SET`, `2 = CLEAR`.
+     */
+    uint8_t mode;
+    /*
+     Explicit zero padding.
+     */
+    uint8_t _pad[7];
+} ordstate_field_update_u64_t;
+
+/*
+ Tri-state update for an optional `Qty` field (`16` bytes, 8-byte aligned).
+ */
+typedef struct ordstate_field_update_qty_t {
+    /*
+     Non-negative mantissa (valid when `mode == 1`).
+     */
+    int64_t mantissa;
+    /*
+     Decimal scale (`0..=12`, valid when `mode == 1`).
+     */
+    uint8_t scale;
+    /*
+     `0 = KEEP`, `1 = SET`, `2 = CLEAR`.
+     */
+    uint8_t mode;
+    /*
+     Explicit zero padding.
+     */
+    uint8_t _pad[6];
+} ordstate_field_update_qty_t;
+
+/*
+ Tri-state update for `ordstate_price_spec_t` (`48` bytes, 8-byte aligned).
+ */
+typedef struct ordstate_field_update_price_spec_t {
+    /*
+     `0 = KEEP`, `1 = SET`, `2 = CLEAR`.
+     */
+    uint8_t mode;
+    /*
+     Explicit zero padding.
+     */
+    uint8_t _pad[7];
+    /*
+     Price specification (valid when `mode == 1`).
+     */
+    struct ordstate_price_spec_t value;
+} ordstate_field_update_price_spec_t;
+
+/*
  Client `SendReplace` input.
  */
 typedef struct ordstate_client_send_replace_t {
@@ -711,25 +943,29 @@ typedef struct ordstate_client_send_replace_t {
      */
     struct ordstate_qty_t new_qty;
     /*
-     Requested new limit price.
+     Tri-state update for limit price.
      */
-    struct ordstate_opt_price_t new_limit_px;
+    struct ordstate_field_update_price_t new_limit_px;
     /*
-     Requested new stop price.
+     Tri-state update for stop price.
      */
-    struct ordstate_opt_price_t new_stop_px;
+    struct ordstate_field_update_price_t new_stop_px;
     /*
-     Requested new expiration timestamp.
+     Tri-state update for expiration timestamp.
      */
-    uint64_t new_expire_at;
+    struct ordstate_field_update_u64_t new_expire_at;
     /*
-     `1` if `new_expire_at` is set.
+     Tri-state update for iceberg display quantity.
      */
-    uint8_t has_new_expire_at;
+    struct ordstate_field_update_qty_t new_display_qty;
     /*
-     Explicit padding.
+     Tri-state update for minimum execution quantity.
      */
-    uint8_t _pad1[7];
+    struct ordstate_field_update_qty_t new_min_qty;
+    /*
+     Tri-state update for trailing/pegged price specification.
+     */
+    struct ordstate_field_update_price_spec_t new_price_spec;
     /*
      Caller timestamp (UTC nanoseconds).
      */
@@ -1090,25 +1326,33 @@ typedef struct ordstate_client_replaced_t {
      */
     struct ordstate_qty_t new_qty;
     /*
-     New limit price.
+     Tri-state update for limit price.
      */
-    struct ordstate_opt_price_t new_limit_px;
+    struct ordstate_field_update_price_t new_limit_px;
     /*
-     New stop price.
+     Tri-state update for stop price.
      */
-    struct ordstate_opt_price_t new_stop_px;
+    struct ordstate_field_update_price_t new_stop_px;
     /*
-     New expiration timestamp.
+     Tri-state update for expiration timestamp.
      */
-    uint64_t new_expire_at;
+    struct ordstate_field_update_u64_t new_expire_at;
+    /*
+     Tri-state update for iceberg display quantity.
+     */
+    struct ordstate_field_update_qty_t new_display_qty;
+    /*
+     Tri-state update for minimum execution quantity.
+     */
+    struct ordstate_field_update_qty_t new_min_qty;
+    /*
+     Tri-state update for trailing/pegged price specification.
+     */
+    struct ordstate_field_update_price_spec_t new_price_spec;
     /*
      `1` if unsolicited replace.
      */
     uint8_t unsolicited;
-    /*
-     `1` if `new_expire_at` is set.
-     */
-    uint8_t has_new_expire_at;
     /*
      `1` if broker resets `CumQty` to `0` on replacement order.
      */
@@ -1116,7 +1360,7 @@ typedef struct ordstate_client_replaced_t {
     /*
      Explicit padding.
      */
-    uint8_t _pad1[5];
+    uint8_t _pad1[6];
     /*
      Caller timestamp (UTC nanoseconds).
      */
@@ -1260,9 +1504,25 @@ typedef struct ordstate_client_restated_t {
      */
     struct ordstate_opt_price_t new_stop_px;
     /*
+     Tri-state update for iceberg display quantity.
+     */
+    struct ordstate_field_update_qty_t new_display_qty;
+    /*
+     Tri-state update for minimum execution quantity.
+     */
+    struct ordstate_field_update_qty_t new_min_qty;
+    /*
+     Tri-state update for trailing/pegged price specification.
+     */
+    struct ordstate_field_update_price_spec_t new_price_spec;
+    /*
      `ExecRestatementReason` discriminant.
      */
     uint8_t restatement_reason;
+    /*
+     `1` if this restatement observes stop/trailing-stop trigger activation.
+     */
+    uint8_t triggered;
     /*
      Raw FIX tag 39 status byte.
      */
@@ -1274,7 +1534,7 @@ typedef struct ordstate_client_restated_t {
     /*
      Explicit padding.
      */
-    uint8_t _pad1[5];
+    uint8_t _pad1[4];
     /*
      Caller timestamp (UTC nanoseconds).
      */
@@ -1724,17 +1984,53 @@ typedef struct ordstate_venue_snapshot_out_t {
      */
     struct ordstate_opt_qty_t pending_replace_qty;
     /*
-     Pending replace requested limit price.
+     Pending replace tri-state limit price update.
      */
-    struct ordstate_opt_price_t pending_replace_limit_px;
+    struct ordstate_field_update_price_t pending_replace_limit_px;
     /*
-     Pending replace requested stop price.
+     Pending replace tri-state stop price update.
      */
-    struct ordstate_opt_price_t pending_replace_stop_px;
+    struct ordstate_field_update_price_t pending_replace_stop_px;
     /*
-     Pending replace requested expiration timestamp.
+     Pending replace tri-state expiration timestamp update.
      */
-    uint64_t pending_replace_expire_at;
+    struct ordstate_field_update_u64_t pending_replace_expire_at;
+    /*
+     Pending replace tri-state display quantity update.
+     */
+    struct ordstate_field_update_qty_t pending_replace_display_qty;
+    /*
+     Pending replace tri-state min quantity update.
+     */
+    struct ordstate_field_update_qty_t pending_replace_min_qty;
+    /*
+     Pending replace tri-state price specification update.
+     */
+    struct ordstate_field_update_price_spec_t pending_replace_price_spec;
+    /*
+     `ExecInstFlags` raw bitmask.
+     */
+    uint32_t exec_inst;
+    /*
+     Explicit zero padding.
+     */
+    uint32_t _pad2;
+    /*
+     Optional iceberg display quantity (`MaxFloor`).
+     */
+    struct ordstate_opt_qty_t display_qty;
+    /*
+     Optional minimum execution quantity (`MinQty`).
+     */
+    struct ordstate_opt_qty_t min_qty;
+    /*
+     Trailing or pegged price specification.
+     */
+    struct ordstate_price_spec_t price_spec;
+    /*
+     Monotonic `EngineRestate` revision counter.
+     */
+    uint64_t last_restate_rev;
 } ordstate_venue_snapshot_out_t;
 
 /*
@@ -1806,6 +2102,26 @@ typedef struct ordstate_venue_client_new_t {
      */
     uint64_t expire_at;
     /*
+     `ExecInstFlags` raw bitmask.
+     */
+    uint32_t exec_inst;
+    /*
+     Explicit zero padding.
+     */
+    uint32_t _pad2;
+    /*
+     Optional iceberg display quantity (`MaxFloor`).
+     */
+    struct ordstate_opt_qty_t display_qty;
+    /*
+     Optional minimum execution quantity (`MinQty`).
+     */
+    struct ordstate_opt_qty_t min_qty;
+    /*
+     Trailing or pegged price specification.
+     */
+    struct ordstate_price_spec_t price_spec;
+    /*
      Opaque caller metadata.
      */
     uint64_t user_data;
@@ -1874,25 +2190,29 @@ typedef struct ordstate_venue_client_replace_t {
      */
     struct ordstate_qty_t new_qty;
     /*
-     Requested new limit price.
+     Tri-state update for limit price.
      */
-    struct ordstate_opt_price_t new_limit_px;
+    struct ordstate_field_update_price_t new_limit_px;
     /*
-     Requested new stop price.
+     Tri-state update for stop price.
      */
-    struct ordstate_opt_price_t new_stop_px;
+    struct ordstate_field_update_price_t new_stop_px;
     /*
-     Requested new expiration timestamp.
+     Tri-state update for expiration timestamp.
      */
-    uint64_t new_expire_at;
+    struct ordstate_field_update_u64_t new_expire_at;
     /*
-     `1` if `new_expire_at` is set.
+     Tri-state update for iceberg display quantity.
      */
-    uint8_t has_new_expire_at;
+    struct ordstate_field_update_qty_t new_display_qty;
     /*
-     Explicit padding.
+     Tri-state update for minimum execution quantity.
      */
-    uint8_t _pad1[7];
+    struct ordstate_field_update_qty_t new_min_qty;
+    /*
+     Tri-state update for trailing/pegged price specification.
+     */
+    struct ordstate_field_update_price_spec_t new_price_spec;
     /*
      Caller timestamp (UTC nanoseconds).
      */
@@ -2242,10 +2562,64 @@ typedef struct ordstate_venue_trigger_stop_t {
      */
     uint64_t key;
     /*
+     Report `ExecId` (required for `TrailingStop` / `TrailingStopLimit`; empty for plain stop).
+     */
+    struct ordstate_bytes_t exec_id;
+    /*
+     Effective stop price locked at trigger (required for trailing stop orders).
+     */
+    struct ordstate_opt_price_t triggered_stop_px;
+    /*
+     Activated limit price locked at trigger (required for `TrailingStopLimit`).
+     */
+    struct ordstate_opt_price_t activated_limit_px;
+    /*
      Caller timestamp (UTC nanoseconds).
      */
     uint64_t ts;
 } ordstate_venue_trigger_stop_t;
+
+/*
+ Venue `EngineRestate` input (trailing stop price restatement).
+ */
+typedef struct ordstate_venue_restate_t {
+    /*
+     Must equal `sizeof(ordstate_venue_restate_t)`.
+     */
+    uint32_t struct_size;
+    /*
+     Explicit padding.
+     */
+    uint32_t _pad0;
+    /*
+     Packed `OrderKey`.
+     */
+    uint64_t key;
+    /*
+     Report `ExecId`.
+     */
+    struct ordstate_bytes_t exec_id;
+    /*
+     `ExecRestatementReason` discriminant.
+     */
+    uint8_t reason;
+    /*
+     Explicit padding.
+     */
+    uint8_t _pad1[7];
+    /*
+     Strictly positive per-order monotonic restatement revision (`>= 1`).
+     */
+    uint64_t restate_rev;
+    /*
+     Updated trailing stop price.
+     */
+    struct ordstate_price_t new_stop_px;
+    /*
+     Caller timestamp (UTC nanoseconds).
+     */
+    uint64_t ts;
+} ordstate_venue_restate_t;
 
 /*
  Venue `EngineExpire` input.
@@ -2428,17 +2802,53 @@ typedef struct ordstate_venue_snapshot_t {
      */
     struct ordstate_opt_qty_t pending_replace_qty;
     /*
-     Pending replace requested limit price.
+     Pending replace tri-state limit price update.
      */
-    struct ordstate_opt_price_t pending_replace_limit_px;
+    struct ordstate_field_update_price_t pending_replace_limit_px;
     /*
-     Pending replace requested stop price.
+     Pending replace tri-state stop price update.
      */
-    struct ordstate_opt_price_t pending_replace_stop_px;
+    struct ordstate_field_update_price_t pending_replace_stop_px;
     /*
-     Pending replace requested expiration timestamp.
+     Pending replace tri-state expiration timestamp update.
      */
-    uint64_t pending_replace_expire_at;
+    struct ordstate_field_update_u64_t pending_replace_expire_at;
+    /*
+     Pending replace tri-state display quantity update.
+     */
+    struct ordstate_field_update_qty_t pending_replace_display_qty;
+    /*
+     Pending replace tri-state min quantity update.
+     */
+    struct ordstate_field_update_qty_t pending_replace_min_qty;
+    /*
+     Pending replace tri-state price specification update.
+     */
+    struct ordstate_field_update_price_spec_t pending_replace_price_spec;
+    /*
+     `ExecInstFlags` raw bitmask.
+     */
+    uint32_t exec_inst;
+    /*
+     Explicit zero padding.
+     */
+    uint32_t _pad2;
+    /*
+     Optional iceberg display quantity (`MaxFloor`).
+     */
+    struct ordstate_opt_qty_t display_qty;
+    /*
+     Optional minimum execution quantity (`MinQty`).
+     */
+    struct ordstate_opt_qty_t min_qty;
+    /*
+     Trailing or pegged price specification.
+     */
+    struct ordstate_price_spec_t price_spec;
+    /*
+     Monotonic `EngineRestate` revision counter.
+     */
+    uint64_t last_restate_rev;
 } ordstate_venue_snapshot_t;
 
 /*
@@ -2462,6 +2872,99 @@ typedef struct ordstate_venue_import_t {
      */
     uint64_t ts;
 } ordstate_venue_import_t;
+
+/*
+ Immutable event-scoped order terms written to `out_arena` (`144` bytes, decode via `memcpy`).
+ */
+typedef struct ordstate_event_terms_t {
+    /*
+     `OrdType` (`0..=6`).
+     */
+    uint8_t ord_type;
+    /*
+     `TimeInForce` (`0..=6`).
+     */
+    uint8_t tif;
+    /*
+     `1` if stop/trailing-stop triggered, `0` otherwise.
+     */
+    uint8_t is_triggered;
+    /*
+     `1` if `expire_at` is set, `0` otherwise.
+     */
+    uint8_t has_expire_at;
+    /*
+     `ExecInstFlags` raw bitmask.
+     */
+    uint32_t exec_inst;
+    /*
+     Active order quantity at the moment of the event.
+     */
+    struct ordstate_qty_t order_qty;
+    /*
+     Active limit price (or cap/floor for `Pegged`, activated limit for `TrailingStopLimit`).
+     */
+    struct ordstate_opt_price_t limit_px;
+    /*
+     Active stop price (initial, restated, or locked at trigger).
+     */
+    struct ordstate_opt_price_t stop_px;
+    /*
+     Optional iceberg display quantity (`MaxFloor`).
+     */
+    struct ordstate_opt_qty_t display_qty;
+    /*
+     Optional minimum execution quantity (`MinQty`).
+     */
+    struct ordstate_opt_qty_t min_qty;
+    /*
+     Trailing or pegged price specification.
+     */
+    struct ordstate_price_spec_t price_spec;
+    /*
+     Optional effective expiration timestamp (UTC nanoseconds, valid when `has_expire_at == 1`).
+     */
+    uint64_t expire_at;
+    /*
+     Reserved zero bytes.
+     */
+    uint64_t _reserved;
+} ordstate_event_terms_t;
+
+/*
+ Immutable tri-state replace intent written to `out_arena` for `SendReplaceRequest`
+ (`144` bytes, decode via `memcpy`).
+ */
+typedef struct ordstate_replace_terms_t {
+    /*
+     Requested new order quantity.
+     */
+    struct ordstate_qty_t new_qty;
+    /*
+     Tri-state update for limit price.
+     */
+    struct ordstate_field_update_price_t new_limit_px;
+    /*
+     Tri-state update for stop price.
+     */
+    struct ordstate_field_update_price_t new_stop_px;
+    /*
+     Tri-state update for expiration timestamp.
+     */
+    struct ordstate_field_update_u64_t new_expire_at;
+    /*
+     Tri-state update for iceberg display quantity.
+     */
+    struct ordstate_field_update_qty_t new_display_qty;
+    /*
+     Tri-state update for minimum execution quantity.
+     */
+    struct ordstate_field_update_qty_t new_min_qty;
+    /*
+     Tri-state update for trailing/pegged price specification.
+     */
+    struct ordstate_field_update_price_spec_t new_price_spec;
+} ordstate_replace_terms_t;
 
 /*
  Operation succeeded.
@@ -2617,6 +3120,11 @@ typedef struct ordstate_venue_import_t {
  Unexpected internal error.
  */
 #define ORDSTATE_STATUS_INTERNAL 30
+
+/*
+ All-or-None order cannot close partially filled.
+ */
+#define ORDSTATE_STATUS_ALL_OR_NONE_PARTIAL_CLOSURE 31
 
 #ifdef __cplusplus
 extern "C" {
@@ -3502,6 +4010,22 @@ ordstate_status_t ordstate_venue_on_engine_trigger_stop(struct ordstate_venue_t 
                                                         uintptr_t out_arena_cap,
                                                         struct ordstate_outcome_t *out_outcome,
                                                         struct ordstate_diag_t *out_diag_opt);
+
+/*
+ Applies `VenueInput::EngineRestate` (trailing stop price restatement).
+
+ # Safety
+ All non-null pointers must be valid, properly aligned, and pairwise non-overlapping.
+ */
+ordstate_status_t ordstate_venue_on_engine_restate(struct ordstate_venue_t *handle,
+                                                   const struct ordstate_venue_restate_t *input,
+                                                   struct ordstate_output_t *out_buf,
+                                                   uintptr_t out_buf_cap,
+                                                   uintptr_t out_elem_size,
+                                                   uint8_t *out_arena,
+                                                   uintptr_t out_arena_cap,
+                                                   struct ordstate_outcome_t *out_outcome,
+                                                   struct ordstate_diag_t *out_diag_opt);
 
 /*
  Applies `VenueInput::EngineExpire`.

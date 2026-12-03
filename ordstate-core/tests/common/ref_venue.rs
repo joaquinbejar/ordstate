@@ -253,9 +253,9 @@ impl RefVenueModel {
                         o.pending_replace = Some((
                             *cl_ord_id,
                             new_qty.mantissa(),
-                            new_limit_px.map(Price::mantissa),
-                            new_stop_px.map(Price::mantissa),
-                            *new_expire_at,
+                            new_limit_px.map(Price::mantissa).apply_to(o.limit_px),
+                            new_stop_px.map(Price::mantissa).apply_to(o.stop_px),
+                            new_expire_at.apply_to(o.expire_at),
                         ));
                         self.cl_index.insert(*cl_ord_id, key);
                     }
@@ -376,7 +376,9 @@ impl RefVenueModel {
                     self.seen_exec_ids.insert(*exec_id);
                 }
             }
-            VenueInput::VenueTimer { .. } | VenueInput::VenueImportOrder { .. } => {}
+            VenueInput::VenueTimer { .. }
+            | VenueInput::VenueImportOrder { .. }
+            | VenueInput::EngineRestate { .. } => {}
             VenueInput::VenuePurge { key, .. } => {
                 if res.is_ok()
                     && let Some(o) = self.orders.remove(key)

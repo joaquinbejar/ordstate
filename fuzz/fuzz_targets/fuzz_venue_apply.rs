@@ -26,33 +26,71 @@ fuzz_target!(|data: &[u8]| {
             keys[usize::from(cur.u8()) % keys.len()]
         };
 
-        let input = match cur.u8() % 17 {
-            0 => VenueInput::ClientNewOrder {
-                cl_ord_id: cur.cl_id(),
-                report_exec_id: cur.exec_id(),
-                instrument_id: cur.inst_id(),
-                side: if cur.bool() { Side::Buy } else { Side::Sell },
-                ord_type: match cur.u8() % 4 {
+        let input = match cur.u8() % 18 {
+            0 => {
+                let ord_type = match cur.u8() % 7 {
                     0 => OrdType::Market,
                     1 => OrdType::Limit,
                     2 => OrdType::Stop,
-                    _ => OrdType::StopLimit,
-                },
-                tif: match cur.u8() % 4 {
+                    3 => OrdType::StopLimit,
+                    4 => OrdType::TrailingStop,
+                    5 => OrdType::TrailingStopLimit,
+                    _ => OrdType::Pegged,
+                };
+                let tif = match cur.u8() % 7 {
                     0 => TimeInForce::Day,
                     1 => TimeInForce::Gtc,
-                    2 => TimeInForce::Ioc,
-                    _ => TimeInForce::Fok,
-                },
-                term_price_scale: 2,
-                term_qty_scale: 0,
-                qty: cur.qty(),
-                limit_px: cur.bool().then(|| cur.price()),
-                stop_px: cur.bool().then(|| cur.price()),
-                expire_at: cur.bool().then(|| Timestamp(ts_val + 500)),
-                user_data: UserData(cur.u64()),
-                ts,
-            },
+                    2 => TimeInForce::Gtd,
+                    3 => TimeInForce::Ioc,
+                    4 => TimeInForce::Fok,
+                    5 => TimeInForce::AtTheOpen,
+                    _ => TimeInForce::AtTheClose,
+                };
+                let exec_inst = match cur.u8() % 4 {
+                    0 => ExecInstFlags::NONE,
+                    1 => ExecInstFlags::from_bits(ExecInstFlags::POST_ONLY),
+                    2 => ExecInstFlags::from_bits(ExecInstFlags::ALL_OR_NONE),
+                    _ => ExecInstFlags::from_bits(
+                        ExecInstFlags::POST_ONLY | ExecInstFlags::ALL_OR_NONE,
+                    ),
+                };
+                let price_spec = match cur.u8() % 4 {
+                    0 => PriceSpec::None,
+                    1 => PriceSpec::Trail(TrailSpec {
+                        offset: TrailOffset::Bps(u32::from(cur.u8()) * 40),
+                        limit_offset: cur.bool().then(|| cur.price()),
+                    }),
+                    2 => PriceSpec::Trail(TrailSpec {
+                        offset: TrailOffset::Absolute(cur.price()),
+                        limit_offset: cur.bool().then(|| cur.price()),
+                    }),
+                    _ => PriceSpec::Peg(PegSpec {
+                        ref_price: PegRefPrice::from_u8(cur.u8() % 4)
+                            .unwrap_or(PegRefPrice::Midpoint),
+                        offset: cur.bool().then(|| cur.price()),
+                    }),
+                };
+                VenueInput::ClientNewOrder {
+                    cl_ord_id: cur.cl_id(),
+                    report_exec_id: cur.exec_id(),
+                    instrument_id: cur.inst_id(),
+                    side: if cur.bool() { Side::Buy } else { Side::Sell },
+                    ord_type,
+                    tif,
+                    term_price_scale: 2,
+                    term_qty_scale: 0,
+                    qty: cur.qty(),
+                    limit_px: cur.bool().then(|| cur.price()),
+                    stop_px: cur.bool().then(|| cur.price()),
+                    expire_at: cur.bool().then(|| Timestamp(ts_val + 500)),
+                    exec_inst,
+                    display_qty: cur.bool().then(|| cur.qty()),
+                    min_qty: cur.bool().then(|| cur.qty()),
+                    price_spec,
+                    user_data: UserData(cur.u64()),
+                    ts,
+                }
+            }
             1 => VenueInput::ClientCancelRequest {
                 cl_ord_id: cur.cl_id(),
                 orig_cl_ord_id: cur.cl_id(),
@@ -64,9 +102,39 @@ fuzz_target!(|data: &[u8]| {
                 orig_cl_ord_id: cur.cl_id(),
                 report_exec_id: cur.exec_id(),
                 new_qty: cur.qty(),
-                new_limit_px: cur.bool().then(|| cur.price()),
-                new_stop_px: cur.bool().then(|| cur.price()),
-                new_expire_at: cur.bool().then(|| Timestamp(ts_val + 1000)),
+                new_limit_px: match cur.u8() % 3 {
+                    0 => FieldUpdate::Keep,
+                    1 => FieldUpdate::Set(cur.price()),
+                    _ => FieldUpdate::Clear,
+                },
+                new_stop_px: match cur.u8() % 3 {
+                    0 => FieldUpdate::Keep,
+                    1 => FieldUpdate::Set(cur.price()),
+                    _ => FieldUpdate::Clear,
+                },
+                new_expire_at: match cur.u8() % 3 {
+                    0 => FieldUpdate::Keep,
+                    1 => FieldUpdate::Set(Timestamp(ts_val + 1000)),
+                    _ => FieldUpdate::Clear,
+                },
+                new_display_qty: match cur.u8() % 3 {
+                    0 => FieldUpdate::Keep,
+                    1 => FieldUpdate::Set(cur.qty()),
+                    _ => FieldUpdate::Clear,
+                },
+                new_min_qty: match cur.u8() % 3 {
+                    0 => FieldUpdate::Keep,
+                    1 => FieldUpdate::Set(cur.qty()),
+                    _ => FieldUpdate::Clear,
+                },
+                new_price_spec: match cur.u8() % 3 {
+                    0 => FieldUpdate::Keep,
+                    1 => FieldUpdate::Set(PriceSpec::Trail(TrailSpec {
+                        offset: TrailOffset::Bps(100),
+                        limit_offset: cur.bool().then(|| cur.price()),
+                    })),
+                    _ => FieldUpdate::Clear,
+                },
                 ts,
             },
             3 => VenueInput::EngineAcceptNew {
@@ -132,11 +200,19 @@ fuzz_target!(|data: &[u8]| {
                 reopen: cur.bool(),
                 ts,
             },
-            12 => VenueInput::EngineTriggerStop { key, ts },
+            12 => VenueInput::EngineTriggerStop {
+                key,
+                exec_id: cur.bool().then(|| cur.exec_id()),
+                triggered_stop_px: cur.bool().then(|| cur.price()),
+                activated_limit_px: cur.bool().then(|| cur.price()),
+                ts,
+            },
             13 => VenueInput::EngineExpire {
                 key,
                 exec_id: cur.exec_id(),
-                expected_deadline_rev: cur.bool().then(|| DeadlineRev::new(u64::from(cur.u8() % 4))),
+                expected_deadline_rev: cur
+                    .bool()
+                    .then(|| DeadlineRev::new(u64::from(cur.u8() % 4))),
                 ts,
             },
             14 => VenueInput::VenueTimer {
@@ -164,10 +240,24 @@ fuzz_target!(|data: &[u8]| {
                     notional: RawNotional::ZERO,
                     expire_at: None,
                     deadline_rev: DeadlineRev::new(1),
+                    exec_inst: ExecInstFlags::NONE,
+                    display_qty: None,
+                    min_qty: None,
+                    price_spec: PriceSpec::None,
+                    last_restate_rev: 0,
                     user_data: UserData(0),
                     pending_cancel: None,
                     pending_replace: None,
                 },
+                ts,
+            },
+            16 => VenueInput::EngineRestate {
+                key,
+                exec_id: cur.exec_id(),
+                reason: ExecRestatementReason::from_u8(cur.u8() % 8)
+                    .unwrap_or(ExecRestatementReason::BrokerOption),
+                restate_rev: u64::from(cur.u8() % 6),
+                new_stop_px: cur.price(),
                 ts,
             },
             _ => VenueInput::VenuePurge {

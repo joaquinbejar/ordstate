@@ -1,4 +1,4 @@
-//! C ABI entry points for `VenueRegistry` (11 lifecycle/view/export/replay + 17 inputs = 28 symbols).
+//! C ABI entry points for `VenueRegistry` (11 lifecycle/view/export/replay + 18 inputs = 29 symbols).
 
 #![allow(non_camel_case_types)]
 
@@ -13,16 +13,18 @@ use crate::abi_types::{
     ordstate_venue_client_new_t, ordstate_venue_client_replace_t, ordstate_venue_correct_t,
     ordstate_venue_expire_t, ordstate_venue_fill_t, ordstate_venue_import_t,
     ordstate_venue_reject_cancel_t, ordstate_venue_reject_new_t, ordstate_venue_reject_replace_t,
-    ordstate_venue_snapshot_out_t, ordstate_venue_snapshot_t, ordstate_venue_timer_t,
-    ordstate_venue_trigger_stop_t,
+    ordstate_venue_restate_t, ordstate_venue_snapshot_out_t, ordstate_venue_snapshot_t,
+    ordstate_venue_timer_t, ordstate_venue_trigger_stop_t,
 };
 use crate::guard::{
-    check_struct_size, copy_bytes_out, decode_bool, decode_config, decode_nz_qty,
-    decode_opt_ext_id, decode_opt_price, decode_opt_qty, decode_price, decode_qty,
-    decode_req_ext_id, encode_opt_price, encode_opt_qty, encode_order_view, encode_qty, guard_mut,
+    check_struct_size, copy_bytes_out, decode_bool, decode_config, decode_fu_price,
+    decode_fu_price_spec, decode_fu_qty, decode_fu_ts, decode_nz_qty, decode_opt_ext_id,
+    decode_opt_nz_qty, decode_opt_price, decode_opt_qty, decode_price, decode_price_spec,
+    decode_qty, decode_req_ext_id, encode_fu_price_spec, encode_fu_raw_price, encode_fu_raw_qty,
+    encode_fu_ts, encode_opt_price, encode_opt_qty, encode_order_view, encode_qty, guard_mut,
     ordstate_venue_t, validate_apply_outputs, write_ffi_outputs,
 };
-use crate::output::{ArenaWriter, encode_venue_output, ordstate_output_t};
+use crate::output::{ArenaWriter, encode_venue_output, ordstate_output_t, price_spec_to_c};
 use crate::status::{
     ORDSTATE_STATUS_BUFFER_TOO_SMALL, ORDSTATE_STATUS_INVALID_ENUM, ORDSTATE_STATUS_NULL_POINTER,
     ORDSTATE_STATUS_OK, ORDSTATE_STATUS_POISONED, map_error, ordstate_status_t, write_diag,
@@ -367,7 +369,8 @@ pub unsafe extern "C" fn ordstate_venue_export_order(
         expire_at: snap.expire_at.map_or(0, Timestamp::as_nanos),
         has_expire_at: u8::from(snap.expire_at.is_some()),
         has_pending_replace_expire_at: u8::from(
-            snap.pending_replace.and_then(|p| p.new_expire_at).is_some(),
+            snap.pending_replace
+                .is_some_and(|p| matches!(p.new_expire_at, FieldUpdate::Set(_))),
         ),
         _pad1: [0; 6],
         deadline_rev: snap.deadline_rev.get(),
@@ -378,20 +381,40 @@ pub unsafe extern "C" fn ordstate_venue_export_order(
             snap.pending_replace
                 .and_then(|p| Qty::try_new(p.new_qty.get(), snap.term_qty_scale).ok()),
         ),
-        pending_replace_limit_px: encode_opt_price(
+        pending_replace_limit_px: encode_fu_raw_price(
             snap.pending_replace
-                .and_then(|p| p.new_limit_px)
-                .and_then(|px| Price::try_new(px.get(), snap.term_price_scale).ok()),
+                .map_or(FieldUpdate::Keep, |p| p.new_limit_px),
+            snap.term_price_scale,
         ),
-        pending_replace_stop_px: encode_opt_price(
+        pending_replace_stop_px: encode_fu_raw_price(
             snap.pending_replace
-                .and_then(|p| p.new_stop_px)
-                .and_then(|px| Price::try_new(px.get(), snap.term_price_scale).ok()),
+                .map_or(FieldUpdate::Keep, |p| p.new_stop_px),
+            snap.term_price_scale,
         ),
-        pending_replace_expire_at: snap
-            .pending_replace
-            .and_then(|p| p.new_expire_at)
-            .map_or(0, Timestamp::as_nanos),
+        pending_replace_expire_at: encode_fu_ts(
+            snap.pending_replace
+                .map_or(FieldUpdate::Keep, |p| p.new_expire_at),
+        ),
+        pending_replace_display_qty: encode_fu_raw_qty(
+            snap.pending_replace
+                .map_or(FieldUpdate::Keep, |p| p.new_display_qty),
+            snap.term_qty_scale,
+        ),
+        pending_replace_min_qty: encode_fu_raw_qty(
+            snap.pending_replace
+                .map_or(FieldUpdate::Keep, |p| p.new_min_qty),
+            snap.term_qty_scale,
+        ),
+        pending_replace_price_spec: encode_fu_price_spec(
+            snap.pending_replace
+                .map_or(FieldUpdate::Keep, |p| p.new_price_spec),
+        ),
+        exec_inst: snap.exec_inst.bits(),
+        _pad2: 0,
+        display_qty: encode_opt_qty(snap.display_qty.map(NonZeroQty::as_qty)),
+        min_qty: encode_opt_qty(snap.min_qty.map(NonZeroQty::as_qty)),
+        price_spec: price_spec_to_c(snap.price_spec),
+        last_restate_rev: snap.last_restate_rev,
     };
     ORDSTATE_STATUS_OK
 }
@@ -671,6 +694,10 @@ pub unsafe extern "C" fn ordstate_venue_on_client_new(
                     } else {
                         None
                     },
+                    exec_inst: ExecInstFlags::from_bits(i.exec_inst),
+                    display_qty: decode_opt_qty(i.display_qty)?,
+                    min_qty: decode_opt_qty(i.min_qty)?,
+                    price_spec: decode_price_spec(i.price_spec)?,
                     user_data: UserData(i.user_data),
                     ts: Timestamp(i.ts),
                 })
@@ -753,13 +780,12 @@ pub unsafe extern "C" fn ordstate_venue_on_client_replace(
                     orig_cl_ord_id: ClOrdId::from_ext_id(decode_req_ext_id(i.orig_cl_ord_id)?),
                     report_exec_id: ExecId::from_ext_id(decode_req_ext_id(i.report_exec_id)?),
                     new_qty: decode_qty(i.new_qty)?,
-                    new_limit_px: decode_opt_price(i.new_limit_px)?,
-                    new_stop_px: decode_opt_price(i.new_stop_px)?,
-                    new_expire_at: if decode_bool(i.has_new_expire_at)? {
-                        Some(Timestamp(i.new_expire_at))
-                    } else {
-                        None
-                    },
+                    new_limit_px: decode_fu_price(i.new_limit_px)?,
+                    new_stop_px: decode_fu_price(i.new_stop_px)?,
+                    new_expire_at: decode_fu_ts(i.new_expire_at)?,
+                    new_display_qty: decode_fu_qty(i.new_display_qty)?,
+                    new_min_qty: decode_fu_qty(i.new_min_qty)?,
+                    new_price_spec: decode_fu_price_spec(i.new_price_spec)?,
                     ts: Timestamp(i.ts),
                 })
             },
@@ -1173,6 +1199,52 @@ pub unsafe extern "C" fn ordstate_venue_on_engine_trigger_stop(
                 check_struct_size::<ordstate_venue_trigger_stop_t>(i.struct_size)?;
                 Ok(VenueInput::EngineTriggerStop {
                     key: OrderKey::from_raw(i.key).map_err(|e| map_error(&e))?,
+                    exec_id: decode_opt_ext_id(i.exec_id)?.map(ExecId::from_ext_id),
+                    triggered_stop_px: decode_opt_price(i.triggered_stop_px)?,
+                    activated_limit_px: decode_opt_price(i.activated_limit_px)?,
+                    ts: Timestamp(i.ts),
+                })
+            },
+        )
+    }
+}
+
+/// Applies `VenueInput::EngineRestate` (trailing stop price restatement).
+///
+/// # Safety
+/// All non-null pointers must be valid, properly aligned, and pairwise non-overlapping.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ordstate_venue_on_engine_restate(
+    handle: *mut ordstate_venue_t,
+    input: *const ordstate_venue_restate_t,
+    out_buf: *mut ordstate_output_t,
+    out_buf_cap: usize,
+    out_elem_size: usize,
+    out_arena: *mut u8,
+    out_arena_cap: usize,
+    out_outcome: *mut ordstate_outcome_t,
+    out_diag_opt: *mut ordstate_diag_t,
+) -> ordstate_status_t {
+    unsafe {
+        apply_venue_ffi(
+            handle,
+            input,
+            out_buf,
+            out_buf_cap,
+            out_elem_size,
+            out_arena,
+            out_arena_cap,
+            out_outcome,
+            out_diag_opt,
+            |i| {
+                check_struct_size::<ordstate_venue_restate_t>(i.struct_size)?;
+                Ok(VenueInput::EngineRestate {
+                    key: OrderKey::from_raw(i.key).map_err(|e| map_error(&e))?,
+                    exec_id: ExecId::from_ext_id(decode_req_ext_id(i.exec_id)?),
+                    reason: ExecRestatementReason::from_u8(i.reason)
+                        .ok_or(ORDSTATE_STATUS_INVALID_ENUM)?,
+                    restate_rev: i.restate_rev,
+                    new_stop_px: decode_price(i.new_stop_px)?,
                     ts: Timestamp(i.ts),
                 })
             },
@@ -1305,29 +1377,53 @@ pub unsafe extern "C" fn ordstate_venue_import_order(
                         let rq = q
                             .rescale_to_command_scale(s.term_qty_scale)
                             .map_err(|e| map_error(&e.into()))?;
-                        let lp = decode_opt_price(s.pending_replace_limit_px)?
-                            .map(|p| {
+                        let lp = match decode_fu_price(s.pending_replace_limit_px)? {
+                            FieldUpdate::Keep => FieldUpdate::Keep,
+                            FieldUpdate::Clear => FieldUpdate::Clear,
+                            FieldUpdate::Set(p) => FieldUpdate::Set(RawPrice(
                                 p.rescale_to_command_scale(s.term_price_scale)
-                                    .map_err(|e| map_error(&e.into()))
-                            })
-                            .transpose()?;
-                        let sp = decode_opt_price(s.pending_replace_stop_px)?
-                            .map(|p| {
-                                p.rescale_to_command_scale(s.term_price_scale)
-                                    .map_err(|e| map_error(&e.into()))
-                            })
-                            .transpose()?;
-                        let exp = if decode_bool(s.has_pending_replace_expire_at)? {
-                            Some(Timestamp(s.pending_replace_expire_at))
-                        } else {
-                            None
+                                    .map_err(|e| map_error(&e.into()))?
+                                    .get(),
+                            )),
                         };
+                        let sp = match decode_fu_price(s.pending_replace_stop_px)? {
+                            FieldUpdate::Keep => FieldUpdate::Keep,
+                            FieldUpdate::Clear => FieldUpdate::Clear,
+                            FieldUpdate::Set(p) => FieldUpdate::Set(RawPrice(
+                                p.rescale_to_command_scale(s.term_price_scale)
+                                    .map_err(|e| map_error(&e.into()))?
+                                    .get(),
+                            )),
+                        };
+                        let exp = decode_fu_ts(s.pending_replace_expire_at)?;
+                        let dq = match decode_fu_qty(s.pending_replace_display_qty)? {
+                            FieldUpdate::Keep => FieldUpdate::Keep,
+                            FieldUpdate::Clear => FieldUpdate::Clear,
+                            FieldUpdate::Set(v) => FieldUpdate::Set(RawQty(
+                                v.rescale_to_command_scale(s.term_qty_scale)
+                                    .map_err(|e| map_error(&e.into()))?
+                                    .get(),
+                            )),
+                        };
+                        let mq = match decode_fu_qty(s.pending_replace_min_qty)? {
+                            FieldUpdate::Keep => FieldUpdate::Keep,
+                            FieldUpdate::Clear => FieldUpdate::Clear,
+                            FieldUpdate::Set(v) => FieldUpdate::Set(RawQty(
+                                v.rescale_to_command_scale(s.term_qty_scale)
+                                    .map_err(|e| map_error(&e.into()))?
+                                    .get(),
+                            )),
+                        };
+                        let ps = decode_fu_price_spec(s.pending_replace_price_spec)?;
                         Some(PendingReplace {
                             req_cl_ord_id: ClOrdId::from_ext_id(id),
                             new_qty: RawQty(rq.get()),
-                            new_limit_px: lp.map(|p| RawPrice(p.get())),
-                            new_stop_px: sp.map(|p| RawPrice(p.get())),
+                            new_limit_px: lp,
+                            new_stop_px: sp,
                             new_expire_at: exp,
+                            new_display_qty: dq,
+                            new_min_qty: mq,
+                            new_price_spec: ps,
                         })
                     }
                     None => None,
@@ -1361,6 +1457,11 @@ pub unsafe extern "C" fn ordstate_venue_import_order(
                             None
                         },
                         deadline_rev: DeadlineRev::new(s.deadline_rev),
+                        exec_inst: ExecInstFlags::from_bits(s.exec_inst),
+                        display_qty: decode_opt_nz_qty(s.display_qty)?,
+                        min_qty: decode_opt_nz_qty(s.min_qty)?,
+                        price_spec: decode_price_spec(s.price_spec)?,
+                        last_restate_rev: s.last_restate_rev,
                         user_data: UserData(s.user_data),
                         pending_cancel,
                         pending_replace,

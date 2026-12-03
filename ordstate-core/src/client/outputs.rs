@@ -5,7 +5,13 @@ use crate::types::enums::{
 };
 use crate::types::fixed::{Price, Qty};
 use crate::types::ids::{ClOrdId, ExecId, ExtId, InstrumentId, OrderKey, VenueOrderId};
+use crate::types::modifiers::{EventTerms, ReplaceTerms};
 use crate::types::time::{DeadlineRev, Timestamp};
+
+/// Exact byte size of `ordstate_event_terms_t` written into the C ABI byte arena.
+pub const CLIENT_EVENT_TERMS_ARENA_BYTES: usize = 144;
+/// Exact byte size of `ordstate_replace_terms_t` written into the C ABI byte arena.
+pub const CLIENT_REPLACE_TERMS_ARENA_BYTES: usize = 144;
 
 /// Tagged output emitted by [`crate::client::ClientRegistry::apply`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -38,6 +44,8 @@ pub enum ClientOutput {
         stop_px: Option<Price>,
         /// Optional expiration timestamp.
         expire_at: Option<Timestamp>,
+        /// Immutable event-scoped order terms.
+        event_terms: EventTerms,
     },
     /// Effect: transmit a cancel request to the venue.
     SendCancelRequest {
@@ -66,12 +74,8 @@ pub enum ClientOutput {
         term_qty_scale: u8,
         /// Requested new quantity.
         new_qty: Qty,
-        /// Requested new limit price.
-        new_limit_px: Option<Price>,
-        /// Requested new stop price.
-        new_stop_px: Option<Price>,
-        /// Requested new expiration timestamp.
-        new_expire_at: Option<Timestamp>,
+        /// Tri-state replace intent terms.
+        replace_terms: ReplaceTerms,
     },
     /// Effect: schedule a host timer.
     ScheduleTimer {
@@ -244,6 +248,27 @@ pub enum ClientOutput {
         /// Colliding identifier bytes.
         colliding_id: ExtId,
     },
+    /// Anomaly: broker fact carried unknown `ExecInstFlags` bits outside `KNOWN_MASK`.
+    UnknownExecInst {
+        /// Order handle.
+        order_key: OrderKey,
+        /// Raw `ExecInstFlags` bitmask reported by the broker.
+        raw_bits: u32,
+    },
+    /// Anomaly: an `ALL_OR_NONE` order closed with a partial fill.
+    AllOrNonePartialClosure {
+        /// Order handle.
+        order_key: OrderKey,
+        /// Effective cumulative quantity at closure.
+        cum_qty: Qty,
+        /// Active order quantity.
+        order_qty: Qty,
+    },
+    /// Anomaly: broker fact carried terms that violate the command validation matrix for `OrdType`.
+    InvalidTermsForOrdType {
+        /// Order handle.
+        order_key: OrderKey,
+    },
 }
 
 impl ClientOutput {
@@ -271,20 +296,27 @@ impl ClientOutput {
                 cl_ord_id,
                 instrument_id,
                 ..
-            } => cl_ord_id.len() + instrument_id.len(),
+            } => cl_ord_id.len() + instrument_id.len() + CLIENT_EVENT_TERMS_ARENA_BYTES,
             Self::SendCancelRequest {
-                req_cl_ord_id,
-                orig_cl_ord_id,
-                venue_order_id,
-                ..
-            }
-            | Self::SendReplaceRequest {
                 req_cl_ord_id,
                 orig_cl_ord_id,
                 venue_order_id,
                 ..
             } => {
                 let mut total = req_cl_ord_id.len() + orig_cl_ord_id.len();
+                if let Some(v) = venue_order_id {
+                    total += v.len();
+                }
+                total
+            }
+            Self::SendReplaceRequest {
+                req_cl_ord_id,
+                orig_cl_ord_id,
+                venue_order_id,
+                ..
+            } => {
+                let mut total =
+                    req_cl_ord_id.len() + orig_cl_ord_id.len() + CLIENT_REPLACE_TERMS_ARENA_BYTES;
                 if let Some(v) = venue_order_id {
                     total += v.len();
                 }
@@ -322,7 +354,10 @@ impl ClientOutput {
             | Self::UnsupportedStatus { .. }
             | Self::NumericOverflow { .. }
             | Self::ReconciliationRequired { .. }
-            | Self::AliasCapacityExceeded { .. } => 0,
+            | Self::AliasCapacityExceeded { .. }
+            | Self::UnknownExecInst { .. }
+            | Self::AllOrNonePartialClosure { .. }
+            | Self::InvalidTermsForOrdType { .. } => 0,
         }
     }
 }

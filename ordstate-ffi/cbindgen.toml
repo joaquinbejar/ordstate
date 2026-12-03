@@ -11,7 +11,21 @@ documentation_style = "c"
 style = "both"
 
 [export]
-include = []
+include = [
+    "ordstate_event_terms_t",
+    "ordstate_replace_terms_t",
+    "ORDSTATE_FIELD_UPDATE_KEEP",
+    "ORDSTATE_FIELD_UPDATE_SET",
+    "ORDSTATE_FIELD_UPDATE_CLEAR",
+    "ORDSTATE_EXEC_INST_POST_ONLY",
+    "ORDSTATE_EXEC_INST_ALL_OR_NONE",
+    "ORDSTATE_PRICE_SPEC_NONE",
+    "ORDSTATE_PRICE_SPEC_TRAIL",
+    "ORDSTATE_PRICE_SPEC_PEG",
+    "ORDSTATE_TRAIL_OFFSET_ABSOLUTE",
+    "ORDSTATE_TRAIL_OFFSET_BPS",
+    "ORDSTATE_STATUS_ALL_OR_NONE_PARTIAL_CLOSURE",
+]
 
 [parse]
 parse_deps = false

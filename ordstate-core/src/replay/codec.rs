@@ -10,23 +10,26 @@
 use crate::error::ReplayError;
 #[cfg(any(feature = "venue", feature = "client"))]
 use crate::types::enums::{
-    AckState, ClosureState, CxlRejReason, OrdRejReason, OrdType, Side, TimeInForce,
+    AckState, ClosureState, CxlRejReason, ExecRestatementReason, OrdRejReason, OrdType, Side,
+    TimeInForce,
 };
 #[cfg(feature = "client")]
-use crate::types::enums::{
-    CxlRejResponseTo, ExecRestatementReason, LocalRejectReason, ReportedStatus,
-};
+use crate::types::enums::{CxlRejResponseTo, LocalRejectReason, ReportedStatus};
 #[cfg(any(feature = "venue", feature = "client"))]
-use crate::types::fixed::{NonZeroQty, Price, Qty};
+use crate::types::fixed::{NonZeroQty, Price, Qty, RawPrice, RawQty};
 #[cfg(any(feature = "venue", feature = "client"))]
 use crate::types::ids::{ClOrdId, ExecId, ExtId, InstrumentId, OrderKey, UserData, VenueOrderId};
 #[cfg(feature = "client")]
 use crate::types::ids::{ObsBoundary, OrderRef};
 #[cfg(any(feature = "venue", feature = "client"))]
+use crate::types::modifiers::{
+    ExecInstFlags, FieldUpdate, PegRefPrice, PegSpec, PriceSpec, TrailOffset, TrailSpec,
+};
+#[cfg(any(feature = "venue", feature = "client"))]
 use crate::types::time::{DeadlineRev, Timestamp};
 
-/// Replay wire schema version (`0` during pre-1.0 development).
-pub const REPLAY_SCHEMA_VERSION: u32 = 0;
+/// Replay wire schema version (`1` for v0.2.0).
+pub const REPLAY_SCHEMA_VERSION: u32 = 1;
 
 /// Maximum byte length of any canonical input-log replay record.
 pub const MAX_RECORD_BYTES: usize = 1024;
@@ -135,6 +138,128 @@ impl<'a> Writer<'a> {
                 self.write_qty(v)
             }
             None => self.write_u8(0),
+        }
+    }
+
+    fn write_opt_nz_qty(&mut self, q: Option<NonZeroQty>) -> Result<(), ReplayError> {
+        self.write_opt_qty(q.map(NonZeroQty::as_qty))
+    }
+
+    fn write_price_spec(&mut self, spec: PriceSpec) -> Result<(), ReplayError> {
+        match spec {
+            PriceSpec::None => self.write_u8(0),
+            PriceSpec::Trail(t) => {
+                self.write_u8(1)?;
+                match t.offset {
+                    TrailOffset::Absolute(p) => {
+                        self.write_u8(0)?;
+                        self.write_price(p)?;
+                    }
+                    TrailOffset::Bps(bps) => {
+                        self.write_u8(1)?;
+                        self.write_u32(bps)?;
+                    }
+                }
+                self.write_opt_price(t.limit_offset)
+            }
+            PriceSpec::Peg(p) => {
+                self.write_u8(2)?;
+                self.write_u8(p.ref_price as u8)?;
+                self.write_opt_price(p.offset)
+            }
+        }
+    }
+
+    fn write_opt_price_spec(&mut self, spec: Option<PriceSpec>) -> Result<(), ReplayError> {
+        match spec {
+            Some(s) => {
+                self.write_u8(1)?;
+                self.write_price_spec(s)
+            }
+            None => self.write_u8(0),
+        }
+    }
+
+    fn write_field_update_price(&mut self, u: FieldUpdate<Price>) -> Result<(), ReplayError> {
+        match u {
+            FieldUpdate::Keep => self.write_u8(0),
+            FieldUpdate::Set(p) => {
+                self.write_u8(1)?;
+                self.write_price(p)
+            }
+            FieldUpdate::Clear => self.write_u8(2),
+        }
+    }
+
+    fn write_field_update_raw_price(
+        &mut self,
+        u: FieldUpdate<RawPrice>,
+    ) -> Result<(), ReplayError> {
+        match u {
+            FieldUpdate::Keep => self.write_u8(0),
+            FieldUpdate::Set(p) => {
+                self.write_u8(1)?;
+                self.write_i64(p.get())
+            }
+            FieldUpdate::Clear => self.write_u8(2),
+        }
+    }
+
+    fn write_field_update_qty(&mut self, u: FieldUpdate<Qty>) -> Result<(), ReplayError> {
+        match u {
+            FieldUpdate::Keep => self.write_u8(0),
+            FieldUpdate::Set(q) => {
+                self.write_u8(1)?;
+                self.write_qty(q)
+            }
+            FieldUpdate::Clear => self.write_u8(2),
+        }
+    }
+
+    fn write_field_update_nz_qty(&mut self, u: FieldUpdate<NonZeroQty>) -> Result<(), ReplayError> {
+        match u {
+            FieldUpdate::Keep => self.write_u8(0),
+            FieldUpdate::Set(q) => {
+                self.write_u8(1)?;
+                self.write_qty(q.as_qty())
+            }
+            FieldUpdate::Clear => self.write_u8(2),
+        }
+    }
+
+    fn write_field_update_raw_qty(&mut self, u: FieldUpdate<RawQty>) -> Result<(), ReplayError> {
+        match u {
+            FieldUpdate::Keep => self.write_u8(0),
+            FieldUpdate::Set(q) => {
+                self.write_u8(1)?;
+                self.write_i64(q.get())
+            }
+            FieldUpdate::Clear => self.write_u8(2),
+        }
+    }
+
+    fn write_field_update_ts(&mut self, u: FieldUpdate<Timestamp>) -> Result<(), ReplayError> {
+        match u {
+            FieldUpdate::Keep => self.write_u8(0),
+            FieldUpdate::Set(t) => {
+                self.write_u8(1)?;
+                self.write_u64(t.as_nanos())
+            }
+            FieldUpdate::Clear => self.write_u8(2),
+        }
+    }
+
+    fn write_field_update_price_spec(
+        &mut self,
+        u: FieldUpdate<PriceSpec>,
+    ) -> Result<(), ReplayError> {
+        match u {
+            FieldUpdate::Keep => self.write_u8(0),
+            FieldUpdate::Set(s) => {
+                self.write_u8(1)?;
+                self.write_price_spec(s)
+            }
+            FieldUpdate::Clear => self.write_u8(2),
         }
     }
 
@@ -354,13 +479,133 @@ impl<'a> Reader<'a> {
         }
     }
 
-    #[cfg(feature = "client")]
     fn read_opt_nz_qty(&mut self) -> Result<Option<NonZeroQty>, ReplayError> {
         match self.read_u8()? {
             0 => Ok(None),
             1 => self.read_nz_qty().map(Some),
             _ => Err(ReplayError::InvalidReplayRecord {
                 reason: "invalid opt nz qty tag",
+            }),
+        }
+    }
+
+    fn read_price_spec(&mut self) -> Result<PriceSpec, ReplayError> {
+        match self.read_u8()? {
+            0 => Ok(PriceSpec::None),
+            1 => {
+                let offset = match self.read_u8()? {
+                    0 => TrailOffset::Absolute(self.read_price()?),
+                    1 => TrailOffset::Bps(self.read_u32()?),
+                    _ => {
+                        return Err(ReplayError::InvalidReplayRecord {
+                            reason: "invalid trail offset tag",
+                        });
+                    }
+                };
+                let limit_offset = self.read_opt_price()?;
+                Ok(PriceSpec::Trail(TrailSpec {
+                    offset,
+                    limit_offset,
+                }))
+            }
+            2 => {
+                let ref_price = PegRefPrice::from_u8(self.read_u8()?).ok_or(
+                    ReplayError::InvalidReplayRecord {
+                        reason: "invalid peg ref price",
+                    },
+                )?;
+                let offset = self.read_opt_price()?;
+                Ok(PriceSpec::Peg(PegSpec { ref_price, offset }))
+            }
+            _ => Err(ReplayError::InvalidReplayRecord {
+                reason: "invalid price_spec tag",
+            }),
+        }
+    }
+
+    fn read_opt_price_spec(&mut self) -> Result<Option<PriceSpec>, ReplayError> {
+        match self.read_u8()? {
+            0 => Ok(None),
+            1 => self.read_price_spec().map(Some),
+            _ => Err(ReplayError::InvalidReplayRecord {
+                reason: "invalid opt price_spec tag",
+            }),
+        }
+    }
+
+    fn read_field_update_price(&mut self) -> Result<FieldUpdate<Price>, ReplayError> {
+        match self.read_u8()? {
+            0 => Ok(FieldUpdate::Keep),
+            1 => Ok(FieldUpdate::Set(self.read_price()?)),
+            2 => Ok(FieldUpdate::Clear),
+            _ => Err(ReplayError::InvalidReplayRecord {
+                reason: "invalid field_update price tag",
+            }),
+        }
+    }
+
+    fn read_field_update_raw_price(&mut self) -> Result<FieldUpdate<RawPrice>, ReplayError> {
+        match self.read_u8()? {
+            0 => Ok(FieldUpdate::Keep),
+            1 => Ok(FieldUpdate::Set(RawPrice(self.read_i64()?))),
+            2 => Ok(FieldUpdate::Clear),
+            _ => Err(ReplayError::InvalidReplayRecord {
+                reason: "invalid field_update raw_price tag",
+            }),
+        }
+    }
+
+    fn read_field_update_qty(&mut self) -> Result<FieldUpdate<Qty>, ReplayError> {
+        match self.read_u8()? {
+            0 => Ok(FieldUpdate::Keep),
+            1 => Ok(FieldUpdate::Set(self.read_qty()?)),
+            2 => Ok(FieldUpdate::Clear),
+            _ => Err(ReplayError::InvalidReplayRecord {
+                reason: "invalid field_update qty tag",
+            }),
+        }
+    }
+
+    fn read_field_update_nz_qty(&mut self) -> Result<FieldUpdate<NonZeroQty>, ReplayError> {
+        match self.read_u8()? {
+            0 => Ok(FieldUpdate::Keep),
+            1 => Ok(FieldUpdate::Set(self.read_nz_qty()?)),
+            2 => Ok(FieldUpdate::Clear),
+            _ => Err(ReplayError::InvalidReplayRecord {
+                reason: "invalid field_update nz_qty tag",
+            }),
+        }
+    }
+
+    fn read_field_update_raw_qty(&mut self) -> Result<FieldUpdate<RawQty>, ReplayError> {
+        match self.read_u8()? {
+            0 => Ok(FieldUpdate::Keep),
+            1 => Ok(FieldUpdate::Set(RawQty(self.read_i64()?))),
+            2 => Ok(FieldUpdate::Clear),
+            _ => Err(ReplayError::InvalidReplayRecord {
+                reason: "invalid field_update raw_qty tag",
+            }),
+        }
+    }
+
+    fn read_field_update_ts(&mut self) -> Result<FieldUpdate<Timestamp>, ReplayError> {
+        match self.read_u8()? {
+            0 => Ok(FieldUpdate::Keep),
+            1 => Ok(FieldUpdate::Set(Timestamp(self.read_u64()?))),
+            2 => Ok(FieldUpdate::Clear),
+            _ => Err(ReplayError::InvalidReplayRecord {
+                reason: "invalid field_update ts tag",
+            }),
+        }
+    }
+
+    fn read_field_update_price_spec(&mut self) -> Result<FieldUpdate<PriceSpec>, ReplayError> {
+        match self.read_u8()? {
+            0 => Ok(FieldUpdate::Keep),
+            1 => Ok(FieldUpdate::Set(self.read_price_spec()?)),
+            2 => Ok(FieldUpdate::Clear),
+            _ => Err(ReplayError::InvalidReplayRecord {
+                reason: "invalid field_update price_spec tag",
             }),
         }
     }
@@ -459,6 +704,10 @@ pub fn encode_venue_input(
             limit_px,
             stop_px,
             expire_at,
+            exec_inst,
+            display_qty,
+            min_qty,
+            price_spec,
             user_data,
             ts,
         } => {
@@ -475,6 +724,10 @@ pub fn encode_venue_input(
             w.write_opt_price(limit_px)?;
             w.write_opt_price(stop_px)?;
             w.write_opt_ts(expire_at)?;
+            w.write_u32(exec_inst.bits())?;
+            w.write_opt_qty(display_qty)?;
+            w.write_opt_qty(min_qty)?;
+            w.write_price_spec(price_spec)?;
             w.write_u64(user_data.get())?;
             w.write_u64(ts.as_nanos())?;
         }
@@ -498,6 +751,9 @@ pub fn encode_venue_input(
             new_limit_px,
             new_stop_px,
             new_expire_at,
+            new_display_qty,
+            new_min_qty,
+            new_price_spec,
             ts,
         } => {
             w.write_u8(2)?;
@@ -505,9 +761,12 @@ pub fn encode_venue_input(
             w.write_ext_id(orig_cl_ord_id.as_ext_id())?;
             w.write_ext_id(report_exec_id.as_ext_id())?;
             w.write_qty(new_qty)?;
-            w.write_opt_price(new_limit_px)?;
-            w.write_opt_price(new_stop_px)?;
-            w.write_opt_ts(new_expire_at)?;
+            w.write_field_update_price(new_limit_px)?;
+            w.write_field_update_price(new_stop_px)?;
+            w.write_field_update_ts(new_expire_at)?;
+            w.write_field_update_qty(new_display_qty)?;
+            w.write_field_update_qty(new_min_qty)?;
+            w.write_field_update_price_spec(new_price_spec)?;
             w.write_u64(ts.as_nanos())?;
         }
         VenueInput::EngineAcceptNew {
@@ -636,9 +895,18 @@ pub fn encode_venue_input(
             w.write_bool(reopen)?;
             w.write_u64(ts.as_nanos())?;
         }
-        VenueInput::EngineTriggerStop { key, ts } => {
+        VenueInput::EngineTriggerStop {
+            key,
+            exec_id,
+            triggered_stop_px,
+            activated_limit_px,
+            ts,
+        } => {
             w.write_u8(12)?;
             w.write_u64(key.to_raw())?;
+            w.write_opt_ext_id(exec_id.as_ref().map(ExecId::as_ext_id))?;
+            w.write_opt_price(triggered_stop_px)?;
+            w.write_opt_price(activated_limit_px)?;
             w.write_u64(ts.as_nanos())?;
         }
         VenueInput::EngineExpire {
@@ -690,6 +958,11 @@ pub fn encode_venue_input(
             w.write_i64(hi)?;
             w.write_opt_ts(snapshot.expire_at)?;
             w.write_u64(snapshot.deadline_rev.get())?;
+            w.write_u32(snapshot.exec_inst.bits())?;
+            w.write_opt_nz_qty(snapshot.display_qty)?;
+            w.write_opt_nz_qty(snapshot.min_qty)?;
+            w.write_price_spec(snapshot.price_spec)?;
+            w.write_u64(snapshot.last_restate_rev)?;
             w.write_u64(snapshot.user_data.get())?;
             w.write_opt_ext_id(
                 snapshot
@@ -702,21 +975,12 @@ pub fn encode_venue_input(
                     w.write_u8(1)?;
                     w.write_ext_id(pr.req_cl_ord_id.as_ext_id())?;
                     w.write_i64(pr.new_qty.get())?;
-                    match pr.new_limit_px {
-                        Some(p) => {
-                            w.write_u8(1)?;
-                            w.write_i64(p.get())?;
-                        }
-                        None => w.write_u8(0)?,
-                    }
-                    match pr.new_stop_px {
-                        Some(p) => {
-                            w.write_u8(1)?;
-                            w.write_i64(p.get())?;
-                        }
-                        None => w.write_u8(0)?,
-                    }
-                    w.write_opt_ts(pr.new_expire_at)?;
+                    w.write_field_update_raw_price(pr.new_limit_px)?;
+                    w.write_field_update_raw_price(pr.new_stop_px)?;
+                    w.write_field_update_ts(pr.new_expire_at)?;
+                    w.write_field_update_raw_qty(pr.new_display_qty)?;
+                    w.write_field_update_raw_qty(pr.new_min_qty)?;
+                    w.write_field_update_price_spec(pr.new_price_spec)?;
                 }
                 None => w.write_u8(0)?,
             }
@@ -732,6 +996,22 @@ pub fn encode_venue_input(
             w.write_bool(confirm_discard_history)?;
             w.write_u64(ts.as_nanos())?;
         }
+        VenueInput::EngineRestate {
+            key,
+            exec_id,
+            reason,
+            restate_rev,
+            new_stop_px,
+            ts,
+        } => {
+            w.write_u8(17)?;
+            w.write_u64(key.to_raw())?;
+            w.write_ext_id(exec_id.as_ext_id())?;
+            w.write_u8(reason as u8)?;
+            w.write_u64(restate_rev)?;
+            w.write_price(new_stop_px)?;
+            w.write_u64(ts.as_nanos())?;
+        }
     }
 
     Ok(w.pos)
@@ -744,14 +1024,15 @@ pub fn encode_venue_input(
 #[cfg(feature = "venue")]
 pub fn decode_venue_input(bytes: &[u8]) -> Result<crate::venue::VenueInput, ReplayError> {
     use crate::state::order::{PendingCancel, PendingReplace};
-    use crate::types::fixed::{RawNotional, RawPrice, RawQty};
+    use crate::types::fixed::{RawNotional, RawQty};
     use crate::venue::{VenueInput, VenueOrderSnapshot};
 
     let mut r = Reader::new(bytes);
     let version = r.read_u32()?;
     if version != REPLAY_SCHEMA_VERSION {
-        return Err(ReplayError::InvalidReplayRecord {
-            reason: "unsupported replay_schema_version",
+        return Err(ReplayError::UnsupportedSchemaVersion {
+            found: version,
+            expected: REPLAY_SCHEMA_VERSION,
         });
     }
     if r.read_u8()? != PERSPECTIVE_VENUE {
@@ -781,6 +1062,10 @@ pub fn decode_venue_input(bytes: &[u8]) -> Result<crate::venue::VenueInput, Repl
             limit_px: r.read_opt_price()?,
             stop_px: r.read_opt_price()?,
             expire_at: r.read_opt_ts()?,
+            exec_inst: ExecInstFlags::from_bits(r.read_u32()?),
+            display_qty: r.read_opt_qty()?,
+            min_qty: r.read_opt_qty()?,
+            price_spec: r.read_price_spec()?,
             user_data: UserData(r.read_u64()?),
             ts: Timestamp(r.read_u64()?),
         },
@@ -795,9 +1080,12 @@ pub fn decode_venue_input(bytes: &[u8]) -> Result<crate::venue::VenueInput, Repl
             orig_cl_ord_id: ClOrdId::from_ext_id(r.read_ext_id()?),
             report_exec_id: ExecId::from_ext_id(r.read_ext_id()?),
             new_qty: r.read_qty()?,
-            new_limit_px: r.read_opt_price()?,
-            new_stop_px: r.read_opt_price()?,
-            new_expire_at: r.read_opt_ts()?,
+            new_limit_px: r.read_field_update_price()?,
+            new_stop_px: r.read_field_update_price()?,
+            new_expire_at: r.read_field_update_ts()?,
+            new_display_qty: r.read_field_update_qty()?,
+            new_min_qty: r.read_field_update_qty()?,
+            new_price_spec: r.read_field_update_price_spec()?,
             ts: Timestamp(r.read_u64()?),
         },
         3 => VenueInput::EngineAcceptNew {
@@ -877,6 +1165,9 @@ pub fn decode_venue_input(bytes: &[u8]) -> Result<crate::venue::VenueInput, Repl
         },
         12 => VenueInput::EngineTriggerStop {
             key: r.read_key()?,
+            exec_id: r.read_opt_ext_id()?.map(ExecId::from_ext_id),
+            triggered_stop_px: r.read_opt_price()?,
+            activated_limit_px: r.read_opt_price()?,
             ts: Timestamp(r.read_u64()?),
         },
         13 => VenueInput::EngineExpire {
@@ -924,6 +1215,11 @@ pub fn decode_venue_input(bytes: &[u8]) -> Result<crate::venue::VenueInput, Repl
             let notional = RawNotional::from_lo_hi(lo, hi);
             let expire_at = r.read_opt_ts()?;
             let deadline_rev = DeadlineRev::new(r.read_u64()?);
+            let exec_inst = ExecInstFlags::from_bits(r.read_u32()?);
+            let display_qty = r.read_opt_nz_qty()?;
+            let min_qty = r.read_opt_nz_qty()?;
+            let price_spec = r.read_price_spec()?;
+            let last_restate_rev = r.read_u64()?;
             let user_data = UserData(r.read_u64()?);
             let pending_cancel = r.read_opt_ext_id()?.map(|id| PendingCancel {
                 req_cl_ord_id: ClOrdId::from_ext_id(id),
@@ -933,31 +1229,21 @@ pub fn decode_venue_input(bytes: &[u8]) -> Result<crate::venue::VenueInput, Repl
                 1 => {
                     let req_cl_ord_id = ClOrdId::from_ext_id(r.read_ext_id()?);
                     let new_qty = RawQty(r.read_i64()?);
-                    let new_limit_px = match r.read_u8()? {
-                        0 => None,
-                        1 => Some(RawPrice(r.read_i64()?)),
-                        _ => {
-                            return Err(ReplayError::InvalidReplayRecord {
-                                reason: "invalid pending_replace limit tag",
-                            });
-                        }
-                    };
-                    let new_stop_px = match r.read_u8()? {
-                        0 => None,
-                        1 => Some(RawPrice(r.read_i64()?)),
-                        _ => {
-                            return Err(ReplayError::InvalidReplayRecord {
-                                reason: "invalid pending_replace stop tag",
-                            });
-                        }
-                    };
-                    let new_expire_at = r.read_opt_ts()?;
+                    let new_limit_px = r.read_field_update_raw_price()?;
+                    let new_stop_px = r.read_field_update_raw_price()?;
+                    let new_expire_at = r.read_field_update_ts()?;
+                    let new_display_qty = r.read_field_update_raw_qty()?;
+                    let new_min_qty = r.read_field_update_raw_qty()?;
+                    let new_price_spec = r.read_field_update_price_spec()?;
                     Some(PendingReplace {
                         req_cl_ord_id,
                         new_qty,
                         new_limit_px,
                         new_stop_px,
                         new_expire_at,
+                        new_display_qty,
+                        new_min_qty,
+                        new_price_spec,
                     })
                 }
                 _ => {
@@ -987,6 +1273,11 @@ pub fn decode_venue_input(bytes: &[u8]) -> Result<crate::venue::VenueInput, Repl
                     notional,
                     expire_at,
                     deadline_rev,
+                    exec_inst,
+                    display_qty,
+                    min_qty,
+                    price_spec,
+                    last_restate_rev,
                     user_data,
                     pending_cancel,
                     pending_replace,
@@ -997,6 +1288,18 @@ pub fn decode_venue_input(bytes: &[u8]) -> Result<crate::venue::VenueInput, Repl
         16 => VenueInput::VenuePurge {
             key: r.read_key()?,
             confirm_discard_history: r.read_bool()?,
+            ts: Timestamp(r.read_u64()?),
+        },
+        17 => VenueInput::EngineRestate {
+            key: r.read_key()?,
+            exec_id: ExecId::from_ext_id(r.read_ext_id()?),
+            reason: ExecRestatementReason::from_u8(r.read_u8()?).ok_or(
+                ReplayError::InvalidReplayRecord {
+                    reason: "invalid restatement_reason",
+                },
+            )?,
+            restate_rev: r.read_u64()?,
+            new_stop_px: r.read_price()?,
             ts: Timestamp(r.read_u64()?),
         },
         _ => {
@@ -1025,6 +1328,11 @@ fn write_order_snapshot(
     w.write_opt_price(s.limit_px)?;
     w.write_opt_price(s.stop_px)?;
     w.write_opt_ts(s.expire_at)?;
+    w.write_bool(s.is_triggered)?;
+    w.write_u32(s.exec_inst.bits())?;
+    w.write_opt_nz_qty(s.display_qty)?;
+    w.write_opt_nz_qty(s.min_qty)?;
+    w.write_price_spec(s.price_spec)?;
     w.write_qty(s.cum_qty)?;
     w.write_opt_qty(s.leaves_qty)?;
     w.write_opt_price(s.avg_px)?;
@@ -1054,6 +1362,11 @@ fn read_order_snapshot(r: &mut Reader<'_>) -> Result<crate::client::OrderSnapsho
         limit_px: r.read_opt_price()?,
         stop_px: r.read_opt_price()?,
         expire_at: r.read_opt_ts()?,
+        is_triggered: r.read_bool()?,
+        exec_inst: ExecInstFlags::from_bits(r.read_u32()?),
+        display_qty: r.read_opt_nz_qty()?,
+        min_qty: r.read_opt_nz_qty()?,
+        price_spec: r.read_price_spec()?,
         cum_qty: r.read_qty()?,
         leaves_qty: r.read_opt_qty()?,
         avg_px: r.read_opt_price()?,
@@ -1089,6 +1402,10 @@ pub fn encode_client_input(
             limit_px,
             stop_px,
             expire_at,
+            exec_inst,
+            display_qty,
+            min_qty,
+            price_spec,
             user_data,
             ts,
         } => {
@@ -1104,6 +1421,10 @@ pub fn encode_client_input(
             w.write_opt_price(limit_px)?;
             w.write_opt_price(stop_px)?;
             w.write_opt_ts(expire_at)?;
+            w.write_u32(exec_inst.bits())?;
+            w.write_opt_nz_qty(display_qty)?;
+            w.write_opt_nz_qty(min_qty)?;
+            w.write_price_spec(price_spec)?;
             w.write_u64(user_data.get())?;
             w.write_u64(ts.as_nanos())?;
         }
@@ -1124,15 +1445,21 @@ pub fn encode_client_input(
             new_limit_px,
             new_stop_px,
             new_expire_at,
+            new_display_qty,
+            new_min_qty,
+            new_price_spec,
             ts,
         } => {
             w.write_u8(2)?;
             w.write_ext_id(req_cl_ord_id.as_ext_id())?;
             w.write_order_ref(target)?;
             w.write_qty(new_qty.as_qty())?;
-            w.write_opt_price(new_limit_px)?;
-            w.write_opt_price(new_stop_px)?;
-            w.write_opt_ts(new_expire_at)?;
+            w.write_field_update_price(new_limit_px)?;
+            w.write_field_update_price(new_stop_px)?;
+            w.write_field_update_ts(new_expire_at)?;
+            w.write_field_update_nz_qty(new_display_qty)?;
+            w.write_field_update_nz_qty(new_min_qty)?;
+            w.write_field_update_price_spec(new_price_spec)?;
             w.write_u64(ts.as_nanos())?;
         }
         ClientInput::SendFailed {
@@ -1260,6 +1587,9 @@ pub fn encode_client_input(
             new_limit_px,
             new_stop_px,
             new_expire_at,
+            new_display_qty,
+            new_min_qty,
+            new_price_spec,
             resets_cum_baseline,
             ts,
         } => {
@@ -1272,9 +1602,12 @@ pub fn encode_client_input(
             w.write_bool(unsolicited)?;
             w.write_opt_ext_id(new_venue_order_id.as_ref().map(VenueOrderId::as_ext_id))?;
             w.write_qty(new_qty.as_qty())?;
-            w.write_opt_price(new_limit_px)?;
-            w.write_opt_price(new_stop_px)?;
-            w.write_opt_ts(new_expire_at)?;
+            w.write_field_update_price(new_limit_px)?;
+            w.write_field_update_price(new_stop_px)?;
+            w.write_field_update_ts(new_expire_at)?;
+            w.write_field_update_nz_qty(new_display_qty)?;
+            w.write_field_update_nz_qty(new_min_qty)?;
+            w.write_field_update_price_spec(new_price_spec)?;
             w.write_bool(resets_cum_baseline)?;
             w.write_u64(ts.as_nanos())?;
         }
@@ -1324,9 +1657,13 @@ pub fn encode_client_input(
             venue_order_id,
             obs_boundary,
             restatement_reason,
+            triggered,
             new_qty,
             new_limit_px,
             new_stop_px,
+            new_display_qty,
+            new_min_qty,
+            new_price_spec,
             reported_status,
             ts,
         } => {
@@ -1336,9 +1673,13 @@ pub fn encode_client_input(
             w.write_opt_ext_id(venue_order_id.as_ref().map(VenueOrderId::as_ext_id))?;
             w.write_opt_obs(obs_boundary)?;
             w.write_u8(restatement_reason as u8)?;
+            w.write_bool(triggered)?;
             w.write_opt_qty(new_qty.map(NonZeroQty::as_qty))?;
             w.write_opt_price(new_limit_px)?;
             w.write_opt_price(new_stop_px)?;
+            w.write_field_update_nz_qty(new_display_qty)?;
+            w.write_field_update_nz_qty(new_min_qty)?;
+            w.write_field_update_price_spec(new_price_spec)?;
             w.write_opt_reported_status(reported_status)?;
             w.write_u64(ts.as_nanos())?;
         }
@@ -1480,8 +1821,9 @@ pub fn decode_client_input(bytes: &[u8]) -> Result<crate::client::ClientInput, R
     let mut r = Reader::new(bytes);
     let version = r.read_u32()?;
     if version != REPLAY_SCHEMA_VERSION {
-        return Err(ReplayError::InvalidReplayRecord {
-            reason: "unsupported replay_schema_version",
+        return Err(ReplayError::UnsupportedSchemaVersion {
+            found: version,
+            expected: REPLAY_SCHEMA_VERSION,
         });
     }
     if r.read_u8()? != PERSPECTIVE_CLIENT {
@@ -1510,6 +1852,10 @@ pub fn decode_client_input(bytes: &[u8]) -> Result<crate::client::ClientInput, R
             limit_px: r.read_opt_price()?,
             stop_px: r.read_opt_price()?,
             expire_at: r.read_opt_ts()?,
+            exec_inst: ExecInstFlags::from_bits(r.read_u32()?),
+            display_qty: r.read_opt_nz_qty()?,
+            min_qty: r.read_opt_nz_qty()?,
+            price_spec: r.read_price_spec()?,
             user_data: UserData(r.read_u64()?),
             ts: Timestamp(r.read_u64()?),
         },
@@ -1522,9 +1868,12 @@ pub fn decode_client_input(bytes: &[u8]) -> Result<crate::client::ClientInput, R
             req_cl_ord_id: ClOrdId::from_ext_id(r.read_ext_id()?),
             target: r.read_order_ref()?,
             new_qty: r.read_nz_qty()?,
-            new_limit_px: r.read_opt_price()?,
-            new_stop_px: r.read_opt_price()?,
-            new_expire_at: r.read_opt_ts()?,
+            new_limit_px: r.read_field_update_price()?,
+            new_stop_px: r.read_field_update_price()?,
+            new_expire_at: r.read_field_update_ts()?,
+            new_display_qty: r.read_field_update_nz_qty()?,
+            new_min_qty: r.read_field_update_nz_qty()?,
+            new_price_spec: r.read_field_update_price_spec()?,
             ts: Timestamp(r.read_u64()?),
         },
         3 => ClientInput::SendFailed {
@@ -1602,9 +1951,12 @@ pub fn decode_client_input(bytes: &[u8]) -> Result<crate::client::ClientInput, R
             unsolicited: r.read_bool()?,
             new_venue_order_id: r.read_opt_ext_id()?.map(VenueOrderId::from_ext_id),
             new_qty: r.read_nz_qty()?,
-            new_limit_px: r.read_opt_price()?,
-            new_stop_px: r.read_opt_price()?,
-            new_expire_at: r.read_opt_ts()?,
+            new_limit_px: r.read_field_update_price()?,
+            new_stop_px: r.read_field_update_price()?,
+            new_expire_at: r.read_field_update_ts()?,
+            new_display_qty: r.read_field_update_nz_qty()?,
+            new_min_qty: r.read_field_update_nz_qty()?,
+            new_price_spec: r.read_field_update_price_spec()?,
             resets_cum_baseline: r.read_bool()?,
             ts: Timestamp(r.read_u64()?),
         },
@@ -1646,9 +1998,13 @@ pub fn decode_client_input(bytes: &[u8]) -> Result<crate::client::ClientInput, R
                     reason: "invalid restatement_reason",
                 },
             )?,
+            triggered: r.read_bool()?,
             new_qty: r.read_opt_nz_qty()?,
             new_limit_px: r.read_opt_price()?,
             new_stop_px: r.read_opt_price()?,
+            new_display_qty: r.read_field_update_nz_qty()?,
+            new_min_qty: r.read_field_update_nz_qty()?,
+            new_price_spec: r.read_field_update_price_spec()?,
             reported_status: r.read_opt_reported_status()?,
             ts: Timestamp(r.read_u64()?),
         },

@@ -5,18 +5,19 @@ use crate::replay::codec::{
     MAX_RECORD_BYTES, PERSPECTIVE_VENUE, decode_venue_input, encode_venue_input,
 };
 use crate::replay::sha256::compute_config_digest;
-use crate::state::invariants::check_venue_order_invariants;
+use crate::state::invariants::{check_venue_order_invariants, validate_order_terms};
 use crate::state::ledger::{ExecEntry, ExecIdScope, LedgerPool, ReportKind, SeenReportEntry};
 use crate::state::order::{OrderState, OrderView, PendingCancel, PendingReplace};
 use crate::storage::alias_index::AliasIndex;
 use crate::storage::slab::Slab;
 use crate::types::config::RegistryConfig;
 use crate::types::enums::{
-    AckState, ClosureSource, ClosureState, CxlRejReason, CxlRejResponseTo, ExecType, OrdRejReason,
-    OrdStatus, OrdType, Side, TimeInForce,
+    AckState, ClosureSource, ClosureState, CxlRejReason, CxlRejResponseTo, ExecRestatementReason,
+    ExecType, OrdRejReason, OrdStatus, OrdType, Side, TimeInForce,
 };
 use crate::types::fixed::{NonZeroQty, Price, Qty, RawNotional, RawPrice, RawQty, validate_scale};
 use crate::types::ids::{ClOrdId, ExecId, InstrumentId, OrderKey, VenueOrderId};
+use crate::types::modifiers::{ExecInstFlags, FieldUpdate, PriceSpec};
 use crate::types::outcomes::{ApplyResult, IgnoreReason, Outcome};
 use crate::types::output_buf::StagedOutputs;
 use crate::types::time::{DeadlineRev, Timestamp};
@@ -212,6 +213,14 @@ impl VenueRegistry {
             Some(p) => Some(Price::try_new(p.get(), o.term_price_scale)?),
             None => None,
         };
+        let display_qty = match o.display_qty {
+            Some(q) => Some(NonZeroQty::try_new(q.get(), o.term_qty_scale)?),
+            None => None,
+        };
+        let min_qty = match o.min_qty {
+            Some(q) => Some(NonZeroQty::try_new(q.get(), o.term_qty_scale)?),
+            None => None,
+        };
         let cum_executed = Qty::try_new(o.cum_executed.get(), o.term_qty_scale)?;
 
         Ok(VenueOrderSnapshot {
@@ -224,15 +233,20 @@ impl VenueRegistry {
             ord_type: o.ord_type,
             tif: o.tif,
             is_triggered: o.is_triggered,
+            exec_inst: o.exec_inst,
             term_price_scale: o.term_price_scale,
             term_qty_scale: o.term_qty_scale,
             order_qty,
             limit_px,
             stop_px,
+            display_qty,
+            min_qty,
+            price_spec: o.price_spec,
             cum_executed,
             notional: o.notional,
             expire_at: o.expire_at,
             deadline_rev: o.deadline_rev,
+            last_restate_rev: o.last_restate_rev,
             user_data: o.user_data,
             pending_cancel: o.pending_cancel,
             pending_replace: o.pending_replace,
@@ -260,11 +274,15 @@ impl VenueRegistry {
                 side,
                 ord_type,
                 tif,
+                exec_inst,
                 term_price_scale,
                 term_qty_scale,
                 qty,
                 limit_px,
                 stop_px,
+                display_qty,
+                min_qty,
+                price_spec,
                 expire_at,
                 user_data,
                 ts,
@@ -275,11 +293,15 @@ impl VenueRegistry {
                 side,
                 ord_type,
                 tif,
+                exec_inst,
                 term_price_scale,
                 term_qty_scale,
                 qty,
                 limit_px,
                 stop_px,
+                display_qty,
+                min_qty,
+                price_spec,
                 expire_at,
                 user_data,
                 ts,
@@ -299,6 +321,9 @@ impl VenueRegistry {
                 new_limit_px,
                 new_stop_px,
                 new_expire_at,
+                new_display_qty,
+                new_min_qty,
+                new_price_spec,
                 ts,
             } => self.on_client_replace(
                 cl_ord_id,
@@ -308,6 +333,9 @@ impl VenueRegistry {
                 new_limit_px,
                 new_stop_px,
                 new_expire_at,
+                new_display_qty,
+                new_min_qty,
+                new_price_spec,
                 ts,
                 out_buf,
             ),
@@ -390,8 +418,29 @@ impl VenueRegistry {
                 ts,
                 out_buf,
             ),
-            VenueInput::EngineTriggerStop { key, ts } => {
-                self.on_engine_trigger_stop(key, ts, out_buf)
+            VenueInput::EngineTriggerStop {
+                key,
+                exec_id,
+                triggered_stop_px,
+                activated_limit_px,
+                ts,
+            } => self.on_engine_trigger_stop(
+                key,
+                exec_id,
+                triggered_stop_px,
+                activated_limit_px,
+                ts,
+                out_buf,
+            ),
+            VenueInput::EngineRestate {
+                key,
+                exec_id,
+                reason,
+                restate_rev,
+                new_stop_px,
+                ts,
+            } => {
+                self.on_engine_restate(key, exec_id, reason, restate_rev, new_stop_px, ts, out_buf)
             }
             VenueInput::EngineExpire {
                 key,
@@ -505,11 +554,15 @@ impl VenueRegistry {
         side: Side,
         ord_type: OrdType,
         tif: TimeInForce,
+        exec_inst: ExecInstFlags,
         term_price_scale: u8,
         term_qty_scale: u8,
         qty: Qty,
         limit_px: Option<Price>,
         stop_px: Option<Price>,
+        display_qty: Option<Qty>,
+        min_qty: Option<Qty>,
+        price_spec: PriceSpec,
         expire_at: Option<Timestamp>,
         user_data: crate::types::ids::UserData,
         _ts: Timestamp,
@@ -529,14 +582,19 @@ impl VenueRegistry {
         let validated = validate_new_order_terms(
             ord_type,
             tif,
+            false,
+            exec_inst,
             term_price_scale,
             term_qty_scale,
             qty,
             limit_px,
             stop_px,
+            display_qty,
+            min_qty,
+            price_spec,
             expire_at,
         );
-        let Ok((raw_qty, raw_limit, raw_stop)) = validated else {
+        let Ok((raw_qty, raw_limit, raw_stop, raw_display, raw_min)) = validated else {
             return self.emit_wire_new_reject(
                 cl_ord_id,
                 report_exec_id,
@@ -584,6 +642,11 @@ impl VenueRegistry {
             expire_at,
             deadline_rev: DeadlineRev::INITIAL,
             is_triggered: false,
+            exec_inst,
+            display_qty: raw_display,
+            min_qty: raw_min,
+            price_spec,
+            last_restate_rev: 0,
             acct_price_scale: term_price_scale,
             acct_qty_scale: term_qty_scale,
             cum_executed: RawQty::ZERO,
@@ -637,6 +700,7 @@ impl VenueRegistry {
             exec_type: ExecType::Rejected,
             venue_code: 0,
             ord_rej_reason: Some(reason),
+            restatement_reason: None,
             last_qty: Qty::ZERO,
             last_px: Price::try_new(0, 0)?,
             cum_qty: Qty::ZERO,
@@ -647,6 +711,7 @@ impl VenueRegistry {
             cl_ord_id,
             orig_cl_ord_id: None,
             venue_order_id: None,
+            event_terms: None,
         })?;
         let written = staged.flush_to(out_buf, VenueOutput::arena_bytes)?;
         Ok(ApplyResult {
@@ -778,9 +843,12 @@ impl VenueRegistry {
         orig_cl_ord_id: ClOrdId,
         _report_exec_id: ExecId,
         new_qty: Qty,
-        new_limit_px: Option<Price>,
-        new_stop_px: Option<Price>,
-        new_expire_at: Option<Timestamp>,
+        new_limit_px: FieldUpdate<Price>,
+        new_stop_px: FieldUpdate<Price>,
+        new_expire_at: FieldUpdate<Timestamp>,
+        new_display_qty: FieldUpdate<Qty>,
+        new_min_qty: FieldUpdate<Qty>,
+        new_price_spec: FieldUpdate<PriceSpec>,
         _ts: Timestamp,
         out_buf: &mut [Option<VenueOutput>],
     ) -> Result<ApplyResult, OrdstateError> {
@@ -857,17 +925,30 @@ impl VenueRegistry {
             );
         }
 
-        let validated = validate_new_order_terms(
-            order.ord_type,
-            order.tif,
-            order.term_price_scale,
-            order.term_qty_scale,
-            new_qty,
-            new_limit_px,
-            new_stop_px,
-            new_expire_at,
-        );
-        let Ok((raw_qty, raw_limit, raw_stop)) = validated else {
+        // Convert FieldUpdates to command scales and validate against current order state
+        // (while storing unresolved FieldUpdates in PendingReplace for deferred commit).
+        let stage_res = (|| -> Result<PendingReplace, OrdstateError> {
+            let raw_qty = new_qty.rescale_to_command_scale(order.term_qty_scale)?;
+            let raw_limit_upd = rescale_price_update(new_limit_px, order.term_price_scale)?;
+            let raw_stop_upd = rescale_price_update(new_stop_px, order.term_price_scale)?;
+            let raw_disp_upd = rescale_qty_update(new_display_qty, order.term_qty_scale)?;
+            let raw_min_upd = rescale_qty_update(new_min_qty, order.term_qty_scale)?;
+
+            let pr = PendingReplace {
+                req_cl_ord_id: cl_ord_id,
+                new_qty: raw_qty,
+                new_limit_px: raw_limit_upd,
+                new_stop_px: raw_stop_upd,
+                new_expire_at,
+                new_display_qty: raw_disp_upd,
+                new_min_qty: raw_min_upd,
+                new_price_spec,
+            };
+            validate_pending_replace_against_live(&order, &pr)?;
+            Ok(pr)
+        })();
+
+        let Ok(pr) = stage_res else {
             return emit_cancel_reject_only(
                 Some(key),
                 cur_status,
@@ -880,21 +961,6 @@ impl VenueRegistry {
                 out_buf,
             );
         };
-
-        // Post-trigger stop_px change rejected on wire.
-        if order.is_triggered && raw_stop != order.stop_px {
-            return emit_cancel_reject_only(
-                Some(key),
-                cur_status,
-                0,
-                cl_ord_id,
-                orig_cl_ord_id,
-                order.active_venue_order_id,
-                CxlRejResponseTo::CancelReplace,
-                CxlRejReason::Other,
-                out_buf,
-            );
-        }
 
         if !self.aliases.has_cl_capacity(1) {
             return Err(StorageError::CapacityExceeded {
@@ -914,13 +980,7 @@ impl VenueRegistry {
         // Commit.
         self.aliases.pin_pending_replace(key, cl_ord_id)?;
         let o = self.slab.get_mut(key)?;
-        o.pending_replace = Some(PendingReplace {
-            req_cl_ord_id: cl_ord_id,
-            new_qty: raw_qty,
-            new_limit_px: raw_limit,
-            new_stop_px: raw_stop,
-            new_expire_at,
-        });
+        o.pending_replace = Some(pr);
 
         Ok(ApplyResult {
             key: Some(key),
@@ -1071,6 +1131,9 @@ impl VenueRegistry {
         }
         if next.tif == TimeInForce::Fok && next.cum_executed.get() > 0 {
             return Err(TransitionError::FokPartialClosure.into());
+        }
+        if next.exec_inst.is_all_or_none() && next.cum_executed.get() > 0 {
+            return Err(TransitionError::AllOrNonePartialClosure.into());
         }
         if let Some(req) = req_cl_ord_id {
             if next.pending_cancel.map(|p| p.req_cl_ord_id) != Some(req) {
@@ -1229,6 +1292,16 @@ impl VenueRegistry {
             }
         }
 
+        // Deferred resolution & live re-validation: if re-validation fails (e.g., TrailSpec
+        // mutation after EngineTriggerStop), return Err(InvalidTransition) with ZERO mutation
+        // so PendingReplace stays in flight and the host clears it via EngineRejectReplace.
+        let (res_limit, res_stop, res_expire, res_display, res_min, res_spec) =
+            validate_pending_replace_against_live(&next, &pr).map_err(|_| {
+                OrdstateError::invalid_transition(
+                    "pending replace violates current live order state on accept",
+                )
+            })?;
+
         let orig_cl = next.active_cl_ord_id;
         let old_expire = next.expire_at;
         let old_rev = next.deadline_rev;
@@ -1238,8 +1311,11 @@ impl VenueRegistry {
         if let Some(vid) = new_venue_order_id {
             next.active_venue_order_id = Some(vid);
         }
-        next.limit_px = pr.new_limit_px;
-        next.stop_px = pr.new_stop_px;
+        next.limit_px = res_limit;
+        next.stop_px = res_stop;
+        next.display_qty = res_display;
+        next.min_qty = res_min;
+        next.price_spec = res_spec;
 
         let mut staged = StagedOutputs::new();
         let mut drop_pc = None;
@@ -1247,6 +1323,16 @@ impl VenueRegistry {
         if pr.new_qty <= next.cum_executed {
             // Replace down to or below cum_executed immediately fills the order.
             next.order_qty = next.cum_executed;
+            if let Some(dq) = next.display_qty {
+                if dq > next.order_qty {
+                    next.display_qty = Some(next.order_qty);
+                }
+            }
+            if let Some(mq) = next.min_qty {
+                if mq > next.order_qty {
+                    next.min_qty = Some(next.order_qty);
+                }
+            }
             if old_expire.is_some() {
                 staged.push(VenueOutput::CancelTimer {
                     order_key: key,
@@ -1268,8 +1354,8 @@ impl VenueRegistry {
             }
         } else {
             next.order_qty = pr.new_qty;
-            if pr.new_expire_at != old_expire {
-                next.expire_at = pr.new_expire_at;
+            if res_expire != old_expire {
+                next.expire_at = res_expire;
                 next.deadline_rev = old_rev.checked_next()?;
                 if old_expire.is_some() {
                     staged.push(VenueOutput::CancelTimer {
@@ -1277,7 +1363,7 @@ impl VenueRegistry {
                         deadline_rev: old_rev,
                     })?;
                 }
-                if let Some(new_exp) = pr.new_expire_at {
+                if let Some(new_exp) = res_expire {
                     staged.push(VenueOutput::ScheduleTimer {
                         order_key: key,
                         deadline_rev: next.deadline_rev,
@@ -1373,7 +1459,7 @@ impl VenueRegistry {
                 "engine fill requires acknowledged open order",
             ));
         }
-        if matches!(next.ord_type, OrdType::Stop | OrdType::StopLimit) && !next.is_triggered {
+        if next.ord_type.is_stop_like() && !next.is_triggered {
             return Err(TransitionError::StopNotTriggered.into());
         }
         if self.ledger.lookup_seen(key, exec_id).is_some() {
@@ -1826,6 +1912,9 @@ impl VenueRegistry {
     fn on_engine_trigger_stop(
         &mut self,
         key: OrderKey,
+        exec_id: Option<ExecId>,
+        triggered_stop_px: Option<Price>,
+        activated_limit_px: Option<Price>,
         _ts: Timestamp,
         out_buf: &mut [Option<VenueOutput>],
     ) -> Result<ApplyResult, OrdstateError> {
@@ -1833,19 +1922,157 @@ impl VenueRegistry {
         if next.ack != AckState::Acknowledged
             || next.closure.is_closed()
             || next.cum_executed.get() > 0
-            || !matches!(next.ord_type, OrdType::Stop | OrdType::StopLimit)
+            || !next.ord_type.is_stop_like()
             || next.is_triggered
         {
             return Err(OrdstateError::invalid_transition(
-                "engine trigger_stop requires acknowledged open untriggered stop order",
+                "engine trigger_stop requires acknowledged open untriggered stop/trailing order",
             ));
         }
 
-        let mut staged = StagedOutputs::new();
-        staged.push(VenueOutput::StopTriggered { order_key: key })?;
-        let written = staged.flush_to(out_buf, VenueOutput::arena_bytes)?;
+        let mut emit_restate_exec_id = None;
+        match next.ord_type {
+            OrdType::Stop | OrdType::StopLimit => {
+                if exec_id.is_some() || triggered_stop_px.is_some() || activated_limit_px.is_some()
+                {
+                    return Err(OrdstateError::validation(
+                        "plain stop/stop-limit trigger must not pass exec_id, triggered_stop_px, or activated_limit_px",
+                    ));
+                }
+            }
+            OrdType::TrailingStop => {
+                let Some(eid) = exec_id else {
+                    return Err(OrdstateError::validation(
+                        "trailing stop trigger requires exec_id",
+                    ));
+                };
+                let Some(spx) = triggered_stop_px else {
+                    return Err(OrdstateError::validation(
+                        "trailing stop trigger requires triggered_stop_px",
+                    ));
+                };
+                if activated_limit_px.is_some() {
+                    return Err(OrdstateError::validation(
+                        "trailing stop trigger must not pass activated_limit_px",
+                    ));
+                }
+                next.stop_px = Some(spx.rescale_to_command_scale(next.term_price_scale)?);
+                emit_restate_exec_id = Some(eid);
+            }
+            OrdType::TrailingStopLimit => {
+                let Some(eid) = exec_id else {
+                    return Err(OrdstateError::validation(
+                        "trailing stop-limit trigger requires exec_id",
+                    ));
+                };
+                let Some(spx) = triggered_stop_px else {
+                    return Err(OrdstateError::validation(
+                        "trailing stop-limit trigger requires triggered_stop_px",
+                    ));
+                };
+                let Some(lpx) = activated_limit_px else {
+                    return Err(OrdstateError::validation(
+                        "trailing stop-limit trigger requires activated_limit_px",
+                    ));
+                };
+                next.stop_px = Some(spx.rescale_to_command_scale(next.term_price_scale)?);
+                next.limit_px = Some(lpx.rescale_to_command_scale(next.term_price_scale)?);
+                emit_restate_exec_id = Some(eid);
+            }
+            OrdType::Market | OrdType::Limit | OrdType::Pegged => unreachable!(),
+        }
 
         next.is_triggered = true;
+
+        let mut staged = StagedOutputs::new();
+        staged.push(VenueOutput::StopTriggered { order_key: key })?;
+        if let Some(eid) = emit_restate_exec_id {
+            staged.push(build_exec_report_with_reason(
+                key,
+                &next,
+                ExecType::Restated,
+                0,
+                None,
+                Some(ExecRestatementReason::TriggerActivated),
+                Qty::ZERO,
+                Price::try_new(0, 0)?,
+                eid,
+                None,
+                next.active_cl_ord_id,
+                None,
+            )?)?;
+        }
+        let written = staged.flush_to(out_buf, VenueOutput::arena_bytes)?;
+
+        *self.slab.get_mut(key)? = next;
+
+        Ok(ApplyResult {
+            key: Some(key),
+            outcome: Outcome::Applied,
+            outputs_written: written,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn on_engine_restate(
+        &mut self,
+        key: OrderKey,
+        exec_id: ExecId,
+        reason: ExecRestatementReason,
+        restate_rev: u64,
+        new_stop_px: Price,
+        _ts: Timestamp,
+        out_buf: &mut [Option<VenueOutput>],
+    ) -> Result<ApplyResult, OrdstateError> {
+        if restate_rev == 0 {
+            return Err(OrdstateError::validation("restate_rev must be > 0"));
+        }
+        if reason == ExecRestatementReason::TriggerActivated {
+            return Err(OrdstateError::validation(
+                "engine restate cannot use TriggerActivated; use EngineTriggerStop",
+            ));
+        }
+        let mut next = *self.slab.get(key)?;
+        // Check monotonic restate_rev BEFORE !is_triggered so stale retries after trigger
+        // return Ignored(Stale) instead of InvalidTransition.
+        if restate_rev <= next.last_restate_rev {
+            return Ok(ApplyResult {
+                key: Some(key),
+                outcome: Outcome::Ignored(IgnoreReason::Stale),
+                outputs_written: 0,
+            });
+        }
+        if next.ack != AckState::Acknowledged
+            || next.closure.is_closed()
+            || next.cum_executed >= next.order_qty
+            || !next.ord_type.is_trailing()
+            || next.is_triggered
+        {
+            return Err(OrdstateError::invalid_transition(
+                "engine restate requires acknowledged open untriggered trailing order",
+            ));
+        }
+        let raw_stop = new_stop_px.rescale_to_command_scale(next.term_price_scale)?;
+        next.stop_px = Some(raw_stop);
+        next.last_restate_rev = restate_rev;
+
+        let mut staged = StagedOutputs::new();
+        staged.push(build_exec_report_with_reason(
+            key,
+            &next,
+            ExecType::Restated,
+            0,
+            None,
+            Some(reason),
+            Qty::ZERO,
+            Price::try_new(0, 0)?,
+            exec_id,
+            None,
+            next.active_cl_ord_id,
+            None,
+        )?)?;
+        let written = staged.flush_to(out_buf, VenueOutput::arena_bytes)?;
+
         *self.slab.get_mut(key)? = next;
 
         Ok(ApplyResult {
@@ -1871,6 +2098,9 @@ impl VenueRegistry {
         }
         if next.tif == TimeInForce::Fok && next.cum_executed.get() > 0 {
             return Err(TransitionError::FokPartialClosure.into());
+        }
+        if next.exec_inst.is_all_or_none() && next.cum_executed.get() > 0 {
+            return Err(TransitionError::AllOrNonePartialClosure.into());
         }
         if let Some(exp_rev) = expected_deadline_rev {
             if exp_rev != next.deadline_rev {
@@ -1999,14 +2229,19 @@ impl VenueRegistry {
         ts: Timestamp,
         out_buf: &mut [Option<VenueOutput>],
     ) -> Result<ApplyResult, OrdstateError> {
-        let (raw_qty, raw_limit, raw_stop) = validate_new_order_terms(
+        let (raw_qty, raw_limit, raw_stop, raw_display, raw_min) = validate_new_order_terms(
             snap.ord_type,
             snap.tif,
+            snap.is_triggered,
+            snap.exec_inst,
             snap.term_price_scale,
             snap.term_qty_scale,
             snap.order_qty.as_qty(),
             snap.limit_px,
             snap.stop_px,
+            snap.display_qty.map(NonZeroQty::as_qty),
+            snap.min_qty.map(NonZeroQty::as_qty),
+            snap.price_spec,
             snap.expire_at,
         )?;
         let raw_cum = snap
@@ -2038,6 +2273,11 @@ impl VenueRegistry {
             expire_at: snap.expire_at,
             deadline_rev: snap.deadline_rev,
             is_triggered: snap.is_triggered,
+            exec_inst: snap.exec_inst,
+            display_qty: raw_display,
+            min_qty: raw_min,
+            price_spec: snap.price_spec,
+            last_restate_rev: snap.last_restate_rev,
             acct_price_scale: snap.term_price_scale,
             acct_qty_scale: snap.term_qty_scale,
             cum_executed: raw_cum,
@@ -2202,56 +2442,33 @@ impl VenueRegistry {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn validate_new_order_terms(
     ord_type: OrdType,
     tif: TimeInForce,
+    is_triggered: bool,
+    exec_inst: ExecInstFlags,
     term_price_scale: u8,
     term_qty_scale: u8,
     qty: Qty,
     limit_px: Option<Price>,
     stop_px: Option<Price>,
+    display_qty: Option<Qty>,
+    min_qty: Option<Qty>,
+    price_spec: PriceSpec,
     expire_at: Option<Timestamp>,
-) -> Result<(RawQty, Option<RawPrice>, Option<RawPrice>), OrdstateError> {
+) -> Result<
+    (
+        RawQty,
+        Option<RawPrice>,
+        Option<RawPrice>,
+        Option<RawQty>,
+        Option<RawQty>,
+    ),
+    OrdstateError,
+> {
     validate_scale(term_price_scale)?;
     validate_scale(term_qty_scale)?;
-    if qty.mantissa() <= 0 {
-        return Err(OrdstateError::validation("qty must be positive"));
-    }
-    if tif.requires_expire_at() && expire_at.is_none() {
-        return Err(OrdstateError::validation("day/gtd requires expire_at"));
-    }
-    match ord_type {
-        OrdType::Market => {
-            if limit_px.is_some() || stop_px.is_some() {
-                return Err(OrdstateError::validation(
-                    "market order forbids limit_px/stop_px",
-                ));
-            }
-        }
-        OrdType::Limit => {
-            if limit_px.is_none() || stop_px.is_some() {
-                return Err(OrdstateError::validation(
-                    "limit order requires limit_px and no stop_px",
-                ));
-            }
-        }
-        OrdType::Stop => {
-            if limit_px.is_some() || stop_px.is_none() {
-                return Err(OrdstateError::validation(
-                    "stop order requires stop_px and no limit_px",
-                ));
-            }
-        }
-        OrdType::StopLimit => {
-            if limit_px.is_none() || stop_px.is_none() {
-                return Err(OrdstateError::validation(
-                    "stop-limit order requires both limit_px and stop_px",
-                ));
-            }
-        }
-    }
-
     let raw_qty = qty.rescale_to_command_scale(term_qty_scale)?;
     let raw_limit = match limit_px {
         Some(p) => Some(p.rescale_to_command_scale(term_price_scale)?),
@@ -2261,8 +2478,133 @@ fn validate_new_order_terms(
         Some(p) => Some(p.rescale_to_command_scale(term_price_scale)?),
         None => None,
     };
+    let raw_display = match display_qty {
+        Some(q) => Some(q.rescale_to_command_scale(term_qty_scale)?),
+        None => None,
+    };
+    let raw_min = match min_qty {
+        Some(q) => Some(q.rescale_to_command_scale(term_qty_scale)?),
+        None => None,
+    };
 
-    Ok((raw_qty, raw_limit, raw_stop))
+    validate_order_terms(
+        ord_type,
+        tif,
+        is_triggered,
+        exec_inst,
+        raw_qty,
+        raw_limit,
+        raw_stop,
+        raw_display,
+        raw_min,
+        price_spec,
+        expire_at,
+        term_price_scale,
+        false,
+    )?;
+
+    Ok((raw_qty, raw_limit, raw_stop, raw_display, raw_min))
+}
+
+fn rescale_price_update(
+    upd: FieldUpdate<Price>,
+    scale: u8,
+) -> Result<FieldUpdate<RawPrice>, OrdstateError> {
+    match upd {
+        FieldUpdate::Keep => Ok(FieldUpdate::Keep),
+        FieldUpdate::Clear => Ok(FieldUpdate::Clear),
+        FieldUpdate::Set(p) => Ok(FieldUpdate::Set(p.rescale_to_command_scale(scale)?)),
+    }
+}
+
+fn rescale_qty_update(
+    upd: FieldUpdate<Qty>,
+    scale: u8,
+) -> Result<FieldUpdate<RawQty>, OrdstateError> {
+    match upd {
+        FieldUpdate::Keep => Ok(FieldUpdate::Keep),
+        FieldUpdate::Clear => Ok(FieldUpdate::Clear),
+        FieldUpdate::Set(q) => Ok(FieldUpdate::Set(q.rescale_to_command_scale(scale)?)),
+    }
+}
+
+#[allow(clippy::type_complexity)]
+fn validate_pending_replace_against_live(
+    order: &OrderState,
+    pr: &PendingReplace,
+) -> Result<
+    (
+        Option<RawPrice>,
+        Option<RawPrice>,
+        Option<Timestamp>,
+        Option<RawQty>,
+        Option<RawQty>,
+        PriceSpec,
+    ),
+    OrdstateError,
+> {
+    // Engine owns stop_px on trailing orders: client replace must leave new_stop_px = Keep.
+    if order.ord_type.is_trailing() && !pr.new_stop_px.is_keep() {
+        return Err(OrdstateError::validation(
+            "trailing order stop_px is engine-owned and must be Keep on replace",
+        ));
+    }
+    // Post-trigger immutability for stop_px and TrailSpec.
+    if order.is_triggered {
+        if !pr.new_stop_px.is_keep() && pr.new_stop_px.apply_to(order.stop_px) != order.stop_px {
+            return Err(OrdstateError::validation(
+                "stop_px cannot be modified after trigger",
+            ));
+        }
+        if order.ord_type.is_trailing() && !pr.new_price_spec.is_keep() {
+            let next_spec = match pr.new_price_spec {
+                FieldUpdate::Keep => order.price_spec,
+                FieldUpdate::Set(s) => s,
+                FieldUpdate::Clear => PriceSpec::None,
+            };
+            if next_spec != order.price_spec {
+                return Err(OrdstateError::validation(
+                    "trail price_spec cannot be modified after trigger",
+                ));
+            }
+        }
+    }
+
+    let res_limit = pr.new_limit_px.apply_to(order.limit_px);
+    let res_stop = pr.new_stop_px.apply_to(order.stop_px);
+    let res_expire = pr.new_expire_at.apply_to(order.expire_at);
+    let res_display = pr.new_display_qty.apply_to(order.display_qty);
+    let res_min = pr.new_min_qty.apply_to(order.min_qty);
+    let res_spec = match pr.new_price_spec {
+        FieldUpdate::Keep => order.price_spec,
+        FieldUpdate::Set(s) => s,
+        FieldUpdate::Clear => PriceSpec::None,
+    };
+
+    validate_order_terms(
+        order.ord_type,
+        order.tif,
+        order.is_triggered,
+        order.exec_inst,
+        pr.new_qty,
+        res_limit,
+        res_stop,
+        res_display,
+        res_min,
+        res_spec,
+        res_expire,
+        order.term_price_scale,
+        false,
+    )?;
+
+    Ok((
+        res_limit,
+        res_stop,
+        res_expire,
+        res_display,
+        res_min,
+        res_spec,
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2279,6 +2621,37 @@ fn build_exec_report(
     cl_ord_id: ClOrdId,
     orig_cl_ord_id: Option<ClOrdId>,
 ) -> Result<VenueOutput, OrdstateError> {
+    build_exec_report_with_reason(
+        key,
+        order,
+        exec_type,
+        venue_code,
+        ord_rej_reason,
+        None,
+        last_qty,
+        last_px,
+        exec_id,
+        exec_ref_id,
+        cl_ord_id,
+        orig_cl_ord_id,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_exec_report_with_reason(
+    key: OrderKey,
+    order: &OrderState,
+    exec_type: ExecType,
+    venue_code: i32,
+    ord_rej_reason: Option<OrdRejReason>,
+    restatement_reason: Option<ExecRestatementReason>,
+    last_qty: Qty,
+    last_px: Price,
+    exec_id: ExecId,
+    exec_ref_id: Option<ExecId>,
+    cl_ord_id: ClOrdId,
+    orig_cl_ord_id: Option<ClOrdId>,
+) -> Result<VenueOutput, OrdstateError> {
     let (cum, leaves) = order.venue_effective_quantities();
     Ok(VenueOutput::EmitExecReport {
         order_key: Some(key),
@@ -2286,6 +2659,7 @@ fn build_exec_report(
         exec_type,
         venue_code,
         ord_rej_reason,
+        restatement_reason,
         last_qty,
         last_px,
         cum_qty: Qty::try_new(cum.get(), order.acct_qty_scale)?,
@@ -2296,6 +2670,7 @@ fn build_exec_report(
         cl_ord_id,
         orig_cl_ord_id,
         venue_order_id: order.active_venue_order_id,
+        event_terms: Some(order.to_event_terms()),
     })
 }
 

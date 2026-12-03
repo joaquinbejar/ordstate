@@ -17,6 +17,10 @@ pub use crate::types::ids::{
     ClOrdId, ExecId, ExtId, InstrumentId, MAX_EXT_ID_LEN, ObsBoundary, OrderKey, OrderRef, SeqNum,
     UserData, VenueOrderId,
 };
+pub use crate::types::modifiers::{
+    EventTerms, ExecInstFlags, FieldUpdate, MAX_TRAIL_BPS, PegRefPrice, PegSpec, PriceSpec,
+    ReplaceTerms, TrailOffset, TrailSpec,
+};
 pub use crate::types::outcomes::{ApplyResult, IgnoreReason, Outcome, UncertainReason};
 pub use crate::types::output_buf::{MAX_ARENA_BYTES_PER_CALL, MAX_OUTPUTS_PER_CALL};
 pub use crate::types::time::{DeadlineRev, Timestamp};

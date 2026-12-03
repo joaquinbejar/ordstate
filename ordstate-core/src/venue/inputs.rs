@@ -2,10 +2,12 @@
 
 use crate::state::order::{PendingCancel, PendingReplace};
 use crate::types::enums::{
-    AckState, ClosureState, CxlRejReason, OrdRejReason, OrdType, Side, TimeInForce,
+    AckState, ClosureState, CxlRejReason, ExecRestatementReason, OrdRejReason, OrdType, Side,
+    TimeInForce,
 };
 use crate::types::fixed::{NonZeroQty, Price, Qty, RawNotional};
 use crate::types::ids::{ClOrdId, ExecId, InstrumentId, OrderKey, UserData, VenueOrderId};
+use crate::types::modifiers::{ExecInstFlags, FieldUpdate, PriceSpec};
 use crate::types::time::{DeadlineRev, Timestamp};
 
 /// Complete venue per-order snapshot for quiesced export/import handoff.
@@ -27,8 +29,10 @@ pub struct VenueOrderSnapshot {
     pub ord_type: OrdType,
     /// Time in force.
     pub tif: TimeInForce,
-    /// Whether a stop/stop-limit order has triggered.
+    /// Whether a stop or trailing-stop order has triggered.
     pub is_triggered: bool,
+    /// Orthogonal execution instructions (`POST_ONLY`, `ALL_OR_NONE`).
+    pub exec_inst: ExecInstFlags,
     /// Immutable command price scale (`0..=12`).
     pub term_price_scale: u8,
     /// Immutable command quantity scale (`0..=12`).
@@ -39,6 +43,12 @@ pub struct VenueOrderSnapshot {
     pub limit_px: Option<Price>,
     /// Active stop price.
     pub stop_px: Option<Price>,
+    /// Optional iceberg display quantity (`MaxFloor`).
+    pub display_qty: Option<NonZeroQty>,
+    /// Optional minimum execution quantity (`MinQty`).
+    pub min_qty: Option<NonZeroQty>,
+    /// Trailing or pegged price specification.
+    pub price_spec: PriceSpec,
     /// Cumulative executed quantity.
     pub cum_executed: Qty,
     /// Exact accumulated notional (`i128`, scale = `term_price_scale + term_qty_scale`).
@@ -47,6 +57,8 @@ pub struct VenueOrderSnapshot {
     pub expire_at: Option<Timestamp>,
     /// Current timer deadline revision.
     pub deadline_rev: DeadlineRev,
+    /// Latest per-order `EngineRestate` revision (`0` before any restatement).
+    pub last_restate_rev: u64,
     /// Opaque caller metadata.
     pub user_data: UserData,
     /// Active pending cancel slot, if any.
@@ -55,7 +67,7 @@ pub struct VenueOrderSnapshot {
     pub pending_replace: Option<PendingReplace>,
 }
 
-/// All 17 inputs accepted by [`crate::venue::VenueRegistry::apply`].
+/// All 18 inputs accepted by [`crate::venue::VenueRegistry::apply`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[allow(clippy::large_enum_variant)]
 pub enum VenueInput {
@@ -73,17 +85,25 @@ pub enum VenueInput {
         ord_type: OrdType,
         /// Time in force.
         tif: TimeInForce,
+        /// Orthogonal execution instructions (`POST_ONLY`, `ALL_OR_NONE`).
+        exec_inst: ExecInstFlags,
         /// Immutable command price scale (`0..=12`).
         term_price_scale: u8,
         /// Immutable command quantity scale (`0..=12`).
         term_qty_scale: u8,
         /// Requested order quantity (must be `> 0`; zero triggers wire reject).
         qty: Qty,
-        /// Limit price (`Some` for `Limit`/`StopLimit`, `None` otherwise).
+        /// Limit price (`Some` for `Limit`/`StopLimit`, optional cap/floor for `Pegged`).
         limit_px: Option<Price>,
-        /// Stop price (`Some` for `Stop`/`StopLimit`, `None` otherwise).
+        /// Stop price (`Some` for `Stop`/`StopLimit`, optional initial stop for trailing).
         stop_px: Option<Price>,
-        /// Expiration timestamp (`Some` required for `Day`/`Gtd`).
+        /// Optional iceberg display quantity (`MaxFloor`).
+        display_qty: Option<Qty>,
+        /// Optional minimum execution quantity (`MinQty`).
+        min_qty: Option<Qty>,
+        /// Trailing or pegged price specification.
+        price_spec: PriceSpec,
+        /// Expiration timestamp (`Some` required for `Day`/`Gtd`; optional effective expiry for auctions).
         expire_at: Option<Timestamp>,
         /// Opaque caller metadata.
         user_data: UserData,
@@ -111,12 +131,18 @@ pub enum VenueInput {
         report_exec_id: ExecId,
         /// Requested new quantity.
         new_qty: Qty,
-        /// Requested new limit price.
-        new_limit_px: Option<Price>,
-        /// Requested new stop price.
-        new_stop_px: Option<Price>,
-        /// Requested new expiration timestamp.
-        new_expire_at: Option<Timestamp>,
+        /// Tri-state update for limit price.
+        new_limit_px: FieldUpdate<Price>,
+        /// Tri-state update for stop price (must be `Keep` on trailing orders).
+        new_stop_px: FieldUpdate<Price>,
+        /// Tri-state update for expiration timestamp.
+        new_expire_at: FieldUpdate<Timestamp>,
+        /// Tri-state update for iceberg display quantity.
+        new_display_qty: FieldUpdate<Qty>,
+        /// Tri-state update for minimum execution quantity.
+        new_min_qty: FieldUpdate<Qty>,
+        /// Tri-state update for trailing/pegged price specification.
+        new_price_spec: FieldUpdate<PriceSpec>,
         /// Caller-supplied UTC timestamp (nanoseconds).
         ts: Timestamp,
     },
@@ -237,10 +263,32 @@ pub enum VenueInput {
         /// Caller-supplied UTC timestamp (nanoseconds).
         ts: Timestamp,
     },
-    /// Matching engine triggers an untriggered `Stop` or `StopLimit` order.
+    /// Matching engine triggers an untriggered `Stop`, `StopLimit`, `TrailingStop`,
+    /// or `TrailingStopLimit` order.
     EngineTriggerStop {
         /// Order handle.
         key: OrderKey,
+        /// Report execution ID (`None` for plain `Stop`/`StopLimit`; `Some` required for trailing).
+        exec_id: Option<ExecId>,
+        /// Locked trigger stop price (`None` for plain `Stop`/`StopLimit`; `Some` required for trailing).
+        triggered_stop_px: Option<Price>,
+        /// Activated resting limit price (`Some` required iff `TrailingStopLimit`; `None` otherwise).
+        activated_limit_px: Option<Price>,
+        /// Caller-supplied UTC timestamp (nanoseconds).
+        ts: Timestamp,
+    },
+    /// Matching engine restates the floating stop price of an untriggered trailing order.
+    EngineRestate {
+        /// Order handle.
+        key: OrderKey,
+        /// Report execution ID passed through to `EmitExecReport(Restated)` (not stored in seen-report table).
+        exec_id: ExecId,
+        /// Restatement reason.
+        reason: ExecRestatementReason,
+        /// Strictly monotonic per-order restatement revision (`> 0`).
+        restate_rev: u64,
+        /// Updated stop price at `term_price_scale`.
+        new_stop_px: Price,
         /// Caller-supplied UTC timestamp (nanoseconds).
         ts: Timestamp,
     },

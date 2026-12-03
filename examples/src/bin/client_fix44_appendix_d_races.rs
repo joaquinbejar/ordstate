@@ -32,6 +32,10 @@ fn main() {
             limit_px: Some(px(175_00, 2)),
             stop_px: None,
             expire_at: None,
+            exec_inst: ExecInstFlags::NONE,
+            display_qty: None,
+            min_qty: None,
+            price_spec: PriceSpec::None,
             user_data: UserData(1),
             ts: Timestamp(100),
         },
@@ -126,6 +130,10 @@ fn main() {
             limit_px: Some(px(400_00, 2)),
             stop_px: None,
             expire_at: None,
+            exec_inst: ExecInstFlags::NONE,
+            display_qty: None,
+            min_qty: None,
+            price_spec: PriceSpec::None,
             user_data: UserData(2),
             ts: Timestamp(200),
         },
@@ -169,9 +177,12 @@ fn main() {
             req_cl_ord_id: cl_id("D2-REP"),
             target: OrderRef::Key(k2),
             new_qty: nz_qty(60, 0),
-            new_limit_px: Some(px(401_00, 2)),
-            new_stop_px: None,
-            new_expire_at: None,
+            new_limit_px: FieldUpdate::Set(px(401_00, 2)),
+            new_stop_px: FieldUpdate::Keep,
+            new_expire_at: FieldUpdate::Keep,
+            new_display_qty: FieldUpdate::Keep,
+            new_min_qty: FieldUpdate::Keep,
+            new_price_spec: FieldUpdate::Keep,
             ts: Timestamp(230),
         },
         Outcome::Applied,
@@ -248,6 +259,10 @@ fn main() {
             limit_px: Some(px(130_00, 2)),
             stop_px: None,
             expire_at: None,
+            exec_inst: ExecInstFlags::NONE,
+            display_qty: None,
+            min_qty: None,
+            price_spec: PriceSpec::None,
             user_data: UserData(3),
             ts: Timestamp(300),
         },
@@ -297,7 +312,7 @@ fn main() {
 
     tape.verify_replay(&[k1, k2, k3]);
     println!(
-        "PASS: FIX 4.4 Appendix D races & OrderNotFound semantics verified ({} tape records replayed).",
+        "PASS: FIX 4.4 Appendix D races (as mapped in docs/fix-deviations.md) & OrderNotFound semantics passed ({} tape records replayed).",
         tape.entries.len()
     );
 }

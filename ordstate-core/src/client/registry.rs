@@ -10,7 +10,7 @@ use crate::replay::codec::{
     MAX_RECORD_BYTES, PERSPECTIVE_CLIENT, decode_client_input, encode_client_input,
 };
 use crate::replay::sha256::compute_config_digest;
-use crate::state::invariants::check_client_order_invariants;
+use crate::state::invariants::{check_client_order_invariants, validate_order_terms};
 use crate::state::ledger::{
     ExecEntry, ExecIdScope, LedgerPool, ReportKind, SeenReportEntry, advance_exec_boundary,
     check_freshness_barrier,
@@ -21,13 +21,14 @@ use crate::storage::slab::Slab;
 use crate::types::config::RegistryConfig;
 use crate::types::enums::{
     AckState, ClosureSource, ClosureState, CxlRejReason, CxlRejResponseTo, ExecRestatementReason,
-    LocalRejectReason, OrdRejReason, OrdType, QueryReason, ReconcileReason, ReportedStatus, Side,
-    TimeInForce,
+    LocalRejectReason, OrdRejReason, OrdStatus, OrdType, QueryReason, ReconcileReason,
+    ReportedStatus, Side, TimeInForce,
 };
 use crate::types::fixed::{NonZeroQty, Price, Qty, RawNotional, RawPrice, RawQty, validate_scale};
 use crate::types::ids::{
     ClOrdId, ExecId, ExtId, InstrumentId, ObsBoundary, OrderKey, OrderRef, UserData, VenueOrderId,
 };
+use crate::types::modifiers::{ExecInstFlags, FieldUpdate, PriceSpec, ReplaceTerms};
 use crate::types::outcomes::{ApplyResult, IgnoreReason, Outcome, UncertainReason};
 use crate::types::output_buf::StagedOutputs;
 use crate::types::time::{DeadlineRev, Timestamp};
@@ -235,6 +236,8 @@ impl ClientRegistry {
             side: o.side,
             ord_type: o.ord_type,
             tif: o.tif,
+            is_triggered: o.is_triggered,
+            exec_inst: o.exec_inst,
             ack: o.ack,
             closure: o.closure,
             reported_status: Some(ReportedStatus::new(
@@ -249,6 +252,15 @@ impl ClientRegistry {
                 Some(p) => Some(Price::try_new(p.get(), o.accepted_price_scale)?),
                 None => None,
             },
+            display_qty: match o.display_qty {
+                Some(q) => Some(NonZeroQty::try_new(q.get(), o.accepted_qty_scale)?),
+                None => None,
+            },
+            min_qty: match o.min_qty {
+                Some(q) => Some(NonZeroQty::try_new(q.get(), o.accepted_qty_scale)?),
+                None => None,
+            },
+            price_spec: o.price_spec,
             expire_at: o.expire_at,
             cum_qty: Qty::try_new(eff_cum.get(), o.acct_qty_scale)?,
             leaves_qty: Some(Qty::try_new(eff_leaves.get(), o.acct_qty_scale)?),
@@ -278,11 +290,15 @@ impl ClientRegistry {
                 side,
                 ord_type,
                 tif,
+                exec_inst,
                 term_price_scale,
                 term_qty_scale,
                 qty,
                 limit_px,
                 stop_px,
+                display_qty,
+                min_qty,
+                price_spec,
                 expire_at,
                 user_data,
                 ts,
@@ -292,11 +308,15 @@ impl ClientRegistry {
                 side,
                 ord_type,
                 tif,
+                exec_inst,
                 term_price_scale,
                 term_qty_scale,
                 qty,
                 limit_px,
                 stop_px,
+                display_qty,
+                min_qty,
+                price_spec,
                 expire_at,
                 user_data,
                 ts,
@@ -314,6 +334,9 @@ impl ClientRegistry {
                 new_limit_px,
                 new_stop_px,
                 new_expire_at,
+                new_display_qty,
+                new_min_qty,
+                new_price_spec,
                 ts,
             } => self.on_send_replace(
                 req_cl_ord_id,
@@ -322,6 +345,9 @@ impl ClientRegistry {
                 new_limit_px,
                 new_stop_px,
                 new_expire_at,
+                new_display_qty,
+                new_min_qty,
+                new_price_spec,
                 ts,
                 out_buf,
             ),
@@ -436,6 +462,9 @@ impl ClientRegistry {
                 new_limit_px,
                 new_stop_px,
                 new_expire_at,
+                new_display_qty,
+                new_min_qty,
+                new_price_spec,
                 resets_cum_baseline,
                 ts,
             } => self.on_replaced(
@@ -450,6 +479,9 @@ impl ClientRegistry {
                 new_limit_px,
                 new_stop_px,
                 new_expire_at,
+                new_display_qty,
+                new_min_qty,
+                new_price_spec,
                 resets_cum_baseline,
                 ts,
                 out_buf,
@@ -500,9 +532,13 @@ impl ClientRegistry {
                 venue_order_id,
                 obs_boundary,
                 restatement_reason,
+                triggered,
                 new_qty,
                 new_limit_px,
                 new_stop_px,
+                new_display_qty,
+                new_min_qty,
+                new_price_spec,
                 reported_status,
                 ts,
             } => self.on_restated(
@@ -511,9 +547,13 @@ impl ClientRegistry {
                 venue_order_id,
                 obs_boundary,
                 restatement_reason,
+                triggered,
                 new_qty,
                 new_limit_px,
                 new_stop_px,
+                new_display_qty,
+                new_min_qty,
+                new_price_spec,
                 reported_status,
                 ts,
                 out_buf,
@@ -783,11 +823,15 @@ impl ClientRegistry {
         side: Side,
         ord_type: OrdType,
         tif: TimeInForce,
+        exec_inst: ExecInstFlags,
         term_price_scale: u8,
         term_qty_scale: u8,
         qty: NonZeroQty,
         limit_px: Option<Price>,
         stop_px: Option<Price>,
+        display_qty: Option<NonZeroQty>,
+        min_qty: Option<NonZeroQty>,
+        price_spec: PriceSpec,
         expire_at: Option<Timestamp>,
         user_data: UserData,
         _ts: Timestamp,
@@ -795,10 +839,6 @@ impl ClientRegistry {
     ) -> Result<ApplyResult, OrdstateError> {
         validate_scale(term_price_scale)?;
         validate_scale(term_qty_scale)?;
-        if tif.requires_expire_at() && expire_at.is_none() {
-            return Err(OrdstateError::validation("day/gtd requires expire_at"));
-        }
-        validate_ord_type_prices(ord_type, limit_px, stop_px)?;
         let raw_qty = qty.rescale_to_command_scale(term_qty_scale)?;
         let raw_limit = match limit_px {
             Some(p) => Some(p.rescale_to_command_scale(term_price_scale)?),
@@ -808,6 +848,29 @@ impl ClientRegistry {
             Some(p) => Some(p.rescale_to_command_scale(term_price_scale)?),
             None => None,
         };
+        let raw_display = match display_qty {
+            Some(q) => Some(q.rescale_to_command_scale(term_qty_scale)?),
+            None => None,
+        };
+        let raw_min = match min_qty {
+            Some(q) => Some(q.rescale_to_command_scale(term_qty_scale)?),
+            None => None,
+        };
+        validate_order_terms(
+            ord_type,
+            tif,
+            false,
+            exec_inst,
+            raw_qty,
+            raw_limit,
+            raw_stop,
+            raw_display,
+            raw_min,
+            price_spec,
+            expire_at,
+            term_price_scale,
+            false,
+        )?;
 
         if self.aliases.resolve_cl_ord_id(&cl_ord_id).is_some() {
             return Err(StorageError::DuplicateClOrdId.into());
@@ -829,7 +892,9 @@ impl ClientRegistry {
         if out_buf.len() < req_outputs {
             return Err(StorageError::BufferTooSmall {
                 outputs_required: req_outputs,
-                arena_required: cl_ord_id.len() + instrument_id.len(),
+                arena_required: cl_ord_id.len()
+                    + instrument_id.len()
+                    + crate::client::outputs::CLIENT_EVENT_TERMS_ARENA_BYTES,
             }
             .into());
         }
@@ -852,6 +917,11 @@ impl ClientRegistry {
             expire_at,
             deadline_rev: DeadlineRev::INITIAL,
             is_triggered: false,
+            exec_inst,
+            display_qty: raw_display,
+            min_qty: raw_min,
+            price_spec,
+            last_restate_rev: 0,
             acct_price_scale: term_price_scale,
             acct_qty_scale: term_qty_scale,
             cum_executed: RawQty::ZERO,
@@ -877,6 +947,7 @@ impl ClientRegistry {
             user_data,
         };
 
+        let event_terms = order.to_event_terms();
         let key = self.slab.alloc(order)?;
         self.aliases.bind_initial_cl_ord_id(key, cl_ord_id)?;
 
@@ -894,6 +965,7 @@ impl ClientRegistry {
             limit_px,
             stop_px,
             expire_at,
+            event_terms,
         })?;
         if let Some(exp) = expire_at {
             staged.push(ClientOutput::ScheduleTimer {
@@ -977,9 +1049,12 @@ impl ClientRegistry {
         req_cl_ord_id: ClOrdId,
         target: OrderRef,
         new_qty: NonZeroQty,
-        new_limit_px: Option<Price>,
-        new_stop_px: Option<Price>,
-        new_expire_at: Option<Timestamp>,
+        new_limit_px: FieldUpdate<Price>,
+        new_stop_px: FieldUpdate<Price>,
+        new_expire_at: FieldUpdate<Timestamp>,
+        new_display_qty: FieldUpdate<NonZeroQty>,
+        new_min_qty: FieldUpdate<NonZeroQty>,
+        new_price_spec: FieldUpdate<PriceSpec>,
         _ts: Timestamp,
         out_buf: &mut [Option<ClientOutput>],
     ) -> Result<ApplyResult, OrdstateError> {
@@ -1010,21 +1085,83 @@ impl ClientRegistry {
         if leaves.get() == 0 && cum.get() > 0 {
             return Err(TransitionError::AlreadyFilled.into());
         }
-        if order.tif.requires_expire_at() && new_expire_at.is_none() {
+
+        // Engine owns stop_px on trailing orders.
+        if order.ord_type.is_trailing() && !new_stop_px.is_keep() {
             return Err(OrdstateError::validation(
-                "day/gtd replace requires expire_at",
+                "trailing order stop_px is engine-owned and must be Keep on replace",
             ));
         }
-        validate_ord_type_prices(order.ord_type, new_limit_px, new_stop_px)?;
+
         let raw_qty = new_qty.rescale_to_command_scale(order.term_qty_scale)?;
-        let raw_limit = match new_limit_px {
-            Some(p) => Some(p.rescale_to_command_scale(order.term_price_scale)?),
-            None => None,
+        let raw_limit_upd = match new_limit_px {
+            FieldUpdate::Keep => FieldUpdate::Keep,
+            FieldUpdate::Clear => FieldUpdate::Clear,
+            FieldUpdate::Set(p) => {
+                FieldUpdate::Set(p.rescale_to_command_scale(order.term_price_scale)?)
+            }
         };
-        let raw_stop = match new_stop_px {
-            Some(p) => Some(p.rescale_to_command_scale(order.term_price_scale)?),
-            None => None,
+        let raw_stop_upd = match new_stop_px {
+            FieldUpdate::Keep => FieldUpdate::Keep,
+            FieldUpdate::Clear => FieldUpdate::Clear,
+            FieldUpdate::Set(p) => {
+                FieldUpdate::Set(p.rescale_to_command_scale(order.term_price_scale)?)
+            }
         };
+        let raw_disp_upd = match new_display_qty {
+            FieldUpdate::Keep => FieldUpdate::Keep,
+            FieldUpdate::Clear => FieldUpdate::Clear,
+            FieldUpdate::Set(q) => {
+                FieldUpdate::Set(q.rescale_to_command_scale(order.term_qty_scale)?)
+            }
+        };
+        let raw_min_upd = match new_min_qty {
+            FieldUpdate::Keep => FieldUpdate::Keep,
+            FieldUpdate::Clear => FieldUpdate::Clear,
+            FieldUpdate::Set(q) => {
+                FieldUpdate::Set(q.rescale_to_command_scale(order.term_qty_scale)?)
+            }
+        };
+
+        // Validate resolved terms against current live state.
+        let res_limit = raw_limit_upd.apply_to(order.limit_px);
+        let res_stop = raw_stop_upd.apply_to(order.stop_px);
+        let res_expire = new_expire_at.apply_to(order.expire_at);
+        let res_display = raw_disp_upd.apply_to(order.display_qty);
+        let res_min = raw_min_upd.apply_to(order.min_qty);
+        let res_spec = match new_price_spec {
+            FieldUpdate::Keep => order.price_spec,
+            FieldUpdate::Set(s) => s,
+            FieldUpdate::Clear => PriceSpec::None,
+        };
+        if order.is_triggered {
+            if !raw_stop_upd.is_keep() && res_stop != order.stop_px {
+                return Err(OrdstateError::validation(
+                    "stop_px cannot be modified after trigger",
+                ));
+            }
+            if order.ord_type.is_trailing() && res_spec != order.price_spec {
+                return Err(OrdstateError::validation(
+                    "trail price_spec cannot be modified after trigger",
+                ));
+            }
+        }
+        validate_order_terms(
+            order.ord_type,
+            order.tif,
+            order.is_triggered,
+            order.exec_inst,
+            raw_qty,
+            res_limit,
+            res_stop,
+            res_display,
+            res_min,
+            res_spec,
+            res_expire,
+            order.term_price_scale,
+            false,
+        )?;
+
         if self.aliases.resolve_cl_ord_id(&req_cl_ord_id).is_some() {
             return Err(StorageError::DuplicateClOrdId.into());
         }
@@ -1035,6 +1172,15 @@ impl ClientRegistry {
             .into());
         }
 
+        let replace_terms = ReplaceTerms {
+            new_qty,
+            new_limit_px,
+            new_stop_px,
+            new_expire_at,
+            new_display_qty,
+            new_min_qty,
+            new_price_spec,
+        };
         let mut staged = StagedOutputs::new();
         staged.push(ClientOutput::SendReplaceRequest {
             order_key: key,
@@ -1044,9 +1190,7 @@ impl ClientRegistry {
             term_price_scale: order.term_price_scale,
             term_qty_scale: order.term_qty_scale,
             new_qty: new_qty.as_qty(),
-            new_limit_px,
-            new_stop_px,
-            new_expire_at,
+            replace_terms,
         })?;
         let written = staged.flush_to(out_buf, ClientOutput::arena_bytes)?;
 
@@ -1054,9 +1198,12 @@ impl ClientRegistry {
         self.slab.get_mut(key)?.pending_replace = Some(PendingReplace {
             req_cl_ord_id,
             new_qty: raw_qty,
-            new_limit_px: raw_limit,
-            new_stop_px: raw_stop,
+            new_limit_px: raw_limit_upd,
+            new_stop_px: raw_stop_upd,
             new_expire_at,
+            new_display_qty: raw_disp_upd,
+            new_min_qty: raw_min_upd,
+            new_price_spec,
         });
 
         Ok(ApplyResult {
@@ -1830,6 +1977,18 @@ impl ClientRegistry {
                 missing_qty: Qty::try_new(missing.get(), next.acct_qty_scale)?,
             })?;
         }
+        if next.exec_inst.is_all_or_none() && next.closure.is_closed() {
+            let (eff_cum, _) = next.client_effective_quantities();
+            if let Some(oq) = next.order_qty_at_acct_scale() {
+                if eff_cum.get() > 0 && eff_cum < oq {
+                    staged.push(ClientOutput::AllOrNonePartialClosure {
+                        order_key: key,
+                        cum_qty: Qty::try_new(eff_cum.get(), next.acct_qty_scale)?,
+                        order_qty: Qty::try_new(oq.get(), next.acct_qty_scale)?,
+                    })?;
+                }
+            }
+        }
 
         self.bind_fact_aliases(key, &mut next, cl_ord_id, venue_order_id, &mut staged)?;
         let written = staged.flush_to(out_buf, ClientOutput::arena_bytes)?;
@@ -1860,9 +2019,12 @@ impl ClientRegistry {
         unsolicited: bool,
         new_venue_order_id: Option<VenueOrderId>,
         new_qty: NonZeroQty,
-        new_limit_px: Option<Price>,
-        new_stop_px: Option<Price>,
-        new_expire_at: Option<Timestamp>,
+        new_limit_px: FieldUpdate<Price>,
+        new_stop_px: FieldUpdate<Price>,
+        new_expire_at: FieldUpdate<Timestamp>,
+        new_display_qty: FieldUpdate<NonZeroQty>,
+        new_min_qty: FieldUpdate<NonZeroQty>,
+        new_price_spec: FieldUpdate<PriceSpec>,
         resets_cum_baseline: bool,
         _ts: Timestamp,
         out_buf: &mut [Option<ClientOutput>],
@@ -1958,37 +2120,93 @@ impl ClientRegistry {
 
         // Apply terms & active ClOrdId rotation only if terms watermark permits.
         if terms_wm == WatermarkOrder::ApplyFull {
-            let new_acc_q = next.accepted_qty_scale.max(new_qty.scale());
+            let mut new_acc_q = next.accepted_qty_scale.max(new_qty.scale());
+            if let FieldUpdate::Set(dq) = new_display_qty {
+                new_acc_q = new_acc_q.max(dq.scale());
+            }
+            if let FieldUpdate::Set(mq) = new_min_qty {
+                new_acc_q = new_acc_q.max(mq.scale());
+            }
             let mut new_acc_p = next.accepted_price_scale;
-            if let Some(lp) = new_limit_px {
+            if let FieldUpdate::Set(lp) = new_limit_px {
                 new_acc_p = new_acc_p.max(lp.scale());
             }
-            if let Some(sp) = new_stop_px {
+            if let FieldUpdate::Set(sp) = new_stop_px {
                 new_acc_p = new_acc_p.max(sp.scale());
             }
+            let q_delta = new_acc_q - next.accepted_qty_scale;
+            let p_delta = new_acc_p - next.accepted_price_scale;
 
-            let term_res =
-                (|| -> Result<(RawQty, Option<RawPrice>, Option<RawPrice>), MathError> {
-                    let rq = new_qty.widen_to(new_acc_q)?;
-                    let rl = match new_limit_px {
-                        Some(p) => Some(p.widen_to(new_acc_p)?),
+            #[allow(clippy::type_complexity)]
+            let term_res = (|| -> Result<
+                (
+                    RawQty,
+                    Option<RawPrice>,
+                    Option<RawPrice>,
+                    Option<RawQty>,
+                    Option<RawQty>,
+                ),
+                MathError,
+            > {
+                let rq = new_qty.widen_to(new_acc_q)?;
+                let rl = match new_limit_px {
+                    FieldUpdate::Keep => match next.limit_px {
+                        Some(old) => Some(old.checked_widen(p_delta)?),
                         None => None,
-                    };
-                    let rs = match new_stop_px {
-                        Some(p) => Some(p.widen_to(new_acc_p)?),
+                    },
+                    FieldUpdate::Set(p) => Some(p.widen_to(new_acc_p)?),
+                    FieldUpdate::Clear => None,
+                };
+                let rs = match new_stop_px {
+                    FieldUpdate::Keep => match next.stop_px {
+                        Some(old) => Some(old.checked_widen(p_delta)?),
                         None => None,
-                    };
-                    Ok((rq, rl, rs))
-                })();
+                    },
+                    FieldUpdate::Set(p) => Some(p.widen_to(new_acc_p)?),
+                    FieldUpdate::Clear => None,
+                };
+                let rd = match new_display_qty {
+                    FieldUpdate::Keep => match next.display_qty {
+                        Some(old) => Some(old.checked_widen(q_delta)?),
+                        None => None,
+                    },
+                    FieldUpdate::Set(q) => Some(q.widen_to(new_acc_q)?),
+                    FieldUpdate::Clear => None,
+                };
+                let rm = match new_min_qty {
+                    FieldUpdate::Keep => match next.min_qty {
+                        Some(old) => Some(old.checked_widen(q_delta)?),
+                        None => None,
+                    },
+                    FieldUpdate::Set(q) => Some(q.widen_to(new_acc_q)?),
+                    FieldUpdate::Clear => None,
+                };
+                Ok((rq, rl, rs, rd, rm))
+            })();
 
             match term_res {
-                Ok((rq, rl, rs)) => {
+                Ok((rq, rl, rs, rd, rm)) => {
+                    let cleared_required_expire = matches!(new_expire_at, FieldUpdate::Clear)
+                        && next.tif.requires_expire_at();
+                    let res_expire = if cleared_required_expire {
+                        next.expire_at
+                    } else {
+                        new_expire_at.apply_to(next.expire_at)
+                    };
+                    let res_spec = match new_price_spec {
+                        FieldUpdate::Keep => next.price_spec,
+                        FieldUpdate::Set(s) => s,
+                        FieldUpdate::Clear => PriceSpec::None,
+                    };
                     next.accepted_qty_scale = new_acc_q;
                     next.accepted_price_scale = new_acc_p;
                     next.order_qty = rq;
                     next.reported_leaves = None;
                     next.limit_px = rl;
                     next.stop_px = rs;
+                    next.display_qty = rd;
+                    next.min_qty = rm;
+                    next.price_spec = res_spec;
                     if let Some(req) = req_cl_ord_id {
                         let _ = self.aliases.rotate_active_cl_ord_id(key, req);
                         next.active_cl_ord_id = req;
@@ -1996,10 +2214,10 @@ impl ClientRegistry {
                     if resets_cum_baseline {
                         next.cum_baseline = next.cum_reported;
                     }
-                    if new_expire_at != next.expire_at {
+                    if res_expire != next.expire_at {
                         let old_exp = next.expire_at;
                         let old_rev = next.deadline_rev;
-                        next.expire_at = new_expire_at;
+                        next.expire_at = res_expire;
                         next.deadline_rev = old_rev.checked_next()?;
                         if old_exp.is_some() {
                             staged.push(ClientOutput::CancelTimer {
@@ -2007,7 +2225,7 @@ impl ClientRegistry {
                                 deadline_rev: old_rev,
                             })?;
                         }
-                        if let Some(exp) = new_expire_at {
+                        if let Some(exp) = res_expire {
                             staged.push(ClientOutput::ScheduleTimer {
                                 order_key: key,
                                 deadline_rev: next.deadline_rev,
@@ -2016,13 +2234,18 @@ impl ClientRegistry {
                         }
                     }
                     advance_watermark(&mut next.last_terms_boundary, obs_boundary);
+                    let conv_l = rl.and_then(|p| Price::try_new(p.get(), new_acc_p).ok());
+                    let conv_s = rs.and_then(|p| Price::try_new(p.get(), new_acc_p).ok());
                     staged.push(ClientOutput::TermsConverged {
                         order_key: key,
-                        order_qty: new_qty.as_qty(),
-                        limit_px: new_limit_px,
-                        stop_px: new_stop_px,
-                        expire_at: new_expire_at,
+                        order_qty: Qty::try_new(rq.get(), new_acc_q)?,
+                        limit_px: conv_l,
+                        stop_px: conv_s,
+                        expire_at: res_expire,
                     })?;
+                    if cleared_required_expire || !client_terms_match_ord_type(&next) {
+                        staged.push(ClientOutput::InvalidTermsForOrdType { order_key: key })?;
+                    }
                 }
                 Err(_) => {
                     next.needs_reconciliation = true;
@@ -2150,6 +2373,18 @@ impl ClientRegistry {
                 missing_qty: Qty::try_new(missing.get(), next.acct_qty_scale)?,
             })?;
         }
+        if next.exec_inst.is_all_or_none() && next.closure.is_closed() {
+            let (eff_cum, _) = next.client_effective_quantities();
+            if let Some(oq) = next.order_qty_at_acct_scale() {
+                if eff_cum.get() > 0 && eff_cum < oq {
+                    staged.push(ClientOutput::AllOrNonePartialClosure {
+                        order_key: key,
+                        cum_qty: Qty::try_new(eff_cum.get(), next.acct_qty_scale)?,
+                        order_qty: Qty::try_new(oq.get(), next.acct_qty_scale)?,
+                    })?;
+                }
+            }
+        }
         self.bind_fact_aliases(key, &mut next, cl_ord_id, venue_order_id, &mut staged)?;
         let written = staged.flush_to(out_buf, ClientOutput::arena_bytes)?;
 
@@ -2265,10 +2500,14 @@ impl ClientRegistry {
         cl_ord_id: Option<ClOrdId>,
         venue_order_id: Option<VenueOrderId>,
         obs_boundary: Option<ObsBoundary>,
-        _restatement_reason: ExecRestatementReason,
+        restatement_reason: ExecRestatementReason,
+        triggered: bool,
         new_qty: Option<NonZeroQty>,
         new_limit_px: Option<Price>,
         new_stop_px: Option<Price>,
+        new_display_qty: FieldUpdate<NonZeroQty>,
+        new_min_qty: FieldUpdate<NonZeroQty>,
+        new_price_spec: FieldUpdate<PriceSpec>,
         reported_status: Option<ReportedStatus>,
         _ts: Timestamp,
         out_buf: &mut [Option<ClientOutput>],
@@ -2311,6 +2550,12 @@ impl ClientRegistry {
         }
 
         next.ack = AckState::Acknowledged;
+        let signals_trigger = triggered
+            || restatement_reason == ExecRestatementReason::TriggerActivated
+            || (next.ord_type == OrdType::TrailingStopLimit && new_limit_px.is_some());
+        if signals_trigger && next.ord_type.is_stop_like() {
+            next.is_triggered = true;
+        }
         if let Some(rs) = reported_status {
             if rs.to_ord_status().is_none() {
                 staged.push(ClientOutput::UnsupportedStatus {
@@ -2320,11 +2565,22 @@ impl ClientRegistry {
             }
         }
 
-        let has_term_updates = new_qty.is_some() || new_limit_px.is_some() || new_stop_px.is_some();
+        let has_term_updates = new_qty.is_some()
+            || new_limit_px.is_some()
+            || new_stop_px.is_some()
+            || !new_display_qty.is_keep()
+            || !new_min_qty.is_keep()
+            || !new_price_spec.is_keep();
         if has_term_updates && terms_wm == WatermarkOrder::ApplyFull {
-            let new_acc_q = new_qty.map_or(next.accepted_qty_scale, |q| {
+            let mut new_acc_q = new_qty.map_or(next.accepted_qty_scale, |q| {
                 next.accepted_qty_scale.max(q.scale())
             });
+            if let FieldUpdate::Set(dq) = new_display_qty {
+                new_acc_q = new_acc_q.max(dq.scale());
+            }
+            if let FieldUpdate::Set(mq) = new_min_qty {
+                new_acc_q = new_acc_q.max(mq.scale());
+            }
             let mut new_acc_p = next.accepted_price_scale;
             if let Some(lp) = new_limit_px {
                 new_acc_p = new_acc_p.max(lp.scale());
@@ -2335,31 +2591,56 @@ impl ClientRegistry {
             let q_delta = new_acc_q - next.accepted_qty_scale;
             let p_delta = new_acc_p - next.accepted_price_scale;
 
-            let widen_res =
-                (|| -> Result<(RawQty, Option<RawPrice>, Option<RawPrice>), MathError> {
-                    let oq = match new_qty {
-                        Some(q) => q.widen_to(new_acc_q)?,
-                        None => next.order_qty.checked_widen(q_delta)?,
-                    };
-                    let lp = match new_limit_px {
-                        Some(p) => Some(p.widen_to(new_acc_p)?),
-                        None => match next.limit_px {
-                            Some(old) => Some(old.checked_widen(p_delta)?),
-                            None => None,
-                        },
-                    };
-                    let sp = match new_stop_px {
-                        Some(p) => Some(p.widen_to(new_acc_p)?),
-                        None => match next.stop_px {
-                            Some(old) => Some(old.checked_widen(p_delta)?),
-                            None => None,
-                        },
-                    };
-                    Ok((oq, lp, sp))
-                })();
+            #[allow(clippy::type_complexity)]
+            let widen_res = (|| -> Result<
+                (
+                    RawQty,
+                    Option<RawPrice>,
+                    Option<RawPrice>,
+                    Option<RawQty>,
+                    Option<RawQty>,
+                ),
+                MathError,
+            > {
+                let oq = match new_qty {
+                    Some(q) => q.widen_to(new_acc_q)?,
+                    None => next.order_qty.checked_widen(q_delta)?,
+                };
+                let lp = match new_limit_px {
+                    Some(p) => Some(p.widen_to(new_acc_p)?),
+                    None => match next.limit_px {
+                        Some(old) => Some(old.checked_widen(p_delta)?),
+                        None => None,
+                    },
+                };
+                let sp = match new_stop_px {
+                    Some(p) => Some(p.widen_to(new_acc_p)?),
+                    None => match next.stop_px {
+                        Some(old) => Some(old.checked_widen(p_delta)?),
+                        None => None,
+                    },
+                };
+                let dq = match new_display_qty {
+                    FieldUpdate::Keep => match next.display_qty {
+                        Some(old) => Some(old.checked_widen(q_delta)?),
+                        None => None,
+                    },
+                    FieldUpdate::Set(q) => Some(q.widen_to(new_acc_q)?),
+                    FieldUpdate::Clear => None,
+                };
+                let mq = match new_min_qty {
+                    FieldUpdate::Keep => match next.min_qty {
+                        Some(old) => Some(old.checked_widen(q_delta)?),
+                        None => None,
+                    },
+                    FieldUpdate::Set(q) => Some(q.widen_to(new_acc_q)?),
+                    FieldUpdate::Clear => None,
+                };
+                Ok((oq, lp, sp, dq, mq))
+            })();
 
             match widen_res {
-                Ok((oq, lp, sp)) => {
+                Ok((oq, lp, sp, dq, mq)) => {
                     next.accepted_qty_scale = new_acc_q;
                     next.accepted_price_scale = new_acc_p;
                     next.order_qty = oq;
@@ -2368,6 +2649,13 @@ impl ClientRegistry {
                     }
                     next.limit_px = lp;
                     next.stop_px = sp;
+                    next.display_qty = dq;
+                    next.min_qty = mq;
+                    next.price_spec = match new_price_spec {
+                        FieldUpdate::Keep => next.price_spec,
+                        FieldUpdate::Set(s) => s,
+                        FieldUpdate::Clear => PriceSpec::None,
+                    };
                     advance_watermark(&mut next.last_terms_boundary, obs_boundary);
                     staged.push(ClientOutput::TermsConverged {
                         order_key: key,
@@ -2382,6 +2670,9 @@ impl ClientRegistry {
                         },
                         expire_at: next.expire_at,
                     })?;
+                    if !client_terms_match_ord_type(&next) {
+                        staged.push(ClientOutput::InvalidTermsForOrdType { order_key: key })?;
+                    }
                 }
                 Err(_) => {
                     next.needs_reconciliation = true;
@@ -2583,14 +2874,14 @@ impl ClientRegistry {
             exec_id,
             exec_ref_id,
         })?;
-        if let Some(rs) = reported_status {
-            if rs.to_ord_status().is_none() {
-                staged.push(ClientOutput::UnsupportedStatus {
-                    order_key: key,
-                    fix_byte: rs.fix_byte(),
-                })?;
-            }
-        }
+        apply_correction_reported_status(
+            key,
+            &mut next,
+            wm,
+            reported_status,
+            reported_leaves,
+            &mut staged,
+        )?;
         self.bind_fact_aliases(key, &mut next, cl_ord_id, venue_order_id, &mut staged)?;
         let written = staged.flush_to(out_buf, ClientOutput::arena_bytes)?;
 
@@ -2874,14 +3165,14 @@ impl ClientRegistry {
             new_qty: new_qty.as_qty(),
             new_px,
         })?;
-        if let Some(rs) = reported_status {
-            if rs.to_ord_status().is_none() {
-                staged.push(ClientOutput::UnsupportedStatus {
-                    order_key: key,
-                    fix_byte: rs.fix_byte(),
-                })?;
-            }
-        }
+        apply_correction_reported_status(
+            key,
+            &mut next,
+            wm,
+            reported_status,
+            reported_leaves,
+            &mut staged,
+        )?;
         self.bind_fact_aliases(key, &mut next, cl_ord_id, venue_order_id, &mut staged)?;
         let written = staged.flush_to(out_buf, ClientOutput::arena_bytes)?;
 
@@ -3081,7 +3372,8 @@ impl ClientRegistry {
                 && !snapshot.closure.is_closed();
             let ack_rollback =
                 next.ack == AckState::Acknowledged && snapshot.ack == AckState::Unacknowledged;
-            if qty_rollback || closure_rollback || ack_rollback {
+            let triggered_rollback = next.is_triggered && !snapshot.is_triggered;
+            if qty_rollback || closure_rollback || ack_rollback || triggered_rollback {
                 return self.emit_uncertain(
                     key,
                     UncertainReason::UnorderedSnapshotRollback,
@@ -3158,8 +3450,38 @@ impl ClientRegistry {
             }
         }
 
-        // Converge terms.
-        let new_acc_q = next.accepted_qty_scale.max(snapshot.order_qty.scale());
+        // Converge terms & modifiers.
+        if next.ord_type.is_stop_like() {
+            next.is_triggered = snapshot.is_triggered;
+        }
+        let mut invalid_terms_emitted = false;
+        if snapshot.exec_inst.has_unknown_bits() {
+            staged.push(ClientOutput::UnknownExecInst {
+                order_key: key,
+                raw_bits: snapshot.exec_inst.bits(),
+            })?;
+        }
+        // `exec_inst` is immutable for the order's life; preserve the stored flags
+        // and surface `InvalidTermsForOrdType` if a snapshot reports conflicting known bits.
+        let snap_known_exec_inst = snapshot.exec_inst.bits() & ExecInstFlags::KNOWN_MASK;
+        let cur_known_exec_inst = next.exec_inst.bits() & ExecInstFlags::KNOWN_MASK;
+        if snap_known_exec_inst != 0 && snap_known_exec_inst != cur_known_exec_inst {
+            staged.push(ClientOutput::InvalidTermsForOrdType { order_key: key })?;
+            invalid_terms_emitted = true;
+        }
+        // Likewise, a snapshot with `PriceSpec::None` preserves an existing trailing/peg spec
+        // when the broker status query omits it.
+        if snapshot.price_spec != PriceSpec::None {
+            next.price_spec = snapshot.price_spec;
+        }
+
+        let mut new_acc_q = next.accepted_qty_scale.max(snapshot.order_qty.scale());
+        if let Some(dq) = snapshot.display_qty {
+            new_acc_q = new_acc_q.max(dq.scale());
+        }
+        if let Some(mq) = snapshot.min_qty {
+            new_acc_q = new_acc_q.max(mq.scale());
+        }
         let mut new_acc_p = next.accepted_price_scale;
         if let Some(lp) = snapshot.limit_px {
             new_acc_p = new_acc_p.max(lp.scale());
@@ -3167,17 +3489,30 @@ impl ClientRegistry {
         if let Some(sp) = snapshot.stop_px {
             new_acc_p = new_acc_p.max(sp.scale());
         }
-        if let (Ok(oq), Ok(lp), Ok(sp)) = (
+        if let (Ok(oq), Ok(lp), Ok(sp), Ok(dq), Ok(mq)) = (
             snapshot.order_qty.widen_to(new_acc_q),
             snapshot.limit_px.map(|p| p.widen_to(new_acc_p)).transpose(),
             snapshot.stop_px.map(|p| p.widen_to(new_acc_p)).transpose(),
+            snapshot
+                .display_qty
+                .map(|q| q.widen_to(new_acc_q))
+                .transpose(),
+            snapshot.min_qty.map(|q| q.widen_to(new_acc_q)).transpose(),
         ) {
             next.accepted_qty_scale = new_acc_q;
             next.accepted_price_scale = new_acc_p;
             next.order_qty = oq;
             next.limit_px = lp;
             next.stop_px = sp;
-            next.expire_at = snapshot.expire_at;
+            next.display_qty = dq;
+            next.min_qty = mq;
+            // Preserve `expire_at` on `Day`/`Gtd` orders when the broker status snapshot omits it.
+            if snapshot.expire_at.is_some() || !next.tif.requires_expire_at() {
+                next.expire_at = snapshot.expire_at;
+            }
+        }
+        if !invalid_terms_emitted && !client_terms_match_ord_type(&next) {
+            staged.push(ClientOutput::InvalidTermsForOrdType { order_key: key })?;
         }
 
         // Compute once-only LevelAdjusted delta.
@@ -3203,6 +3538,23 @@ impl ClientRegistry {
             .leaves_qty
             .and_then(|rl| rl.widen_to(next.acct_qty_scale).ok());
         next.reported_avg_px = snapshot.avg_px;
+
+        if next.exec_inst.is_all_or_none() && next.closure.is_closed() {
+            let (eff_cum, _) = next.client_effective_quantities();
+            let oq_acct = next.order_qty_at_acct_scale();
+            if eff_cum.get() > 0 && oq_acct.is_some_and(|oq| eff_cum < oq) {
+                if let (Ok(cq), Ok(oq)) = (
+                    Qty::try_new(eff_cum.get(), next.acct_qty_scale),
+                    Qty::try_new(next.order_qty.get(), next.accepted_qty_scale),
+                ) {
+                    staged.push(ClientOutput::AllOrNonePartialClosure {
+                        order_key: key,
+                        cum_qty: cq,
+                        order_qty: oq,
+                    })?;
+                }
+            }
+        }
 
         // Anchor cutover / unbounded_anchor & latch history_incomplete.
         if let Some(b) = snapshot.obs_boundary {
@@ -3300,17 +3652,23 @@ impl ClientRegistry {
                 "adopt_order day/gtd requires expire_at",
             ));
         }
-        validate_ord_type_prices(snapshot.ord_type, snapshot.limit_px, snapshot.stop_px)?;
 
         let p_scale = snapshot
             .limit_px
             .map_or(0, Price::scale)
             .max(snapshot.stop_px.map_or(0, Price::scale));
-        let q_scale = snapshot.order_qty.scale().max(snapshot.cum_qty.scale());
+        let q_scale = snapshot
+            .order_qty
+            .scale()
+            .max(snapshot.cum_qty.scale())
+            .max(snapshot.display_qty.map_or(0, NonZeroQty::scale))
+            .max(snapshot.min_qty.map_or(0, NonZeroQty::scale));
         let raw_qty = snapshot.order_qty.widen_to(q_scale)?;
         let raw_cum = snapshot.cum_qty.widen_to(q_scale)?;
         let raw_limit = snapshot.limit_px.map(|p| p.widen_to(p_scale)).transpose()?;
         let raw_stop = snapshot.stop_px.map(|p| p.widen_to(p_scale)).transpose()?;
+        let raw_display = snapshot.display_qty.and_then(|q| q.widen_to(q_scale).ok());
+        let raw_min = snapshot.min_qty.and_then(|q| q.widen_to(q_scale).ok());
         let raw_leaves = snapshot.leaves_qty.and_then(|rl| rl.widen_to(q_scale).ok());
 
         if let Some(cl) = cl_ord_id {
@@ -3343,7 +3701,27 @@ impl ClientRegistry {
         }
 
         let needs_timer = !snapshot.closure.is_closed() && snapshot.expire_at.is_some();
-        let req_outputs = if needs_timer { 2 } else { 1 };
+        let has_unknown_exec_inst = snapshot.exec_inst.has_unknown_bits();
+        let has_invalid_terms = validate_order_terms(
+            snapshot.ord_type,
+            snapshot.tif,
+            snapshot.is_triggered && snapshot.ord_type.is_stop_like(),
+            ExecInstFlags::from_bits(snapshot.exec_inst.bits() & ExecInstFlags::KNOWN_MASK),
+            raw_qty,
+            raw_limit,
+            raw_stop,
+            raw_display,
+            raw_min,
+            snapshot.price_spec,
+            snapshot.expire_at,
+            p_scale,
+            true,
+        )
+        .is_err();
+        let req_outputs = 1
+            + usize::from(needs_timer)
+            + usize::from(has_unknown_exec_inst)
+            + usize::from(has_invalid_terms);
         if out_buf.len() < req_outputs {
             return Err(StorageError::BufferTooSmall {
                 outputs_required: req_outputs,
@@ -3379,7 +3757,12 @@ impl ClientRegistry {
             stop_px: raw_stop,
             expire_at: snapshot.expire_at,
             deadline_rev: DeadlineRev::INITIAL,
-            is_triggered: false,
+            is_triggered: snapshot.is_triggered && snapshot.ord_type.is_stop_like(),
+            exec_inst: snapshot.exec_inst,
+            display_qty: raw_display,
+            min_qty: raw_min,
+            price_spec: snapshot.price_spec,
+            last_restate_rev: 0,
             acct_price_scale: p_scale,
             acct_qty_scale: q_scale,
             cum_executed: RawQty::ZERO,
@@ -3415,6 +3798,15 @@ impl ClientRegistry {
 
         let mut staged = StagedOutputs::new();
         staged.push(ClientOutput::OrderAdopted { order_key: key })?;
+        if has_unknown_exec_inst {
+            staged.push(ClientOutput::UnknownExecInst {
+                order_key: key,
+                raw_bits: snapshot.exec_inst.bits(),
+            })?;
+        }
+        if has_invalid_terms {
+            staged.push(ClientOutput::InvalidTermsForOrdType { order_key: key })?;
+        }
         if needs_timer {
             if let Some(exp) = snapshot.expire_at {
                 staged.push(ClientOutput::ScheduleTimer {
@@ -3551,48 +3943,83 @@ impl ClientRegistry {
     }
 }
 
+fn apply_correction_reported_status(
+    key: OrderKey,
+    next: &mut OrderState,
+    wm: WatermarkOrder,
+    reported_status: Option<ReportedStatus>,
+    reported_leaves: Option<Qty>,
+    staged: &mut StagedOutputs<ClientOutput>,
+) -> Result<(), OrdstateError> {
+    let Some(rs) = reported_status else {
+        return Ok(());
+    };
+    match rs.to_ord_status() {
+        None => {
+            staged.push(ClientOutput::UnsupportedStatus {
+                order_key: key,
+                fix_byte: rs.fix_byte(),
+            })?;
+        }
+        Some(OrdStatus::Canceled | OrdStatus::Expired | OrdStatus::Rejected)
+            if wm != WatermarkOrder::Stale && !next.closure.is_closed() =>
+        {
+            let new_closure = match rs.to_ord_status() {
+                Some(OrdStatus::Canceled) => ClosureState::Canceled,
+                Some(OrdStatus::Expired) => ClosureState::Expired,
+                _ => ClosureState::Rejected,
+            };
+            next.closure = new_closure;
+            next.closure_source = Some(ClosureSource::VenueFact);
+            if next.expire_at.is_some() {
+                staged.push(ClientOutput::CancelTimer {
+                    order_key: key,
+                    deadline_rev: next.deadline_rev,
+                })?;
+            }
+            staged.push(ClientOutput::OrderClosed {
+                order_key: key,
+                closure: new_closure,
+                closure_source: ClosureSource::VenueFact,
+            })?;
+        }
+        Some(OrdStatus::New | OrdStatus::PartiallyFilled)
+            if wm == WatermarkOrder::ApplyFull
+                && next.closure.is_closed()
+                && reported_leaves.is_some_and(|rl| rl.mantissa() > 0) =>
+        {
+            next.closure = ClosureState::Open;
+            next.closure_source = None;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+#[inline]
+fn client_terms_match_ord_type(order: &OrderState) -> bool {
+    validate_order_terms(
+        order.ord_type,
+        order.tif,
+        order.is_triggered,
+        ExecInstFlags::from_bits(order.exec_inst.bits() & ExecInstFlags::KNOWN_MASK),
+        order.order_qty,
+        order.limit_px,
+        order.stop_px,
+        order.display_qty,
+        order.min_qty,
+        order.price_spec,
+        order.expire_at,
+        order.accepted_price_scale,
+        true,
+    )
+    .is_ok()
+}
+
 #[inline]
 fn is_pre_cutover(cutover: Option<ObsBoundary>, obs: Option<ObsBoundary>) -> bool {
     match (cutover, obs) {
         (Some(c), Some(b)) => matches!(b.cmp_in_epoch(c), Some(Ordering::Less | Ordering::Equal)),
         _ => false,
     }
-}
-
-fn validate_ord_type_prices(
-    ord_type: OrdType,
-    limit_px: Option<Price>,
-    stop_px: Option<Price>,
-) -> Result<(), OrdstateError> {
-    match ord_type {
-        OrdType::Market => {
-            if limit_px.is_some() || stop_px.is_some() {
-                return Err(OrdstateError::validation(
-                    "market order forbids limit_px/stop_px",
-                ));
-            }
-        }
-        OrdType::Limit => {
-            if limit_px.is_none() || stop_px.is_some() {
-                return Err(OrdstateError::validation(
-                    "limit order requires limit_px and no stop_px",
-                ));
-            }
-        }
-        OrdType::Stop => {
-            if limit_px.is_some() || stop_px.is_none() {
-                return Err(OrdstateError::validation(
-                    "stop order requires stop_px and no limit_px",
-                ));
-            }
-        }
-        OrdType::StopLimit => {
-            if limit_px.is_none() || stop_px.is_none() {
-                return Err(OrdstateError::validation(
-                    "stop-limit order requires both limit_px and stop_px",
-                ));
-            }
-        }
-    }
-    Ok(())
 }

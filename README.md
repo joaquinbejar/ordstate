@@ -15,14 +15,14 @@ A deterministic, zero-allocation, embeddable order state machine written in Rust
 ## Key Features
 
 - **Dual-Perspective Order State Machines**:
-  - **`VenueRegistry`** (authoritative): 17 typed inputs covering two-phase new-order staging, fills, trade busts and corrections, pending cancel/replace chains, cancel/replace rejections, expirations, stops, and quiesced snapshot export/import.
-  - **`ClientRegistry`** (convergent): 20 typed inputs handling local submission, out-of-order execution reports, cancel/replace races, unsolicited restatements, broker snapshots, observation-boundary watermarks, freshness barriers, and explicit reconciliation triggers.
+  - **`VenueRegistry`** (authoritative): 18 typed inputs covering two-phase new-order staging, fills, trade busts and corrections, pending cancel/replace chains with deferred tri-state `FieldUpdate` resolution, trailing-stop restatements (`EngineRestate`), cancel/replace rejections, expirations, stops, and quiesced snapshot export/import.
+  - **`ClientRegistry`** (convergent): 20 typed inputs handling local submission, out-of-order execution reports, cancel/replace races, unsolicited restatements (including trigger visibility), broker snapshots, observation-boundary watermarks, freshness barriers, and explicit reconciliation triggers.
 - **Orthogonal Product State**: Models acknowledgement (`AckState`), non-fill closure (`ClosureState`), pending cancel/replace slots, cumulative execution ledgers, and retired `ClOrdId` / `VenueOrderId` alias chains as independent axes—eliminating ad-hoc boolean flags and invalid state combinations.
-- **Zero-Allocation Hot Path**: All slabs, open-addressing hash tables, alias indices, execution ledgers, and seen-report caches are pre-allocated once at registry creation (`try_new`). Every `apply(...)` call executes with **0 heap allocations** (verified across all 37 inputs by an automated allocation-counting test suite).
+- **Zero-Allocation Hot Path**: All slabs, open-addressing hash tables, alias indices, execution ledgers, and seen-report caches are pre-allocated once at registry creation (`try_new`). Every `apply(...)` call executes with **0 heap allocations** (verified across all 38 inputs by an automated allocation-counting test suite).
 - **Exact Fixed-Point Financial Arithmetic**: Pure integer fixed-point quantities (`Qty`, `NonZeroQty`, `i64` with explicit scale `0..=12`), prices (`Price`), and `i128` accumulated notional (`RawNotional`) with checked arithmetic—zero floating-point rounding and zero silent saturation.
-- **Pure & Deterministic Core**: `ordstate-core` enforces `#![forbid(unsafe_code)]` and `#![deny(missing_docs)]`, performs no I/O, holds no global mutable state, reads no wall clocks, and ships a canonical input-log replay codec with a deterministic SHA-256 `config_digest`.
-- **Polyglot Native ABI (`v0.1`)**: `ordstate-ffi` exports 64 `extern "C"` symbols with an auto-generated C11 header (`ordstate.h`), a zero-overhead C++20 RAII wrapper (`ordstate.hpp`), Go `cgo` integration, and Java 22 Panama Foreign Function & Memory (FFM) support.
-- **Machine-Checked Specifications**: Exhaustive transition tables (`docs/transitions.md`, 669 generated transitions), 554 C11 `_Static_assert` layout canaries across 52 structs and 448 fields, Miri verification, AddressSanitizer/UBSan test suites, and 5 `cargo-fuzz` targets.
+- **Pure & Deterministic Core**: `ordstate-core` enforces `#![forbid(unsafe_code)]` and `#![deny(missing_docs)]`, performs no I/O, holds no global mutable state, reads no wall clocks, and ships a canonical input-log replay codec (`REPLAY_SCHEMA_VERSION = 1`) with a deterministic SHA-256 `config_digest`.
+- **Polyglot Native ABI (`v0.2`)**: `ordstate-ffi` exports 65 `extern "C"` symbols with an auto-generated C11 header (`ordstate.h`), a zero-overhead C++20 RAII wrapper (`ordstate.hpp`), Go `cgo` integration, and Java 22 Panama Foreign Function & Memory (FFM) support.
+- **Machine-Checked Specifications**: Exhaustive transition tables (`docs/transitions.md`, 701 generated transitions), C11 `_Static_assert` layout canaries across all 60 concrete ABI structs (plus 2 opaque handles), Miri verification, AddressSanitizer/UBSan test suites, and 5 `cargo-fuzz` targets.
 
 ## Design Goals
 
@@ -51,18 +51,21 @@ A deterministic, zero-allocation, embeddable order state machine written in Rust
 
 ## Supported Orders
 
-An order in v1 is one combination of four independent choices: **4 order types × 5 times in force = 20 combinations**, on either side (`Buy` / `Sell`), for either a single instrument or a package combo (vertical spreads, iron condors, combo bags modeled as one order with signed or zero net price).
+An order in v0.2 combines **7 order types × 7 times in force** with orthogonal execution modifiers (`POST_ONLY`, `ALL_OR_NONE`, iceberg `display_qty`, `min_qty`) and trailing/pegged `PriceSpec` terms, on either side (`Buy` / `Sell`), for either a single instrument or a package combo (vertical spreads, iron condors, combo bags modeled as one order with signed or zero net price).
 
-![Supported Orders in ordstate v1](docs/images/order-types-and-states-1.png)
+![Supported Orders in ordstate](docs/images/order-types-and-states-1.png)
 
 ### Order Types (`OrdType`)
 
-| Order Type | `limit_px` | `stop_px` | Behavior |
-|------------|------------|-----------|----------|
-| `Market` | Must be absent | Must be absent | Executes at market without a limit price. |
-| `Limit` | Required | Must be absent | Rests or executes at `limit_px` or better. |
-| `Stop` | Must be absent | Required | Fills are refused until the venue engine triggers the stop (`EngineTriggerStop`). |
-| `StopLimit` | Required | Required | Same trigger guard; `stop_px` cannot be replaced after the stop has triggered. |
+| Order Type | `limit_px` | `stop_px` | `price_spec` | Behavior |
+|------------|------------|-----------|--------------|----------|
+| `Market` | Must be absent | Must be absent | `None` | Executes at market without a limit price. |
+| `Limit` | Required | Must be absent | `None` | Rests or executes at `limit_px` or better. |
+| `Stop` | Must be absent | Required | `None` | Fills are refused until the venue engine triggers the stop (`EngineTriggerStop`). |
+| `StopLimit` | Required | Required | `None` | Same trigger guard; `stop_px` cannot be replaced after the stop has triggered. |
+| `TrailingStop` | Must be absent | Engine-owned | `Trail` (no `limit_offset`) | Engine updates `stop_px` via `EngineRestate` (monotonic `restate_rev`) and locks it at `EngineTriggerStop`. |
+| `TrailingStopLimit` | Absent until trigger | Engine-owned | `Trail` (with `limit_offset`) | Engine supplies `activated_limit_px` at `EngineTriggerStop`, emitting `Restated(TriggerActivated)` for client convergence. |
+| `Pegged` | Optional (cap/floor) | Must be absent | `Peg` (`Primary`/`Market`/`Midpoint`/`Last` + optional offset) | Effective peg price is computed by the matching engine; `limit_px` acts as an optional price cap/floor. |
 
 ### Time in Force (`TimeInForce`)
 
@@ -73,6 +76,14 @@ An order in v1 is one combination of four independent choices: **4 order types �
 | `Gtd` | Required | Timer (`VenueTimer`), then the venue engine confirms expiry (`EngineExpire`). |
 | `Ioc` | Optional | The matching engine: must cancel any unfilled remainder immediately. |
 | `Fok` | Optional | All-or-nothing: the library refuses to cancel or expire a partially filled `Fok` order. |
+| `AtTheOpen` (`OPG`) | Optional (effective expiry only) | Opening auction cross / venue expiry. |
+| `AtTheClose` (`CLO`) | Optional (effective expiry only) | Closing auction cross / venue expiry. |
+
+### Execution Modifiers
+
+- `ExecInstFlags::POST_ONLY` (bit 0): Permitted on `Limit` and `Pegged` with `Day`/`Gtc`/`Gtd`; validated and echoed for matching-engine enforcement.
+- `ExecInstFlags::ALL_OR_NONE` (bit 1): Incompatible with `Ioc`, `Fok`, and `display_qty`; enforces the same partial-closure guard as `Fok` on `VenueRegistry` (while allowing multi-print atomic fills) and emits `AllOrNonePartialClosure` on `ClientRegistry`.
+- `display_qty` (`MaxFloor`, `<= order_qty`) and `min_qty` (`MinQty`, `<= order_qty`): Validated, stored, replaceable via tri-state `FieldUpdate::{Keep, Set, Clear}`, and echoed on event terms.
 
 Also fixed in v1: order quantity is strictly positive (`NonZeroQty`), and at most **one** cancel request and **one** replace request may be in flight per order at a time.
 
@@ -130,7 +141,7 @@ All prices and quantities use signed 64-bit integer mantissas (`i64`) with expli
 | 8 | `closure == Open && ack == Acknowledged` | `New` (`'0'`) |
 | 9 | `closure == Open && ack == Unacknowledged` | `PendingNew` (`'A'`) |
 
-Transition dispatch operates strictly on the underlying product state, never on projected `OrdStatus`. See [docs/fix-deviations.md](docs/fix-deviations.md) for the verified FIX 4.4 Appendix D precedence rules and intentional refinements.
+Transition dispatch operates strictly on the underlying product state, never on projected `OrdStatus`. See [docs/fix-deviations.md](docs/fix-deviations.md) for the FIX 4.4 Appendix D precedence rules as mapped in `ordstate` and intentional refinements.
 
 ### Perspective Invariants
 
@@ -198,7 +209,7 @@ Key reading notes:
 ordstate-cpp (header-only C++20 RAII wrapper; zero business logic)
       │
       ▼  #include "ordstate.h"
-ordstate-ffi (cdylib + staticlib; ONLY crate with unsafe; 64 C11 symbols)
+ordstate-ffi (cdylib + staticlib; ONLY crate with unsafe; 65 C11 symbols)
       │
       ▼  Rust crate dependency
 ordstate-core (pure Rust; #![forbid(unsafe_code)]; no I/O, clocks, threads, async)
@@ -211,12 +222,12 @@ ordstate/
 │   │   ├── types/          # Fixed-point Qty/Price, IDs, enums, config, outcomes, timestamps
 │   │   ├── state/          # Orthogonal OrderState, invariants, execution ledger
 │   │   ├── storage/        # Generational Slab and keyed open-addressing AliasIndex
-│   │   ├── venue/          # VenueRegistry, 17 VenueInput variants, VenueOutput
+│   │   ├── venue/          # VenueRegistry, 18 VenueInput variants, VenueOutput
 │   │   ├── client/         # ClientRegistry, 20 ClientInput variants, watermark reconciler
 │   │   └── replay/         # Canonical binary input codec + SHA-256 config_digest
 │   ├── benches/            # Criterion latency benchmarks + p50/p99 percentile suite
 │   └── tests/              # Transition tables, property tests, trace replay harness
-├── ordstate-ffi/           # C11 FFI crate (64 exported symbols, panic-safe boundary)
+├── ordstate-ffi/           # C11 FFI crate (65 exported symbols, panic-safe boundary)
 │   ├── include/ordstate.h  # cbindgen-generated C11 header
 │   └── tests/              # C11 (ASan/UBSan + layout canaries), Go (cgo -race), Java 22 (FFM), zero-alloc
 ├── ordstate-cpp/           # Header-only C++20 RAII wrapper (include/ordstate.hpp)
@@ -236,12 +247,12 @@ You can build a minimal single-perspective core by disabling default features:
 
 ```toml
 [dependencies]
-ordstate-core = { version = "0.1", default-features = false, features = ["client"] }
+ordstate-core = { version = "0.2", default-features = false, features = ["client"] }
 ```
 
 ## Status
 
-`ordstate` is currently at **`v0.1.0`** (**ABI `0.1`**, pre-1.0). All local verification gates—unit/property suites, zero-allocation coverage across all 37 inputs, generated transition tables, C11/C++20 ASan+UBSan tests, Miri FFI tests, Go `cgo -race` tests, MSRV 1.85.0, feature-matrix builds, and fuzz target compilation—pass. ABI `1.0` will be frozen after production trace validation and multi-consumer soak verification.
+`ordstate` is currently at **`v0.2.0`** (**ABI `0.2`**, pre-1.0). All verification gates—unit/property suites, zero-allocation coverage across all 38 inputs, generated transition tables (701 transitions), C11/C++20 ASan+UBSan tests, Miri FFI tests, Go `cgo -race` tests, Java 22 Panama FFM tests, Windows LLP64 layout canaries, MSRV 1.85.0, feature-matrix builds, and fuzz target compilation—pass. ABI `1.0` will be frozen after production trace validation and multi-consumer soak verification.
 
 ## Quick Start
 
@@ -251,7 +262,7 @@ Add `ordstate-core` to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-ordstate-core = "0.1"
+ordstate-core = "0.2"
 ```
 
 #### Venue Perspective (`VenueRegistry`)
@@ -402,12 +413,12 @@ Representative single-threaded latencies measured on Apple Silicon (release prof
 
 ### Memory & Allocation Guarantees
 
-- **Zero Hot-Path Heap Allocations**: Verified by [`ordstate-ffi/tests/zero_alloc.rs`](ordstate-ffi/tests/zero_alloc.rs) using a custom `#[global_allocator]` counting wrapper across all **37 inputs** (17 venue + 20 client).
+- **Zero Hot-Path Heap Allocations**: Verified by [`ordstate-ffi/tests/zero_alloc.rs`](ordstate-ffi/tests/zero_alloc.rs) using a custom `#[global_allocator]` counting wrapper across all **38 inputs** (18 venue + 20 client).
 - **Predictable O(1) Storage**: Generational `Slab` + keyed open-addressing `AliasIndex` + fixed-capacity `LedgerPool` eliminate pointer chasing and dynamic resizing during trading hours.
 
 ## Documentation & Specifications
 
-- [**Transition Tables (`docs/transitions.md`)**](docs/transitions.md) — Machine-generated reference of all 669 venue and client state transitions, verified on every CI run via `make transitions-check`.
+- [**Transition Tables (`docs/transitions.md`)**](docs/transitions.md) — Machine-generated reference of all 701 venue and client state transitions, verified on every CI run via `make transitions-check`.
 - [**C11 ABI Specification (`docs/abi.md`)**](docs/abi.md) — Memory ownership, error codes, thread-safety contract, struct layout stability, and symbol inventory for `ordstate-ffi`.
 - [**FIX 4.4 Deviations (`docs/fix-deviations.md`)**](docs/fix-deviations.md) — Explicit catalog of intentional refinements over FIX 4.4 Appendix D.
 

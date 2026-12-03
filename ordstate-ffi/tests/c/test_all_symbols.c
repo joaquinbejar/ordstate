@@ -1,4 +1,4 @@
-/* Full 64-symbol C11 coverage test for `ordstate-ffi`. */
+/* Full 65-symbol C11 coverage test for `ordstate-ffi`. */
 #include <assert.h>
 #include <stdint.h>
 #include <string.h>
@@ -62,7 +62,7 @@ static ordstate_obs_boundary_t ob(uint64_t epoch, uint64_t seq) {
 
 static void test_common_symbols(void) {
     assert(ordstate_abi_version_major() == 0u);
-    assert(ordstate_abi_version_minor() == 1u);
+    assert(ordstate_abi_version_minor() == 2u);
     assert(ordstate_abi_capabilities() == 0u);
 }
 
@@ -165,12 +165,10 @@ static void test_all_venue_symbols(void) {
     crpl.new_qty.mantissa = 120;
     crpl.new_limit_px.mantissa = 10100;
     crpl.new_limit_px.scale = 2;
-    crpl.new_limit_px.is_some = 1;
-    crpl.new_stop_px.mantissa = 9900;
-    crpl.new_stop_px.scale = 2;
-    crpl.new_stop_px.is_some = 1;
-    crpl.has_new_expire_at = 1;
-    crpl.new_expire_at = 6000;
+    crpl.new_limit_px.mode = ORDSTATE_FIELD_UPDATE_SET;
+    crpl.new_stop_px.mode = ORDSTATE_FIELD_UPDATE_KEEP;
+    crpl.new_expire_at.value = 6000;
+    crpl.new_expire_at.mode = ORDSTATE_FIELD_UPDATE_SET;
     crpl.ts = 300;
     assert(ordstate_venue_on_client_replace(v, &crpl, OUT_ARGS) == ORDSTATE_STATUS_OK);
 
@@ -332,6 +330,44 @@ static void test_all_venue_symbols(void) {
     vimp.ts = 8020;
     assert(ordstate_venue_import_order(v, &vimp, OUT_ARGS) == ORDSTATE_STATUS_OK);
 
+    /* 12. EngineRestate (65th symbol) on TrailingStop */
+    ordstate_venue_client_new_t tnew;
+    memset(&tnew, 0, sizeof(tnew));
+    tnew.struct_size = (uint32_t)sizeof(tnew);
+    tnew.cl_ord_id = cbytes("VC_TR1");
+    tnew.report_exec_id = cbytes("VR_TR1");
+    tnew.instrument_id = cbytes("NVDA");
+    tnew.side = 1;
+    tnew.ord_type = 4; /* TrailingStop */
+    tnew.tif = 1;      /* Gtc */
+    tnew.term_price_scale = 2;
+    tnew.term_qty_scale = 0;
+    tnew.qty.mantissa = 25;
+    tnew.price_spec.kind = ORDSTATE_PRICE_SPEC_TRAIL;
+    tnew.price_spec.trail_offset_kind = ORDSTATE_TRAIL_OFFSET_BPS;
+    tnew.price_spec.trail_bps = 100;
+    tnew.ts = 950;
+    assert(ordstate_venue_on_client_new(v, &tnew, OUT_ARGS) == ORDSTATE_STATUS_OK);
+    uint64_t k_tr = outcome.order_key;
+
+    anew.key = k_tr;
+    anew.exec_id = cbytes("VE_TR_ACK");
+    anew.venue_order_id = cbytes("VV_TR1");
+    anew.ts = 960;
+    assert(ordstate_venue_on_engine_accept_new(v, &anew, OUT_ARGS) == ORDSTATE_STATUS_OK);
+
+    ordstate_venue_restate_t vrst;
+    memset(&vrst, 0, sizeof(vrst));
+    vrst.struct_size = (uint32_t)sizeof(vrst);
+    vrst.key = k_tr;
+    vrst.exec_id = cbytes("VE_TR_RS1");
+    vrst.reason = 4; /* BrokerOption */
+    vrst.restate_rev = 1;
+    vrst.new_stop_px.mantissa = 12000;
+    vrst.new_stop_px.scale = 2;
+    vrst.ts = 970;
+    assert(ordstate_venue_on_engine_restate(v, &vrst, OUT_ARGS) == ORDSTATE_STATUS_OK);
+
     ordstate_venue_free(v);
     ordstate_venue_free(v_replay);
 }
@@ -399,9 +435,9 @@ static void test_all_client_symbols(void) {
     srpl.new_qty.mantissa = 120;
     srpl.new_limit_px.mantissa = 10100;
     srpl.new_limit_px.scale = 2;
-    srpl.new_limit_px.is_some = 1;
-    srpl.has_new_expire_at = 1;
-    srpl.new_expire_at = 6000;
+    srpl.new_limit_px.mode = ORDSTATE_FIELD_UPDATE_SET;
+    srpl.new_expire_at.value = 6000;
+    srpl.new_expire_at.mode = ORDSTATE_FIELD_UPDATE_SET;
     srpl.ts = 130;
     assert(ordstate_client_send_replace(c, &srpl, OUT_ARGS) == ORDSTATE_STATUS_OK);
 
@@ -460,9 +496,9 @@ static void test_all_client_symbols(void) {
     rpl.new_qty.mantissa = 120;
     rpl.new_limit_px.mantissa = 10100;
     rpl.new_limit_px.scale = 2;
-    rpl.new_limit_px.is_some = 1;
-    rpl.has_new_expire_at = 1;
-    rpl.new_expire_at = 6000;
+    rpl.new_limit_px.mode = ORDSTATE_FIELD_UPDATE_SET;
+    rpl.new_expire_at.value = 6000;
+    rpl.new_expire_at.mode = ORDSTATE_FIELD_UPDATE_SET;
     rpl.ts = 160;
     assert(ordstate_client_on_replaced(c, &rpl, OUT_ARGS) == ORDSTATE_STATUS_OK);
 

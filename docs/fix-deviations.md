@@ -57,9 +57,15 @@ The first matching guard determines the projected status:
   directly to execution reports.
 - On the venue side, `ordstate` models stop activation via an explicit `EngineTriggerStop`
   input (rejecting fills against an untriggered stop order and rejecting `stop_px`
-  modifications after trigger) and emits `Restated` (`ExecType = 'D'`).
+  modifications after trigger). Plain `Stop` / `StopLimit` orders trigger silently
+  (emitting `StopTriggered` only), while `TrailingStop` / `TrailingStopLimit` orders
+  emit both `StopTriggered` and `EmitExecReport(Restated, ExecRestatementReason::TriggerActivated)`
+  carrying the locked `stop_px` and activated `limit_px`.
+- Trailing stop price updates before trigger are modeled via `EngineRestate` with a
+  strictly positive per-order monotonic `restate_rev` counter.
 - On the client side, `OnRestated` (`ExecType = 'D'`) updates accepted terms and
-  clears trigger-pending status when reported by the broker.
+  latches `is_triggered = true` (forward-only under the unified rollback guard) when
+  `triggered == true` or `restatement_reason == TriggerActivated`.
 
 ## 4. Documented Deviations from Strict FIX 4.4
 
@@ -76,3 +82,17 @@ The first matching guard determines the projected status:
    trade corrects (`ExecType = 'G'`) operate against a bounded execution ledger and
    freshness barrier so out-of-order reports and authoritative snapshots never double-count
    executed quantity.
+4. **Trailing stops, pegged orders, and execution modifiers (`v0.2`):**
+   - `OrdType::Pegged` maps to FIX 4.4 `OrdType(40) = 'P'` with `PegDifference(211)` and
+     `ExecInst(18)` (`'R'` Primary, `'P'` Market, `'M'` Midpoint, `'L'` Last).
+   - `OrdType::TrailingStop` and `OrdType::TrailingStopLimit` have no single FIX 4.4
+     `OrdType(40)` byte (`OrdType::to_fix_byte()` returns `None`; adapters map them via
+     `ExecInst(18) = 'a'` or FIX 5.0 `PegPriceType(1094) = 8`).
+   - `TimeInForce::AtTheOpen` (`'2'`) and `TimeInForce::AtTheClose` (`'7'`) map directly
+     to FIX 4.4 tag 59; optional `expire_at` represents effective order expiry, never
+     the auction admission cutoff.
+   - `ExecInstFlags::POST_ONLY` (adapter policy: commonly FIX 4.4 `ExecInst(18) = '6'`)
+     and `ExecInstFlags::ALL_OR_NONE` (`ExecInst(18) = 'G'`), along with `MaxFloor(111)`
+     (`display_qty`) and `MinQty(110)` (`min_qty`), are modeled as orthogonal order terms.
+     `ALL_OR_NONE` enforces the same partial-closure guard as `Fok` on `VenueRegistry`
+     (allowing multi-print atomic fills) and emits `AllOrNonePartialClosure` on `ClientRegistry`.

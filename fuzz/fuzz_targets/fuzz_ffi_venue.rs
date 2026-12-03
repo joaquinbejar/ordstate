@@ -77,7 +77,7 @@ fuzz_target!(|data: &[u8]| {
             let eid_raw = cur.ascii_id(b'E');
             let eid2_raw = cur.ascii_id(b'E');
 
-            match cur.u8() % 25 {
+            match cur.u8() % 26 {
                 0 => {
                     let mut inp: ordstate_venue_client_new_t = zeroed();
                     inp.struct_size = if bad_sz {
@@ -86,8 +86,13 @@ fuzz_target!(|data: &[u8]| {
                         size_of::<ordstate_venue_client_new_t>() as u32
                     };
                     inp.side = cur.u8() % 3;
-                    inp.ord_type = cur.u8() % 5;
-                    inp.tif = cur.u8() % 5;
+                    inp.ord_type = cur.u8() % 8;
+                    inp.tif = cur.u8() % 8;
+                    inp.exec_inst = u32::from(cur.u8() % 4);
+                    inp.price_spec.kind = cur.u8() % 3;
+                    inp.price_spec.trail_offset_kind = cur.u8() & 1;
+                    inp.price_spec.trail_bps = u32::from(cur.u8()) * 40;
+                    inp.price_spec.peg_ref_price = cur.u8() % 4;
                     inp.term_price_scale = 2;
                     inp.term_qty_scale = 0;
                     inp.has_expire_at = cur.u8() & 1;
@@ -146,18 +151,18 @@ fuzz_target!(|data: &[u8]| {
                 2 => {
                     let mut inp: ordstate_venue_client_replace_t = zeroed();
                     inp.struct_size = size_of::<ordstate_venue_client_replace_t>() as u32;
-                    inp.has_new_expire_at = cur.u8() & 1;
                     inp.cl_ord_id = bytes_of(&cl_raw[..4]);
                     inp.orig_cl_ord_id = bytes_of(&cl2_raw[..4]);
                     inp.report_exec_id = bytes_of(&eid_raw[..4]);
                     inp.new_qty.mantissa = i64::from(cur.u8() % 20);
                     inp.new_limit_px.mantissa = 10100;
                     inp.new_limit_px.scale = 2;
-                    inp.new_limit_px.is_some = cur.u8() & 1;
+                    inp.new_limit_px.mode = cur.u8() % 3;
                     inp.new_stop_px.mantissa = 9900;
                     inp.new_stop_px.scale = 2;
-                    inp.new_stop_px.is_some = cur.u8() & 1;
-                    inp.new_expire_at = ts + 1000;
+                    inp.new_stop_px.mode = cur.u8() % 3;
+                    inp.new_expire_at.value = ts + 1000;
+                    inp.new_expire_at.mode = cur.u8() % 3;
                     inp.ts = ts;
                     let _ = ordstate_venue_on_client_replace(
                         handle,
@@ -446,6 +451,32 @@ fuzz_target!(|data: &[u8]| {
                     {
                         keys.push(outcome.order_key);
                     }
+                }
+                25 => {
+                    let mut inp: ordstate_venue_restate_t = zeroed();
+                    inp.struct_size = if bad_sz {
+                        0
+                    } else {
+                        size_of::<ordstate_venue_restate_t>() as u32
+                    };
+                    inp.key = key;
+                    inp.exec_id = bytes_of(&eid_raw[..4]);
+                    inp.reason = cur.u8() % 8;
+                    inp.restate_rev = u64::from(cur.u8() % 6);
+                    inp.new_stop_px.mantissa = 10_000 + i64::from(cur.u8());
+                    inp.new_stop_px.scale = 2;
+                    inp.ts = ts;
+                    let _ = ordstate_venue_on_engine_restate(
+                        handle,
+                        &inp,
+                        out_buf.as_mut_ptr(),
+                        out_cap,
+                        size_of::<ordstate_output_t>(),
+                        arena.as_mut_ptr(),
+                        arena_cap,
+                        &mut outcome,
+                        &mut diag,
+                    );
                 }
                 16 => {
                     let mut inp: ordstate_purge_t = zeroed();

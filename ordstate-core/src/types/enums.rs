@@ -58,10 +58,16 @@ pub enum OrdType {
     Stop = 2,
     /// Stop-limit order (`FIX '4'`).
     StopLimit = 3,
+    /// Trailing stop order (no native FIX 4.4 tag 40 byte; adapter-mapped).
+    TrailingStop = 4,
+    /// Trailing stop-limit order (no native FIX 4.4 tag 40 byte; adapter-mapped).
+    TrailingStopLimit = 5,
+    /// Pegged order (`FIX 'P'`).
+    Pegged = 6,
 }
 
 impl OrdType {
-    /// Converts a raw ABI discriminant (`0..=3`).
+    /// Converts a raw ABI discriminant (`0..=6`).
     #[inline]
     #[must_use]
     pub const fn from_u8(v: u8) -> Option<Self> {
@@ -70,19 +76,25 @@ impl OrdType {
             1 => Some(Self::Limit),
             2 => Some(Self::Stop),
             3 => Some(Self::StopLimit),
+            4 => Some(Self::TrailingStop),
+            5 => Some(Self::TrailingStopLimit),
+            6 => Some(Self::Pegged),
             _ => None,
         }
     }
 
-    /// Maps to FIX 4.4 tag 40 ASCII byte.
+    /// Maps to FIX 4.4 tag 40 ASCII byte (`None` for trailing types which have no
+    /// dedicated FIX 4.4 tag 40 value and are mapped via `ExecInst` / adapter policy).
     #[inline]
     #[must_use]
-    pub const fn to_fix_byte(self) -> u8 {
+    pub const fn to_fix_byte(self) -> Option<u8> {
         match self {
-            Self::Market => b'1',
-            Self::Limit => b'2',
-            Self::Stop => b'3',
-            Self::StopLimit => b'4',
+            Self::Market => Some(b'1'),
+            Self::Limit => Some(b'2'),
+            Self::Stop => Some(b'3'),
+            Self::StopLimit => Some(b'4'),
+            Self::TrailingStop | Self::TrailingStopLimit => None,
+            Self::Pegged => Some(b'P'),
         }
     }
 
@@ -95,8 +107,26 @@ impl OrdType {
             b'2' => Some(Self::Limit),
             b'3' => Some(Self::Stop),
             b'4' => Some(Self::StopLimit),
+            b'P' => Some(Self::Pegged),
             _ => None,
         }
+    }
+
+    /// Returns `true` if this order type requires `EngineTriggerStop` before fills.
+    #[inline]
+    #[must_use]
+    pub const fn is_stop_like(self) -> bool {
+        matches!(
+            self,
+            Self::Stop | Self::StopLimit | Self::TrailingStop | Self::TrailingStopLimit
+        )
+    }
+
+    /// Returns `true` if this order type is a trailing stop or trailing stop-limit.
+    #[inline]
+    #[must_use]
+    pub const fn is_trailing(self) -> bool {
+        matches!(self, Self::TrailingStop | Self::TrailingStopLimit)
     }
 }
 
@@ -114,10 +144,14 @@ pub enum TimeInForce {
     Ioc = 3,
     /// Fill or kill (`FIX '4'`).
     Fok = 4,
+    /// At the opening auction (`FIX '2'`, `expire_at` optional — effective expiry only).
+    AtTheOpen = 5,
+    /// At the close auction (`FIX '7'`, `expire_at` optional — effective expiry only).
+    AtTheClose = 6,
 }
 
 impl TimeInForce {
-    /// Converts a raw ABI discriminant (`0..=4`).
+    /// Converts a raw ABI discriminant (`0..=6`).
     #[inline]
     #[must_use]
     pub const fn from_u8(v: u8) -> Option<Self> {
@@ -127,6 +161,8 @@ impl TimeInForce {
             2 => Some(Self::Gtd),
             3 => Some(Self::Ioc),
             4 => Some(Self::Fok),
+            5 => Some(Self::AtTheOpen),
+            6 => Some(Self::AtTheClose),
             _ => None,
         }
     }
@@ -141,6 +177,8 @@ impl TimeInForce {
             Self::Gtd => b'6',
             Self::Ioc => b'3',
             Self::Fok => b'4',
+            Self::AtTheOpen => b'2',
+            Self::AtTheClose => b'7',
         }
     }
 
@@ -154,6 +192,8 @@ impl TimeInForce {
             b'6' => Some(Self::Gtd),
             b'3' => Some(Self::Ioc),
             b'4' => Some(Self::Fok),
+            b'2' => Some(Self::AtTheOpen),
+            b'7' => Some(Self::AtTheClose),
             _ => None,
         }
     }
@@ -163,6 +203,13 @@ impl TimeInForce {
     #[must_use]
     pub const fn requires_expire_at(self) -> bool {
         matches!(self, Self::Day | Self::Gtd)
+    }
+
+    /// Returns `true` if this TIF targets an opening or closing auction.
+    #[inline]
+    #[must_use]
+    pub const fn is_auction(self) -> bool {
+        matches!(self, Self::AtTheOpen | Self::AtTheClose)
     }
 }
 
@@ -681,10 +728,12 @@ pub enum ExecRestatementReason {
     BrokerOption = 5,
     /// Partial decline of `OrderQty`.
     PartialDecline = 6,
+    /// Trailing stop triggered and activated.
+    TriggerActivated = 7,
 }
 
 impl ExecRestatementReason {
-    /// Converts a raw ABI discriminant (`0..=6`).
+    /// Converts a raw ABI discriminant (`0..=7`).
     #[inline]
     #[must_use]
     pub const fn from_u8(v: u8) -> Option<Self> {
@@ -696,6 +745,7 @@ impl ExecRestatementReason {
             4 => Some(Self::Repricing),
             5 => Some(Self::BrokerOption),
             6 => Some(Self::PartialDecline),
+            7 => Some(Self::TriggerActivated),
             _ => None,
         }
     }
@@ -744,19 +794,23 @@ mod tests {
         }
         assert_eq!(Side::from_u8(2), None);
 
-        for v in 0u8..=3 {
+        for v in 0u8..=6 {
             let t = OrdType::from_u8(v).expect("ord_type");
             assert_eq!(t as u8, v);
-            assert_eq!(OrdType::from_fix_byte(t.to_fix_byte()), Some(t));
+            if let Some(b) = t.to_fix_byte() {
+                assert_eq!(OrdType::from_fix_byte(b), Some(t));
+            } else {
+                assert!(t.is_trailing());
+            }
         }
-        assert_eq!(OrdType::from_u8(4), None);
+        assert_eq!(OrdType::from_u8(7), None);
 
-        for v in 0u8..=4 {
+        for v in 0u8..=6 {
             let tif = TimeInForce::from_u8(v).expect("tif");
             assert_eq!(tif as u8, v);
             assert_eq!(TimeInForce::from_fix_byte(tif.to_fix_byte()), Some(tif));
         }
-        assert_eq!(TimeInForce::from_u8(5), None);
+        assert_eq!(TimeInForce::from_u8(7), None);
 
         for v in 0u8..=8 {
             let st = OrdStatus::from_u8(v).expect("ord_status");

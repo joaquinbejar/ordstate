@@ -145,3 +145,11 @@ fn example_16_edge_cases_and_invariants() {
         env!("CARGO_BIN_EXE_edge_cases_and_invariants"),
     );
 }
+
+#[test]
+fn example_17_v02_trailing_pegged_auctions_modifiers() {
+    run_bin(
+        "v02_trailing_pegged_auctions_modifiers",
+        env!("CARGO_BIN_EXE_v02_trailing_pegged_auctions_modifiers"),
+    );
+}
