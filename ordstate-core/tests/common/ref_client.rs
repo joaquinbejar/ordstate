@@ -393,13 +393,6 @@ impl RefClientModel {
                     if let Some(b) = obs_boundary {
                         o.last_seq = o.last_seq.max(b.seq().get());
                     }
-                    if o.closure == ClosureState::Open
-                        && o.leaves_qty() == 0
-                        && o.effective_cum() > 0
-                    {
-                        o.pending_cancel = None;
-                        o.pending_replace = None;
-                    }
                 }
             }
             ClientInput::OnCancelReject {

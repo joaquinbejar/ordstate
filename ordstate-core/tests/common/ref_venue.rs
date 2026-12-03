@@ -243,12 +243,13 @@ impl RefVenueModel {
                     && let Some(&key) = self.cl_index.get(orig_cl_ord_id)
                     && let Some(o) = self.orders.get_mut(&key)
                 {
-                    let can_stage = o.ack == AckState::Acknowledged
+                    let can_stage = !self.cl_index.contains_key(cl_ord_id)
+                        && o.ack == AckState::Acknowledged
                         && o.closure == ClosureState::Open
                         && o.cum_executed() < o.order_qty
                         && o.pending_replace.is_none()
                         && o.pending_cancel.is_none()
-                        && new_qty.mantissa() >= o.cum_executed();
+                        && new_qty.mantissa() > 0;
                     if can_stage {
                         o.pending_replace = Some((
                             *cl_ord_id,
@@ -272,7 +273,7 @@ impl RefVenueModel {
                     && let Some((req_cl, nq, nlp, nsp, nexp)) = o.pending_replace.take()
                 {
                     o.active_cl = req_cl;
-                    o.order_qty = nq;
+                    o.order_qty = nq.max(o.cum_executed());
                     o.limit_px = nlp;
                     o.stop_px = nsp;
                     if o.expire_at != nexp {

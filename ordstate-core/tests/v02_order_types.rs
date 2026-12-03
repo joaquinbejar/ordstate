@@ -12,7 +12,7 @@
 use ordstate_core::prelude::*;
 use ordstate_core::replay::codec::{
     MAX_RECORD_BYTES, PERSPECTIVE_CLIENT, PERSPECTIVE_VENUE, REPLAY_SCHEMA_VERSION,
-    decode_client_input, decode_venue_input, encode_venue_input,
+    decode_client_input, decode_venue_input, encode_client_input, encode_venue_input,
 };
 
 fn cl(s: &str) -> ClOrdId {
@@ -953,7 +953,7 @@ fn test_v02_trailing_stop_limit_restate_aba_trigger_replace_races_and_client_loo
 }
 
 #[test]
-fn test_v02_replay_schema_v0_rejected_with_unsupported_schema_version() {
+fn test_v02_replay_schema_v0_and_v1_rejected_with_unsupported_schema_version() {
     let mut buf = [0u8; MAX_RECORD_BYTES];
     let len = encode_venue_input(
         &VenueInput::VenuePurge {
@@ -964,26 +964,64 @@ fn test_v02_replay_schema_v0_rejected_with_unsupported_schema_version() {
         &mut buf,
     )
     .expect("encode");
-    assert_eq!(u32::from_le_bytes(buf[0..4].try_into().expect("4")), 1);
-    assert_eq!(REPLAY_SCHEMA_VERSION, 1);
+    assert_eq!(u32::from_le_bytes(buf[0..4].try_into().expect("4")), 2);
+    assert_eq!(REPLAY_SCHEMA_VERSION, 2);
 
-    // Mutate header version to v0 (0) -> must fail with UnsupportedSchemaVersion { found: 0, expected: 1 }.
-    buf[0..4].copy_from_slice(&0u32.to_le_bytes());
-    buf[4] = PERSPECTIVE_VENUE;
-    assert_eq!(
-        decode_venue_input(&buf[..len]),
-        Err(ReplayError::UnsupportedSchemaVersion {
-            found: 0,
-            expected: 1,
-        })
-    );
+    // Mutate header version to v0 (0.1.0) and v1 (0.2.0) -> both must fail with UnsupportedSchemaVersion.
+    for old_ver in [0u32, 1u32] {
+        buf[0..4].copy_from_slice(&old_ver.to_le_bytes());
+        buf[4] = PERSPECTIVE_VENUE;
+        assert_eq!(
+            decode_venue_input(&buf[..len]),
+            Err(ReplayError::UnsupportedSchemaVersion {
+                found: old_ver,
+                expected: 2,
+            })
+        );
 
-    buf[4] = PERSPECTIVE_CLIENT;
+        buf[4] = PERSPECTIVE_CLIENT;
+        assert_eq!(
+            decode_client_input(&buf[..len]),
+            Err(ReplayError::UnsupportedSchemaVersion {
+                found: old_ver,
+                expected: 2,
+            })
+        );
+    }
+
+    // End-to-end ClientRegistry::replay_record rejects a 0.2.0 (v1) OnTradeCancel log record.
+    let cfg = RegistryConfig::for_orders(8, [0x59; 16]);
+    let mut creg = ClientRegistry::try_new(cfg).expect("creg");
+    let mut cbuf = [None; MAX_OUTPUTS_PER_CALL];
+    let mut c_rec_buf = [0u8; MAX_RECORD_BYTES];
+    let c_len = encode_client_input(
+        &ClientInput::OnTradeCancel {
+            target: OrderRef::Key(OrderKey::try_new(0, 1).expect("k")),
+            cl_ord_id: None,
+            venue_order_id: Some(vid("V1-LOG")),
+            obs_boundary: ObsBoundary::try_new(1, 2).ok(),
+            exec_id: ex("V1-TC1"),
+            exec_ref_id: ex("V1-F1"),
+            rev_num: None,
+            reported_cum: Some(qty(0)),
+            reported_leaves: Some(qty(0)),
+            reported_status: Some(ReportedStatus::new(b'4')),
+            freshness_proven: false,
+            predecessor_proven: false,
+            ts: Timestamp(10),
+        },
+        &mut c_rec_buf,
+    )
+    .expect("encode client trade cancel");
+    c_rec_buf[0..4].copy_from_slice(&1u32.to_le_bytes());
+    let err = creg
+        .replay_record(&c_rec_buf[..c_len], &mut cbuf)
+        .expect_err("v1 client replay record must be rejected");
     assert_eq!(
-        decode_client_input(&buf[..len]),
-        Err(ReplayError::UnsupportedSchemaVersion {
-            found: 0,
-            expected: 1,
+        err,
+        OrdstateError::Replay(ReplayError::UnsupportedSchemaVersion {
+            found: 1,
+            expected: 2,
         })
     );
 }
@@ -1601,6 +1639,422 @@ fn test_v02_client_snapshot_preserves_all_or_none_on_unknown_or_conflicting_exec
             .flatten()
             .any(|o| matches!(o, ClientOutput::AllOrNonePartialClosure { .. })),
         "preserved ALL_OR_NONE must still emit AllOrNonePartialClosure"
+    );
+    creg.check_invariants().expect("creg invariants");
+}
+
+#[test]
+fn test_v02_client_closing_correction_clears_pending_and_checks_aon() {
+    let cfg = RegistryConfig::for_orders(8, [0x56; 16]);
+    let mut creg = ClientRegistry::try_new(cfg).expect("creg");
+    let mut cbuf = [None; MAX_OUTPUTS_PER_CALL];
+
+    let ck = creg
+        .apply(
+            ClientInput::SendNew {
+                cl_ord_id: cl("BUST-PEND-1"),
+                instrument_id: inst("AAPL"),
+                side: Side::Buy,
+                ord_type: OrdType::Limit,
+                tif: TimeInForce::Gtc,
+                term_price_scale: 2,
+                term_qty_scale: 0,
+                qty: nz_qty(100),
+                limit_px: Some(px(15000)),
+                stop_px: None,
+                expire_at: None,
+                exec_inst: ExecInstFlags::from_bits(ExecInstFlags::ALL_OR_NONE),
+                display_qty: None,
+                min_qty: None,
+                price_spec: PriceSpec::None,
+                user_data: UserData(0),
+                ts: Timestamp(1),
+            },
+            &mut cbuf,
+        )
+        .expect("new")
+        .key
+        .expect("ck");
+
+    let _ = creg
+        .apply(
+            ClientInput::OnAckNew {
+                target: OrderRef::Key(ck),
+                cl_ord_id: Some(cl("BUST-PEND-1")),
+                venue_order_id: Some(vid("VBP-1")),
+                obs_boundary: ObsBoundary::try_new(1, 1).ok(),
+                ts: Timestamp(2),
+            },
+            &mut cbuf,
+        )
+        .expect("ack");
+
+    // Put both replace and cancel requests in flight (cancel is allowed while replace is pending).
+    let _ = creg
+        .apply(
+            ClientInput::SendReplace {
+                req_cl_ord_id: cl("BUST-RPL-1"),
+                target: OrderRef::Key(ck),
+                new_qty: nz_qty(100),
+                new_limit_px: FieldUpdate::Set(px(15100)),
+                new_stop_px: FieldUpdate::Keep,
+                new_expire_at: FieldUpdate::Keep,
+                new_display_qty: FieldUpdate::Keep,
+                new_min_qty: FieldUpdate::Keep,
+                new_price_spec: FieldUpdate::Keep,
+                ts: Timestamp(3),
+            },
+            &mut cbuf,
+        )
+        .expect("send replace");
+    let _ = creg
+        .apply(
+            ClientInput::SendCancel {
+                req_cl_ord_id: cl("BUST-CXL-1"),
+                target: OrderRef::Key(ck),
+                ts: Timestamp(4),
+            },
+            &mut cbuf,
+        )
+        .expect("send cancel");
+    assert!(creg.get_pending_cancel_id(ck).expect("pc").is_some());
+    assert!(creg.get_pending_replace_id(ck).expect("pr").is_some());
+
+    // Two fills summing to 100, then bust the second fill (leaving cum=40) with Canceled status.
+    let _ = creg
+        .apply(
+            ClientInput::OnExecution {
+                target: OrderRef::Key(ck),
+                cl_ord_id: None,
+                venue_order_id: Some(vid("VBP-1")),
+                obs_boundary: ObsBoundary::try_new(1, 2).ok(),
+                exec_id: ex("BP-F1"),
+                last_qty: nz_qty(40),
+                last_px: px(15000),
+                reported_cum: Some(qty(40)),
+                reported_leaves: Some(qty(60)),
+                reported_avg_px: Some(px(15000)),
+                reported_status: Some(ReportedStatus::new(b'1')),
+                alias_segment: None,
+                freshness_proven: false,
+                ts: Timestamp(5),
+            },
+            &mut cbuf,
+        )
+        .expect("fill 1");
+    let _ = creg
+        .apply(
+            ClientInput::OnExecution {
+                target: OrderRef::Key(ck),
+                cl_ord_id: None,
+                venue_order_id: Some(vid("VBP-1")),
+                obs_boundary: ObsBoundary::try_new(1, 3).ok(),
+                exec_id: ex("BP-F2"),
+                last_qty: nz_qty(60),
+                last_px: px(15000),
+                reported_cum: Some(qty(100)),
+                reported_leaves: Some(qty(0)),
+                reported_avg_px: Some(px(15000)),
+                reported_status: Some(ReportedStatus::new(b'2')),
+                alias_segment: None,
+                freshness_proven: false,
+                ts: Timestamp(6),
+            },
+            &mut cbuf,
+        )
+        .expect("fill 2");
+
+    let tc = creg
+        .apply(
+            ClientInput::OnTradeCancel {
+                target: OrderRef::Key(ck),
+                cl_ord_id: None,
+                venue_order_id: Some(vid("VBP-1")),
+                obs_boundary: ObsBoundary::try_new(1, 4).ok(),
+                exec_id: ex("BP-TC2"),
+                exec_ref_id: ex("BP-F2"),
+                rev_num: None,
+                reported_cum: Some(qty(40)),
+                reported_leaves: Some(qty(0)),
+                reported_status: Some(ReportedStatus::new(b'4')),
+                freshness_proven: false,
+                predecessor_proven: false,
+                ts: Timestamp(7),
+            },
+            &mut cbuf,
+        )
+        .expect("closing bust");
+
+    assert_eq!(
+        creg.get_order(ck).expect("v").closure,
+        ClosureState::Canceled
+    );
+    assert!(
+        creg.get_pending_cancel_id(ck).expect("pc").is_none(),
+        "closing correction must clear pending_cancel"
+    );
+    assert!(
+        creg.get_pending_replace_id(ck).expect("pr").is_none(),
+        "closing correction must clear pending_replace"
+    );
+    assert!(
+        cbuf[..tc.outputs_written]
+            .iter()
+            .flatten()
+            .any(|o| matches!(o, ClientOutput::AllOrNonePartialClosure { .. })),
+        "closing bust at partial qty on AON order must emit AllOrNonePartialClosure"
+    );
+    creg.check_invariants().expect("creg invariants");
+}
+
+#[test]
+fn test_v02_client_correction_reopen_rearms_timer_and_notifies() {
+    let cfg = RegistryConfig::for_orders(8, [0x57; 16]);
+    let mut creg = ClientRegistry::try_new(cfg).expect("creg");
+    let mut cbuf = [None; MAX_OUTPUTS_PER_CALL];
+
+    let exp = Timestamp(50_000);
+    let ck = creg
+        .apply(
+            ClientInput::SendNew {
+                cl_ord_id: cl("DAY-REOPEN"),
+                instrument_id: inst("MSFT"),
+                side: Side::Buy,
+                ord_type: OrdType::Limit,
+                tif: TimeInForce::Day,
+                term_price_scale: 2,
+                term_qty_scale: 0,
+                qty: nz_qty(100),
+                limit_px: Some(px(20000)),
+                stop_px: None,
+                expire_at: Some(exp),
+                exec_inst: ExecInstFlags::NONE,
+                display_qty: None,
+                min_qty: None,
+                price_spec: PriceSpec::None,
+                user_data: UserData(0),
+                ts: Timestamp(1),
+            },
+            &mut cbuf,
+        )
+        .expect("new")
+        .key
+        .expect("ck");
+
+    let _ = creg
+        .apply(
+            ClientInput::OnExecution {
+                target: OrderRef::Key(ck),
+                cl_ord_id: Some(cl("DAY-REOPEN")),
+                venue_order_id: Some(vid("VDAY-1")),
+                obs_boundary: ObsBoundary::try_new(1, 1).ok(),
+                exec_id: ex("DAY-F1"),
+                last_qty: nz_qty(100),
+                last_px: px(20000),
+                reported_cum: Some(qty(100)),
+                reported_leaves: Some(qty(0)),
+                reported_avg_px: Some(px(20000)),
+                reported_status: Some(ReportedStatus::new(b'2')),
+                alias_segment: None,
+                freshness_proven: false,
+                ts: Timestamp(2),
+            },
+            &mut cbuf,
+        )
+        .expect("fill");
+
+    // First correction closes the Day order (emits CancelTimer).
+    let tc1 = creg
+        .apply(
+            ClientInput::OnTradeCancel {
+                target: OrderRef::Key(ck),
+                cl_ord_id: None,
+                venue_order_id: Some(vid("VDAY-1")),
+                obs_boundary: ObsBoundary::try_new(1, 2).ok(),
+                exec_id: ex("DAY-TC1"),
+                exec_ref_id: ex("DAY-F1"),
+                rev_num: None,
+                reported_cum: Some(qty(0)),
+                reported_leaves: Some(qty(0)),
+                reported_status: Some(ReportedStatus::new(b'4')),
+                freshness_proven: false,
+                predecessor_proven: false,
+                ts: Timestamp(3),
+            },
+            &mut cbuf,
+        )
+        .expect("closing bust");
+    assert!(
+        cbuf[..tc1.outputs_written]
+            .iter()
+            .flatten()
+            .any(|o| matches!(o, ClientOutput::CancelTimer { .. }))
+    );
+    let rev_before = creg.get_order(ck).expect("closed").deadline_rev;
+
+    // Second fill + correction reporting PartiallyFilled with leaves > 0 reopens the Day order.
+    let _ = creg
+        .apply(
+            ClientInput::OnExecution {
+                target: OrderRef::Key(ck),
+                cl_ord_id: None,
+                venue_order_id: Some(vid("VDAY-1")),
+                obs_boundary: ObsBoundary::try_new(1, 3).ok(),
+                exec_id: ex("DAY-F2"),
+                last_qty: nz_qty(50),
+                last_px: px(20000),
+                reported_cum: Some(qty(50)),
+                reported_leaves: Some(qty(50)),
+                reported_avg_px: Some(px(20000)),
+                reported_status: Some(ReportedStatus::new(b'1')),
+                alias_segment: None,
+                freshness_proven: false,
+                ts: Timestamp(4),
+            },
+            &mut cbuf,
+        )
+        .expect("fill 2");
+    let corr = creg
+        .apply(
+            ClientInput::OnTradeCorrect {
+                target: OrderRef::Key(ck),
+                cl_ord_id: None,
+                venue_order_id: Some(vid("VDAY-1")),
+                obs_boundary: ObsBoundary::try_new(1, 4).ok(),
+                exec_id: ex("DAY-CORR2"),
+                exec_ref_id: ex("DAY-F2"),
+                rev_num: None,
+                new_qty: nz_qty(40),
+                new_px: px(20010),
+                reported_cum: Some(qty(40)),
+                reported_leaves: Some(qty(60)),
+                reported_status: Some(ReportedStatus::new(b'1')),
+                freshness_proven: false,
+                predecessor_proven: false,
+                ts: Timestamp(5),
+            },
+            &mut cbuf,
+        )
+        .expect("reopen corr");
+    let v = creg.get_order(ck).expect("reopened");
+    assert_eq!(v.closure, ClosureState::Open);
+    assert!(v.needs_reconciliation);
+    assert!(v.deadline_rev > rev_before);
+    assert!(
+        cbuf[..corr.outputs_written]
+            .iter()
+            .flatten()
+            .any(|o| matches!(
+                o,
+                ClientOutput::ScheduleTimer { expire_at, .. } if *expire_at == exp
+            )),
+        "reopened Day order must re-arm ScheduleTimer"
+    );
+    assert!(
+        cbuf[..corr.outputs_written]
+            .iter()
+            .flatten()
+            .any(|o| matches!(
+                o,
+                ClientOutput::ReconciliationRequired {
+                    reason: ReconcileReason::UnexpectedFactOnClosed,
+                    ..
+                }
+            )),
+        "reopening a VenueFact-closed order via correction must emit ReconciliationRequired"
+    );
+    creg.check_invariants().expect("creg invariants");
+}
+
+#[test]
+fn test_v02_client_bust_without_status_and_zero_leaves_flags_reconciliation() {
+    let cfg = RegistryConfig::for_orders(8, [0x58; 16]);
+    let mut creg = ClientRegistry::try_new(cfg).expect("creg");
+    let mut cbuf = [None; MAX_OUTPUTS_PER_CALL];
+
+    let ck = creg
+        .apply(
+            ClientInput::SendNew {
+                cl_ord_id: cl("BUST-NOSTAT"),
+                instrument_id: inst("AAPL"),
+                side: Side::Buy,
+                ord_type: OrdType::Limit,
+                tif: TimeInForce::Fok,
+                term_price_scale: 2,
+                term_qty_scale: 0,
+                qty: nz_qty(100),
+                limit_px: Some(px(15000)),
+                stop_px: None,
+                expire_at: None,
+                exec_inst: ExecInstFlags::NONE,
+                display_qty: None,
+                min_qty: None,
+                price_spec: PriceSpec::None,
+                user_data: UserData(0),
+                ts: Timestamp(1),
+            },
+            &mut cbuf,
+        )
+        .expect("new")
+        .key
+        .expect("ck");
+
+    let _ = creg
+        .apply(
+            ClientInput::OnExecution {
+                target: OrderRef::Key(ck),
+                cl_ord_id: Some(cl("BUST-NOSTAT")),
+                venue_order_id: Some(vid("VNS-1")),
+                obs_boundary: ObsBoundary::try_new(1, 1).ok(),
+                exec_id: ex("NS-F1"),
+                last_qty: nz_qty(100),
+                last_px: px(15000),
+                reported_cum: Some(qty(100)),
+                reported_leaves: Some(qty(0)),
+                reported_avg_px: Some(px(15000)),
+                reported_status: Some(ReportedStatus::new(b'2')),
+                alias_segment: None,
+                freshness_proven: false,
+                ts: Timestamp(2),
+            },
+            &mut cbuf,
+        )
+        .expect("fill");
+
+    let tc = creg
+        .apply(
+            ClientInput::OnTradeCancel {
+                target: OrderRef::Key(ck),
+                cl_ord_id: None,
+                venue_order_id: Some(vid("VNS-1")),
+                obs_boundary: ObsBoundary::try_new(1, 2).ok(),
+                exec_id: ex("NS-TC1"),
+                exec_ref_id: ex("NS-F1"),
+                rev_num: None,
+                reported_cum: Some(qty(0)),
+                reported_leaves: Some(qty(0)),
+                reported_status: None,
+                freshness_proven: false,
+                predecessor_proven: false,
+                ts: Timestamp(3),
+            },
+            &mut cbuf,
+        )
+        .expect("bust without status");
+
+    assert!(creg.get_order(ck).expect("v").needs_reconciliation);
+    assert!(
+        cbuf[..tc.outputs_written]
+            .iter()
+            .flatten()
+            .any(|o| matches!(
+                o,
+                ClientOutput::ReconciliationRequired {
+                    reason: ReconcileReason::ConflictingCorrection,
+                    ..
+                }
+            )),
+        "bust with leaves=0 and no reported_status on unfilled open order must flag reconciliation"
     );
     creg.check_invariants().expect("creg invariants");
 }
