@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "ordstate-core",
     "ordstate-ffi",
+    "examples",
 ]
 
 [workspace.package]

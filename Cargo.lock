@@ -297,6 +297,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "ordstate-examples"
+version = "0.1.0"
+dependencies = [
+ "ordstate-core",
+]
+
+[[package]]
 name = "ordstate-ffi"
 version = "0.1.0"
 dependencies = [
