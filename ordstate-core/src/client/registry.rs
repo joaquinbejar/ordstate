@@ -21,8 +21,8 @@ use crate::storage::slab::Slab;
 use crate::types::config::RegistryConfig;
 use crate::types::enums::{
     AckState, ClosureSource, ClosureState, CxlRejReason, CxlRejResponseTo, ExecRestatementReason,
-    LocalRejectReason, OrdRejReason, OrdType, QueryReason, ReconcileReason, ReportedStatus, Side,
-    TimeInForce,
+    LocalRejectReason, OrdRejReason, OrdStatus, OrdType, QueryReason, ReconcileReason,
+    ReportedStatus, Side, TimeInForce,
 };
 use crate::types::fixed::{NonZeroQty, Price, Qty, RawNotional, RawPrice, RawQty, validate_scale};
 use crate::types::ids::{
@@ -2186,7 +2186,13 @@ impl ClientRegistry {
 
             match term_res {
                 Ok((rq, rl, rs, rd, rm)) => {
-                    let res_expire = new_expire_at.apply_to(next.expire_at);
+                    let cleared_required_expire = matches!(new_expire_at, FieldUpdate::Clear)
+                        && next.tif.requires_expire_at();
+                    let res_expire = if cleared_required_expire {
+                        next.expire_at
+                    } else {
+                        new_expire_at.apply_to(next.expire_at)
+                    };
                     let res_spec = match new_price_spec {
                         FieldUpdate::Keep => next.price_spec,
                         FieldUpdate::Set(s) => s,
@@ -2237,7 +2243,7 @@ impl ClientRegistry {
                         stop_px: conv_s,
                         expire_at: res_expire,
                     })?;
-                    if !client_terms_match_ord_type(&next) {
+                    if cleared_required_expire || !client_terms_match_ord_type(&next) {
                         staged.push(ClientOutput::InvalidTermsForOrdType { order_key: key })?;
                     }
                 }
@@ -2868,14 +2874,14 @@ impl ClientRegistry {
             exec_id,
             exec_ref_id,
         })?;
-        if let Some(rs) = reported_status {
-            if rs.to_ord_status().is_none() {
-                staged.push(ClientOutput::UnsupportedStatus {
-                    order_key: key,
-                    fix_byte: rs.fix_byte(),
-                })?;
-            }
-        }
+        apply_correction_reported_status(
+            key,
+            &mut next,
+            wm,
+            reported_status,
+            reported_leaves,
+            &mut staged,
+        )?;
         self.bind_fact_aliases(key, &mut next, cl_ord_id, venue_order_id, &mut staged)?;
         let written = staged.flush_to(out_buf, ClientOutput::arena_bytes)?;
 
@@ -3159,14 +3165,14 @@ impl ClientRegistry {
             new_qty: new_qty.as_qty(),
             new_px,
         })?;
-        if let Some(rs) = reported_status {
-            if rs.to_ord_status().is_none() {
-                staged.push(ClientOutput::UnsupportedStatus {
-                    order_key: key,
-                    fix_byte: rs.fix_byte(),
-                })?;
-            }
-        }
+        apply_correction_reported_status(
+            key,
+            &mut next,
+            wm,
+            reported_status,
+            reported_leaves,
+            &mut staged,
+        )?;
         self.bind_fact_aliases(key, &mut next, cl_ord_id, venue_order_id, &mut staged)?;
         let written = staged.flush_to(out_buf, ClientOutput::arena_bytes)?;
 
@@ -3455,16 +3461,13 @@ impl ClientRegistry {
                 raw_bits: snapshot.exec_inst.bits(),
             })?;
         }
-        // `exec_inst` is immutable for the order's life; a snapshot with `NONE` (0)
-        // means the broker did not echo execution instructions, so preserve stored flags.
-        if snapshot.exec_inst != ExecInstFlags::NONE {
-            if (snapshot.exec_inst.bits() & ExecInstFlags::KNOWN_MASK)
-                != (next.exec_inst.bits() & ExecInstFlags::KNOWN_MASK)
-            {
-                staged.push(ClientOutput::InvalidTermsForOrdType { order_key: key })?;
-                invalid_terms_emitted = true;
-            }
-            next.exec_inst = snapshot.exec_inst;
+        // `exec_inst` is immutable for the order's life; preserve the stored flags
+        // and surface `InvalidTermsForOrdType` if a snapshot reports conflicting known bits.
+        let snap_known_exec_inst = snapshot.exec_inst.bits() & ExecInstFlags::KNOWN_MASK;
+        let cur_known_exec_inst = next.exec_inst.bits() & ExecInstFlags::KNOWN_MASK;
+        if snap_known_exec_inst != 0 && snap_known_exec_inst != cur_known_exec_inst {
+            staged.push(ClientOutput::InvalidTermsForOrdType { order_key: key })?;
+            invalid_terms_emitted = true;
         }
         // Likewise, a snapshot with `PriceSpec::None` preserves an existing trailing/peg spec
         // when the broker status query omits it.
@@ -3503,7 +3506,10 @@ impl ClientRegistry {
             next.stop_px = sp;
             next.display_qty = dq;
             next.min_qty = mq;
-            next.expire_at = snapshot.expire_at;
+            // Preserve `expire_at` on `Day`/`Gtd` orders when the broker status snapshot omits it.
+            if snapshot.expire_at.is_some() || !next.tif.requires_expire_at() {
+                next.expire_at = snapshot.expire_at;
+            }
         }
         if !invalid_terms_emitted && !client_terms_match_ord_type(&next) {
             staged.push(ClientOutput::InvalidTermsForOrdType { order_key: key })?;
@@ -3935,6 +3941,59 @@ impl ClientRegistry {
             outputs_written: written,
         })
     }
+}
+
+fn apply_correction_reported_status(
+    key: OrderKey,
+    next: &mut OrderState,
+    wm: WatermarkOrder,
+    reported_status: Option<ReportedStatus>,
+    reported_leaves: Option<Qty>,
+    staged: &mut StagedOutputs<ClientOutput>,
+) -> Result<(), OrdstateError> {
+    let Some(rs) = reported_status else {
+        return Ok(());
+    };
+    match rs.to_ord_status() {
+        None => {
+            staged.push(ClientOutput::UnsupportedStatus {
+                order_key: key,
+                fix_byte: rs.fix_byte(),
+            })?;
+        }
+        Some(OrdStatus::Canceled | OrdStatus::Expired | OrdStatus::Rejected)
+            if wm != WatermarkOrder::Stale && !next.closure.is_closed() =>
+        {
+            let new_closure = match rs.to_ord_status() {
+                Some(OrdStatus::Canceled) => ClosureState::Canceled,
+                Some(OrdStatus::Expired) => ClosureState::Expired,
+                _ => ClosureState::Rejected,
+            };
+            next.closure = new_closure;
+            next.closure_source = Some(ClosureSource::VenueFact);
+            if next.expire_at.is_some() {
+                staged.push(ClientOutput::CancelTimer {
+                    order_key: key,
+                    deadline_rev: next.deadline_rev,
+                })?;
+            }
+            staged.push(ClientOutput::OrderClosed {
+                order_key: key,
+                closure: new_closure,
+                closure_source: ClosureSource::VenueFact,
+            })?;
+        }
+        Some(OrdStatus::New | OrdStatus::PartiallyFilled)
+            if wm == WatermarkOrder::ApplyFull
+                && next.closure.is_closed()
+                && reported_leaves.is_some_and(|rl| rl.mantissa() > 0) =>
+        {
+            next.closure = ClosureState::Open;
+            next.closure_source = None;
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 #[inline]

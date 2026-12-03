@@ -448,6 +448,7 @@ fn run_loopback(actions: Vec<LoopAction>, with_drops_and_repair: bool) {
         let ck = ckeys[msg.slot];
         let obs = Some(ObsBoundary::try_new(1, msg.seq).expect("ob"));
         if let VenueOutput::EmitExecReport {
+            ord_status,
             exec_type,
             last_qty,
             last_px,
@@ -513,7 +514,7 @@ fn run_loopback(actions: Vec<LoopAction>, with_drops_and_repair: bool) {
                     rev_num: None,
                     reported_cum: Some(cum_qty),
                     reported_leaves: Some(leaves_qty),
-                    reported_status: None,
+                    reported_status: Some(ReportedStatus::new(ord_status.to_fix_byte())),
                     freshness_proven: false,
                     predecessor_proven: false,
                     ts: Timestamp(1000 + msg.seq),
@@ -530,7 +531,7 @@ fn run_loopback(actions: Vec<LoopAction>, with_drops_and_repair: bool) {
                     new_px: msg.new_px.expect("corr px"),
                     reported_cum: Some(cum_qty),
                     reported_leaves: Some(leaves_qty),
-                    reported_status: None,
+                    reported_status: Some(ReportedStatus::new(ord_status.to_fix_byte())),
                     freshness_proven: false,
                     predecessor_proven: false,
                     ts: Timestamp(1000 + msg.seq),

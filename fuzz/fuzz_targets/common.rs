@@ -55,7 +55,16 @@ impl<'a> Cursor<'a> {
 
     pub fn ascii_id(&mut self, prefix: u8) -> [u8; 8] {
         let idx = self.u8() % 16;
-        [prefix, b'-', b'A' + (idx % 16), b'0' + (idx % 10), 0, 0, 0, 0]
+        [
+            prefix,
+            b'-',
+            b'A' + (idx % 16),
+            b'0' + (idx % 10),
+            0,
+            0,
+            0,
+            0,
+        ]
     }
 
     pub fn cl_id(&mut self) -> ClOrdId {
@@ -99,6 +108,79 @@ impl<'a> Cursor<'a> {
             ObsBoundary::try_new(epoch, seq).ok()
         } else {
             None
+        }
+    }
+
+    pub fn ord_type(&mut self) -> OrdType {
+        match self.u8() % 7 {
+            0 => OrdType::Market,
+            1 => OrdType::Limit,
+            2 => OrdType::Stop,
+            3 => OrdType::StopLimit,
+            4 => OrdType::TrailingStop,
+            5 => OrdType::TrailingStopLimit,
+            _ => OrdType::Pegged,
+        }
+    }
+
+    pub fn tif(&mut self) -> TimeInForce {
+        match self.u8() % 7 {
+            0 => TimeInForce::Day,
+            1 => TimeInForce::Gtc,
+            2 => TimeInForce::Gtd,
+            3 => TimeInForce::Ioc,
+            4 => TimeInForce::Fok,
+            5 => TimeInForce::AtTheOpen,
+            _ => TimeInForce::AtTheClose,
+        }
+    }
+
+    pub fn exec_inst(&mut self) -> ExecInstFlags {
+        match self.u8() % 5 {
+            0 => ExecInstFlags::NONE,
+            1 => ExecInstFlags::from_bits(ExecInstFlags::POST_ONLY),
+            2 => ExecInstFlags::from_bits(ExecInstFlags::ALL_OR_NONE),
+            3 => ExecInstFlags::from_bits(ExecInstFlags::POST_ONLY | ExecInstFlags::ALL_OR_NONE),
+            _ => ExecInstFlags::from_bits(1 << 20),
+        }
+    }
+
+    pub fn price_spec(&mut self) -> PriceSpec {
+        match self.u8() % 4 {
+            0 => PriceSpec::None,
+            1 => PriceSpec::Trail(TrailSpec {
+                offset: TrailOffset::Bps(u32::from(self.u8()) * 40),
+                limit_offset: self.bool().then(|| self.price()),
+            }),
+            2 => PriceSpec::Trail(TrailSpec {
+                offset: TrailOffset::Absolute(self.price()),
+                limit_offset: self.bool().then(|| self.price()),
+            }),
+            _ => PriceSpec::Peg(PegSpec {
+                ref_price: PegRefPrice::from_u8(self.u8() % 4).unwrap_or(PegRefPrice::Midpoint),
+                offset: self.bool().then(|| self.price()),
+            }),
+        }
+    }
+
+    pub fn field_update<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> FieldUpdate<T> {
+        match self.u8() % 3 {
+            0 => FieldUpdate::Keep,
+            1 => FieldUpdate::Set(f(self)),
+            _ => FieldUpdate::Clear,
+        }
+    }
+
+    pub fn restatement_reason(&mut self) -> ExecRestatementReason {
+        match self.u8() % 8 {
+            0 => ExecRestatementReason::GtCorporateAction,
+            1 => ExecRestatementReason::GtRenewal,
+            2 => ExecRestatementReason::VerbalChange,
+            3 => ExecRestatementReason::Repricing,
+            4 => ExecRestatementReason::BrokerOption,
+            5 => ExecRestatementReason::PartialDecline,
+            6 => ExecRestatementReason::TriggerActivated,
+            _ => ExecRestatementReason::Other,
         }
     }
 }

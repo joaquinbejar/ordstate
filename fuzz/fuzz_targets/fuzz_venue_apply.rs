@@ -65,7 +65,8 @@ fuzz_target!(|data: &[u8]| {
                         limit_offset: cur.bool().then(|| cur.price()),
                     }),
                     _ => PriceSpec::Peg(PegSpec {
-                        ref_price: PegRefPrice::from_u8(cur.u8() % 4).unwrap_or(PegRefPrice::Midpoint),
+                        ref_price: PegRefPrice::from_u8(cur.u8() % 4)
+                            .unwrap_or(PegRefPrice::Midpoint),
                         offset: cur.bool().then(|| cur.price()),
                     }),
                 };
@@ -209,7 +210,9 @@ fuzz_target!(|data: &[u8]| {
             13 => VenueInput::EngineExpire {
                 key,
                 exec_id: cur.exec_id(),
-                expected_deadline_rev: cur.bool().then(|| DeadlineRev::new(u64::from(cur.u8() % 4))),
+                expected_deadline_rev: cur
+                    .bool()
+                    .then(|| DeadlineRev::new(u64::from(cur.u8() % 4))),
                 ts,
             },
             14 => VenueInput::VenueTimer {
