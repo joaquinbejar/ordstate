@@ -1128,7 +1128,9 @@ fn test_all_37_output_payload_encodings_and_worst_case_arena_bound() {
         assert_eq!(writer.written(), out.arena_bytes());
     }
 
-    // Worst-case arena bound proof: EmitExecReport with 5x64B IDs + 144B EventTerms = 464B <= 1024B.
+    // Worst-case arena bound proof:
+    // 1) Theoretical maximum single-call encoding: 1x EmitExecReport (5x64B IDs + 144B EventTerms = 464B)
+    //    + 2x EmitCancelReject (2 x 3x64B IDs = 384B) = 848B <= 1024B.
     let max_bytes = [b'X'; 64];
     let worst_report = VenueOutput::EmitExecReport {
         order_key: Some(key),
@@ -1149,10 +1151,269 @@ fn test_all_37_output_payload_encodings_and_worst_case_arena_bound() {
         venue_order_id: Some(VenueOrderId::try_new(&max_bytes).expect("max")),
         event_terms: Some(sample_terms),
     };
+    let worst_cxl_rej = VenueOutput::EmitCancelReject {
+        order_key: Some(key),
+        ord_status: OrdStatus::Expired,
+        venue_code: 0,
+        cl_ord_id: ClOrdId::try_new(&max_bytes).expect("max"),
+        orig_cl_ord_id: ClOrdId::try_new(&max_bytes).expect("max"),
+        venue_order_id: Some(VenueOrderId::try_new(&max_bytes).expect("max")),
+        response_to: CxlRejResponseTo::Cancel,
+        cxl_rej_reason: CxlRejReason::TooLateToCancel,
+    };
     let mut arena = [0u8; MAX_ARENA_BYTES_PER_CALL];
     let mut writer = ArenaWriter::new(&mut arena);
-    let _ = encode_venue_output(&worst_report, &mut writer).expect("worst-case encode");
-    assert_eq!(writer.written(), 5 * 64 + 144);
-    assert_eq!(writer.written(), worst_report.arena_bytes());
+    let _ = encode_venue_output(&worst_report, &mut writer).expect("worst-case report");
+    let _ = encode_venue_output(&worst_cxl_rej, &mut writer).expect("worst-case cxl rej 1");
+    let _ = encode_venue_output(&worst_cxl_rej, &mut writer).expect("worst-case cxl rej 2");
+    assert_eq!(writer.written(), 464 + 192 + 192);
+    assert_eq!(writer.written(), 848);
     assert!(writer.written() <= MAX_ARENA_BYTES_PER_CALL);
+
+    // 2) Live FFI call with max 64B IDs + simultaneous PendingCancel + PendingReplace + EngineExpire:
+    //    EmitExecReport(Expired) [336B] + 2x EmitCancelReject [384B] + CancelTimer [0B] = 720B.
+    //    Prove atomic BUFFER_TOO_SMALL at 719B leaves order untouched, and retry at 720B succeeds!
+    unsafe {
+        let cfg = ordstate_config_t {
+            struct_size: size_of::<ordstate_config_t>() as u32,
+            max_orders: 8,
+            max_aliases: 32,
+            max_aliases_per_order: 8,
+            max_ledger_entries: 32,
+            max_execs_per_order: 8,
+            max_seen_reports: 32,
+            allow_venue_ledger_eviction: 0,
+            emit_pending_cancel_report: 0,
+            _reserved: [0; 6],
+            hash_seed: [0x55; 16],
+        };
+        let mut h: *mut ordstate_venue_t = core::ptr::null_mut();
+        assert_eq!(
+            ordstate_venue_create(&cfg, &mut h, core::ptr::null_mut()),
+            ORDSTATE_STATUS_OK
+        );
+        let mut out_buf = [ordstate_output_t::zeroed(); MAX_OUTPUTS_PER_CALL];
+        let mut full_arena = [0u8; MAX_ARENA_BYTES_PER_CALL];
+        let mut outcome = ordstate_outcome_t {
+            struct_size: size_of::<ordstate_outcome_t>() as u32,
+            ..ordstate_outcome_t::default()
+        };
+
+        let cl_init = [b'A'; 64];
+        let cl_rpl = [b'B'; 64];
+        let cl_cxl = [b'C'; 64];
+        let vid_max = [b'V'; 64];
+        let inst_max = [b'I'; 64];
+        let ex_new = [b'1'; 64];
+        let ex_ack = [b'2'; 64];
+        let ex_rpl = [b'3'; 64];
+        let ex_cxl = [b'4'; 64];
+        let ex_exp = [b'5'; 64];
+
+        let b64 = |arr: &[u8; 64]| ordstate_bytes_t {
+            ptr: arr.as_ptr(),
+            len: 64,
+        };
+
+        let cnew = ordstate_venue_client_new_t {
+            struct_size: size_of::<ordstate_venue_client_new_t>() as u32,
+            _pad0: 0,
+            cl_ord_id: b64(&cl_init),
+            report_exec_id: b64(&ex_new),
+            instrument_id: b64(&inst_max),
+            side: 0,
+            ord_type: 1, // Limit
+            tif: 0,      // Day
+            term_price_scale: 2,
+            term_qty_scale: 0,
+            has_expire_at: 1,
+            _pad1: [0; 2],
+            qty: ordstate_qty_t {
+                mantissa: 100,
+                scale: 0,
+                _pad: [0; 7],
+            },
+            limit_px: ordstate_opt_price_t {
+                mantissa: 10_000,
+                scale: 2,
+                is_some: 1,
+                _pad: [0; 6],
+            },
+            stop_px: ordstate_opt_price_t::default(),
+            expire_at: 5_000,
+            exec_inst: 0,
+            _pad2: 0,
+            display_qty: ordstate_opt_qty_t::default(),
+            min_qty: ordstate_opt_qty_t::default(),
+            price_spec: ordstate_price_spec_t::default(),
+            user_data: 0,
+            ts: 1,
+        };
+        assert_eq!(
+            ordstate_venue_on_client_new(
+                h,
+                &cnew,
+                out_buf.as_mut_ptr(),
+                out_buf.len(),
+                size_of::<ordstate_output_t>(),
+                full_arena.as_mut_ptr(),
+                full_arena.len(),
+                &mut outcome,
+                core::ptr::null_mut(),
+            ),
+            ORDSTATE_STATUS_OK
+        );
+        let ok = outcome.order_key;
+
+        let ack = ordstate_venue_accept_new_t {
+            struct_size: size_of::<ordstate_venue_accept_new_t>() as u32,
+            _pad0: 0,
+            key: ok,
+            exec_id: b64(&ex_ack),
+            venue_order_id: b64(&vid_max),
+            ts: 2,
+        };
+        assert_eq!(
+            ordstate_venue_on_engine_accept_new(
+                h,
+                &ack,
+                out_buf.as_mut_ptr(),
+                out_buf.len(),
+                size_of::<ordstate_output_t>(),
+                full_arena.as_mut_ptr(),
+                full_arena.len(),
+                &mut outcome,
+                core::ptr::null_mut(),
+            ),
+            ORDSTATE_STATUS_OK
+        );
+
+        let crpl = ordstate_venue_client_replace_t {
+            struct_size: size_of::<ordstate_venue_client_replace_t>() as u32,
+            _pad0: 0,
+            cl_ord_id: b64(&cl_rpl),
+            orig_cl_ord_id: b64(&cl_init),
+            report_exec_id: b64(&ex_rpl),
+            new_qty: ordstate_qty_t {
+                mantissa: 120,
+                scale: 0,
+                _pad: [0; 7],
+            },
+            new_limit_px: ordstate_field_update_price_t::default(),
+            new_stop_px: ordstate_field_update_price_t::default(),
+            new_expire_at: ordstate_field_update_u64_t::default(),
+            new_display_qty: ordstate_field_update_qty_t::default(),
+            new_min_qty: ordstate_field_update_qty_t::default(),
+            new_price_spec: ordstate_field_update_price_spec_t::default(),
+            ts: 3,
+        };
+        assert_eq!(
+            ordstate_venue_on_client_replace(
+                h,
+                &crpl,
+                out_buf.as_mut_ptr(),
+                out_buf.len(),
+                size_of::<ordstate_output_t>(),
+                full_arena.as_mut_ptr(),
+                full_arena.len(),
+                &mut outcome,
+                core::ptr::null_mut(),
+            ),
+            ORDSTATE_STATUS_OK
+        );
+
+        let ccxl = ordstate_venue_client_cancel_t {
+            struct_size: size_of::<ordstate_venue_client_cancel_t>() as u32,
+            _pad0: 0,
+            cl_ord_id: b64(&cl_cxl),
+            orig_cl_ord_id: b64(&cl_init),
+            report_exec_id: b64(&ex_cxl),
+            ts: 4,
+        };
+        assert_eq!(
+            ordstate_venue_on_client_cancel(
+                h,
+                &ccxl,
+                out_buf.as_mut_ptr(),
+                out_buf.len(),
+                size_of::<ordstate_output_t>(),
+                full_arena.as_mut_ptr(),
+                full_arena.len(),
+                &mut outcome,
+                core::ptr::null_mut(),
+            ),
+            ORDSTATE_STATUS_OK
+        );
+
+        let exp = ordstate_venue_expire_t {
+            struct_size: size_of::<ordstate_venue_expire_t>() as u32,
+            _pad0: 0,
+            key: ok,
+            exec_id: b64(&ex_exp),
+            expected_deadline_rev: 0,
+            has_expected_deadline_rev: 0,
+            _pad1: [0; 7],
+            ts: 5_000,
+        };
+
+        // Call with 719B arena (1 byte short!) -> BUFFER_TOO_SMALL, state MUST remain intact!
+        let mut short_arena = [0u8; 719];
+        assert_eq!(
+            ordstate_venue_on_engine_expire(
+                h,
+                &exp,
+                out_buf.as_mut_ptr(),
+                out_buf.len(),
+                size_of::<ordstate_output_t>(),
+                short_arena.as_mut_ptr(),
+                short_arena.len(),
+                &mut outcome,
+                core::ptr::null_mut(),
+            ),
+            ORDSTATE_STATUS_BUFFER_TOO_SMALL
+        );
+        assert_eq!(outcome.outputs_required, 3);
+        assert_eq!(outcome.arena_required, 720);
+
+        let mut view = ordstate_order_view_t {
+            struct_size: size_of::<ordstate_order_view_t>() as u32,
+            ..ordstate_order_view_t::default()
+        };
+        assert_eq!(
+            ordstate_venue_get_order(h, ok, &mut view, core::ptr::null_mut()),
+            ORDSTATE_STATUS_OK
+        );
+        assert_eq!(view.closure, 0); // Still Open!
+        assert_eq!(view.has_pending_cancel, 1);
+        assert_eq!(view.has_pending_replace, 1);
+
+        // Retry with exact 720B arena -> OK, writes 4 outputs (EmitExecReport + 2x EmitCancelReject + CancelTimer).
+        let mut exact_arena = [0u8; 720];
+        assert_eq!(
+            ordstate_venue_on_engine_expire(
+                h,
+                &exp,
+                out_buf.as_mut_ptr(),
+                out_buf.len(),
+                size_of::<ordstate_output_t>(),
+                exact_arena.as_mut_ptr(),
+                exact_arena.len(),
+                &mut outcome,
+                core::ptr::null_mut(),
+            ),
+            ORDSTATE_STATUS_OK
+        );
+        assert_eq!(outcome.outputs_written, 3);
+        assert_eq!(outcome.arena_written, 720);
+
+        assert_eq!(
+            ordstate_venue_get_order(h, ok, &mut view, core::ptr::null_mut()),
+            ORDSTATE_STATUS_OK
+        );
+        assert_eq!(view.closure, 3); // Expired
+        assert_eq!(view.has_pending_cancel, 0);
+        assert_eq!(view.has_pending_replace, 0);
+
+        ordstate_venue_free(h);
+    }
 }
