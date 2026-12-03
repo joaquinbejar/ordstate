@@ -1387,7 +1387,7 @@ fn test_all_37_output_payload_encodings_and_worst_case_arena_bound() {
         assert_eq!(view.has_pending_cancel, 1);
         assert_eq!(view.has_pending_replace, 1);
 
-        // Retry with exact 720B arena -> OK, writes 4 outputs (EmitExecReport + 2x EmitCancelReject + CancelTimer).
+        // Retry with exact 720B arena -> OK, writes 3 outputs (EmitExecReport + 2x EmitCancelReject).
         let mut exact_arena = [0u8; 720];
         assert_eq!(
             ordstate_venue_on_engine_expire(

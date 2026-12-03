@@ -2237,6 +2237,9 @@ impl ClientRegistry {
                         stop_px: conv_s,
                         expire_at: res_expire,
                     })?;
+                    if !client_terms_match_ord_type(&next) {
+                        staged.push(ClientOutput::InvalidTermsForOrdType { order_key: key })?;
+                    }
                 }
                 Err(_) => {
                     next.needs_reconciliation = true;
@@ -2661,6 +2664,9 @@ impl ClientRegistry {
                         },
                         expire_at: next.expire_at,
                     })?;
+                    if !client_terms_match_ord_type(&next) {
+                        staged.push(ClientOutput::InvalidTermsForOrdType { order_key: key })?;
+                    }
                 }
                 Err(_) => {
                     next.needs_reconciliation = true;
@@ -3442,14 +3448,29 @@ impl ClientRegistry {
         if next.ord_type.is_stop_like() {
             next.is_triggered = snapshot.is_triggered;
         }
+        let mut invalid_terms_emitted = false;
         if snapshot.exec_inst.has_unknown_bits() {
             staged.push(ClientOutput::UnknownExecInst {
                 order_key: key,
                 raw_bits: snapshot.exec_inst.bits(),
             })?;
         }
-        next.exec_inst = snapshot.exec_inst;
-        next.price_spec = snapshot.price_spec;
+        // `exec_inst` is immutable for the order's life; a snapshot with `NONE` (0)
+        // means the broker did not echo execution instructions, so preserve stored flags.
+        if snapshot.exec_inst != ExecInstFlags::NONE {
+            if (snapshot.exec_inst.bits() & ExecInstFlags::KNOWN_MASK)
+                != (next.exec_inst.bits() & ExecInstFlags::KNOWN_MASK)
+            {
+                staged.push(ClientOutput::InvalidTermsForOrdType { order_key: key })?;
+                invalid_terms_emitted = true;
+            }
+            next.exec_inst = snapshot.exec_inst;
+        }
+        // Likewise, a snapshot with `PriceSpec::None` preserves an existing trailing/peg spec
+        // when the broker status query omits it.
+        if snapshot.price_spec != PriceSpec::None {
+            next.price_spec = snapshot.price_spec;
+        }
 
         let mut new_acc_q = next.accepted_qty_scale.max(snapshot.order_qty.scale());
         if let Some(dq) = snapshot.display_qty {
@@ -3483,6 +3504,9 @@ impl ClientRegistry {
             next.display_qty = dq;
             next.min_qty = mq;
             next.expire_at = snapshot.expire_at;
+        }
+        if !invalid_terms_emitted && !client_terms_match_ord_type(&next) {
+            staged.push(ClientOutput::InvalidTermsForOrdType { order_key: key })?;
         }
 
         // Compute once-only LevelAdjusted delta.
@@ -3672,7 +3696,26 @@ impl ClientRegistry {
 
         let needs_timer = !snapshot.closure.is_closed() && snapshot.expire_at.is_some();
         let has_unknown_exec_inst = snapshot.exec_inst.has_unknown_bits();
-        let req_outputs = 1 + usize::from(needs_timer) + usize::from(has_unknown_exec_inst);
+        let has_invalid_terms = validate_order_terms(
+            snapshot.ord_type,
+            snapshot.tif,
+            snapshot.is_triggered && snapshot.ord_type.is_stop_like(),
+            ExecInstFlags::from_bits(snapshot.exec_inst.bits() & ExecInstFlags::KNOWN_MASK),
+            raw_qty,
+            raw_limit,
+            raw_stop,
+            raw_display,
+            raw_min,
+            snapshot.price_spec,
+            snapshot.expire_at,
+            p_scale,
+            true,
+        )
+        .is_err();
+        let req_outputs = 1
+            + usize::from(needs_timer)
+            + usize::from(has_unknown_exec_inst)
+            + usize::from(has_invalid_terms);
         if out_buf.len() < req_outputs {
             return Err(StorageError::BufferTooSmall {
                 outputs_required: req_outputs,
@@ -3754,6 +3797,9 @@ impl ClientRegistry {
                 order_key: key,
                 raw_bits: snapshot.exec_inst.bits(),
             })?;
+        }
+        if has_invalid_terms {
+            staged.push(ClientOutput::InvalidTermsForOrdType { order_key: key })?;
         }
         if needs_timer {
             if let Some(exp) = snapshot.expire_at {
@@ -3889,6 +3935,26 @@ impl ClientRegistry {
             outputs_written: written,
         })
     }
+}
+
+#[inline]
+fn client_terms_match_ord_type(order: &OrderState) -> bool {
+    validate_order_terms(
+        order.ord_type,
+        order.tif,
+        order.is_triggered,
+        ExecInstFlags::from_bits(order.exec_inst.bits() & ExecInstFlags::KNOWN_MASK),
+        order.order_qty,
+        order.limit_px,
+        order.stop_px,
+        order.display_qty,
+        order.min_qty,
+        order.price_spec,
+        order.expire_at,
+        order.accepted_price_scale,
+        true,
+    )
+    .is_ok()
 }
 
 #[inline]

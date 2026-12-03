@@ -312,7 +312,7 @@ fn main() {
 
     tape.verify_replay(&[k1, k2, k3]);
     println!(
-        "PASS: FIX 4.4 Appendix D races & OrderNotFound semantics verified ({} tape records replayed).",
+        "PASS: FIX 4.4 Appendix D races (as mapped in docs/fix-deviations.md) & OrderNotFound semantics passed ({} tape records replayed).",
         tape.entries.len()
     );
 }

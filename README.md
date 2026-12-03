@@ -22,7 +22,7 @@ A deterministic, zero-allocation, embeddable order state machine written in Rust
 - **Exact Fixed-Point Financial Arithmetic**: Pure integer fixed-point quantities (`Qty`, `NonZeroQty`, `i64` with explicit scale `0..=12`), prices (`Price`), and `i128` accumulated notional (`RawNotional`) with checked arithmetic—zero floating-point rounding and zero silent saturation.
 - **Pure & Deterministic Core**: `ordstate-core` enforces `#![forbid(unsafe_code)]` and `#![deny(missing_docs)]`, performs no I/O, holds no global mutable state, reads no wall clocks, and ships a canonical input-log replay codec (`REPLAY_SCHEMA_VERSION = 1`) with a deterministic SHA-256 `config_digest`.
 - **Polyglot Native ABI (`v0.2`)**: `ordstate-ffi` exports 65 `extern "C"` symbols with an auto-generated C11 header (`ordstate.h`), a zero-overhead C++20 RAII wrapper (`ordstate.hpp`), Go `cgo` integration, and Java 22 Panama Foreign Function & Memory (FFM) support.
-- **Machine-Checked Specifications**: Exhaustive transition tables (`docs/transitions.md`), C11 `_Static_assert` layout canaries across all 60 concrete ABI structs, Miri verification, AddressSanitizer/UBSan test suites, and 5 `cargo-fuzz` targets.
+- **Machine-Checked Specifications**: Exhaustive transition tables (`docs/transitions.md`, 701 generated transitions), C11 `_Static_assert` layout canaries across all 60 concrete ABI structs (plus 2 opaque handles), Miri verification, AddressSanitizer/UBSan test suites, and 5 `cargo-fuzz` targets.
 
 ## Design Goals
 
@@ -141,7 +141,7 @@ All prices and quantities use signed 64-bit integer mantissas (`i64`) with expli
 | 8 | `closure == Open && ack == Acknowledged` | `New` (`'0'`) |
 | 9 | `closure == Open && ack == Unacknowledged` | `PendingNew` (`'A'`) |
 
-Transition dispatch operates strictly on the underlying product state, never on projected `OrdStatus`. See [docs/fix-deviations.md](docs/fix-deviations.md) for the verified FIX 4.4 Appendix D precedence rules and intentional refinements.
+Transition dispatch operates strictly on the underlying product state, never on projected `OrdStatus`. See [docs/fix-deviations.md](docs/fix-deviations.md) for the FIX 4.4 Appendix D precedence rules as mapped in `ordstate` and intentional refinements.
 
 ### Perspective Invariants
 
@@ -209,7 +209,7 @@ Key reading notes:
 ordstate-cpp (header-only C++20 RAII wrapper; zero business logic)
       │
       ▼  #include "ordstate.h"
-ordstate-ffi (cdylib + staticlib; ONLY crate with unsafe; 64 C11 symbols)
+ordstate-ffi (cdylib + staticlib; ONLY crate with unsafe; 65 C11 symbols)
       │
       ▼  Rust crate dependency
 ordstate-core (pure Rust; #![forbid(unsafe_code)]; no I/O, clocks, threads, async)
@@ -222,12 +222,12 @@ ordstate/
 │   │   ├── types/          # Fixed-point Qty/Price, IDs, enums, config, outcomes, timestamps
 │   │   ├── state/          # Orthogonal OrderState, invariants, execution ledger
 │   │   ├── storage/        # Generational Slab and keyed open-addressing AliasIndex
-│   │   ├── venue/          # VenueRegistry, 17 VenueInput variants, VenueOutput
+│   │   ├── venue/          # VenueRegistry, 18 VenueInput variants, VenueOutput
 │   │   ├── client/         # ClientRegistry, 20 ClientInput variants, watermark reconciler
 │   │   └── replay/         # Canonical binary input codec + SHA-256 config_digest
 │   ├── benches/            # Criterion latency benchmarks + p50/p99 percentile suite
 │   └── tests/              # Transition tables, property tests, trace replay harness
-├── ordstate-ffi/           # C11 FFI crate (64 exported symbols, panic-safe boundary)
+├── ordstate-ffi/           # C11 FFI crate (65 exported symbols, panic-safe boundary)
 │   ├── include/ordstate.h  # cbindgen-generated C11 header
 │   └── tests/              # C11 (ASan/UBSan + layout canaries), Go (cgo -race), Java 22 (FFM), zero-alloc
 ├── ordstate-cpp/           # Header-only C++20 RAII wrapper (include/ordstate.hpp)
@@ -247,12 +247,12 @@ You can build a minimal single-perspective core by disabling default features:
 
 ```toml
 [dependencies]
-ordstate-core = { version = "0.1", default-features = false, features = ["client"] }
+ordstate-core = { version = "0.2", default-features = false, features = ["client"] }
 ```
 
 ## Status
 
-`ordstate` is currently at **`v0.1.0`** (**ABI `0.1`**, pre-1.0). All local verification gates—unit/property suites, zero-allocation coverage across all 37 inputs, generated transition tables, C11/C++20 ASan+UBSan tests, Miri FFI tests, Go `cgo -race` tests, MSRV 1.85.0, feature-matrix builds, and fuzz target compilation—pass. ABI `1.0` will be frozen after production trace validation and multi-consumer soak verification.
+`ordstate` is currently at **`v0.2.0`** (**ABI `0.2`**, pre-1.0). All verification gates—unit/property suites, zero-allocation coverage across all 38 inputs, generated transition tables (701 transitions), C11/C++20 ASan+UBSan tests, Miri FFI tests, Go `cgo -race` tests, Java 22 Panama FFM tests, Windows LLP64 layout canaries, MSRV 1.85.0, feature-matrix builds, and fuzz target compilation—pass. ABI `1.0` will be frozen after production trace validation and multi-consumer soak verification.
 
 ## Quick Start
 
@@ -262,7 +262,7 @@ Add `ordstate-core` to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-ordstate-core = "0.1"
+ordstate-core = "0.2"
 ```
 
 #### Venue Perspective (`VenueRegistry`)
@@ -413,12 +413,12 @@ Representative single-threaded latencies measured on Apple Silicon (release prof
 
 ### Memory & Allocation Guarantees
 
-- **Zero Hot-Path Heap Allocations**: Verified by [`ordstate-ffi/tests/zero_alloc.rs`](ordstate-ffi/tests/zero_alloc.rs) using a custom `#[global_allocator]` counting wrapper across all **37 inputs** (17 venue + 20 client).
+- **Zero Hot-Path Heap Allocations**: Verified by [`ordstate-ffi/tests/zero_alloc.rs`](ordstate-ffi/tests/zero_alloc.rs) using a custom `#[global_allocator]` counting wrapper across all **38 inputs** (18 venue + 20 client).
 - **Predictable O(1) Storage**: Generational `Slab` + keyed open-addressing `AliasIndex` + fixed-capacity `LedgerPool` eliminate pointer chasing and dynamic resizing during trading hours.
 
 ## Documentation & Specifications
 
-- [**Transition Tables (`docs/transitions.md`)**](docs/transitions.md) — Machine-generated reference of all 669 venue and client state transitions, verified on every CI run via `make transitions-check`.
+- [**Transition Tables (`docs/transitions.md`)**](docs/transitions.md) — Machine-generated reference of all 701 venue and client state transitions, verified on every CI run via `make transitions-check`.
 - [**C11 ABI Specification (`docs/abi.md`)**](docs/abi.md) — Memory ownership, error codes, thread-safety contract, struct layout stability, and symbol inventory for `ordstate-ffi`.
 - [**FIX 4.4 Deviations (`docs/fix-deviations.md`)**](docs/fix-deviations.md) — Explicit catalog of intentional refinements over FIX 4.4 Appendix D.
 

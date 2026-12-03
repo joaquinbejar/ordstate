@@ -30,6 +30,7 @@
 - `ordstate_output_t` is strictly 128 bytes (`align(8)`): 24-byte header (`struct_size`, `kind`, `sub_kind`, `ord_status`, `exec_type`, `order_key`, `venue_code`, `reason_code`, `flags`, `_hdr_pad[2]`) + 104-byte zero-padded payload.
 - All event-scoped identifier bytes are copied into the caller-owned `out_arena` and referenced via `ordstate_span_t { offset, len }`.
 - Immutable event terms (`ordstate_event_terms_t`, 144 bytes) are written into `out_arena` on `EmitExecReport` (`payload[88..96]`, `{0, 0}` when no order slot exists on rejected `ClientNewOrder`) and `SendNewOrder` (`payload[56..64]`). Tri-state replace intent (`ordstate_replace_terms_t`, 144 bytes) is written into `out_arena` on `SendReplaceRequest` (`payload[64..72]`). Because `out_arena` is a `uint8_t*` byte buffer with no alignment guarantee, callers MUST decode these blocks via `memcpy` into aligned local storage.
+- Internal core `OrderState` footprint is pinned at **832 bytes** on 64-bit targets (`test_order_state_exact_size`).
 
 ## 5. Exported Symbol Inventory (65 Functions)
 

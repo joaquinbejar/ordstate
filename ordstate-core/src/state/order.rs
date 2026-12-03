@@ -583,4 +583,11 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn test_order_state_exact_size() {
+        // Pin exact `OrderState` size so any accidental growth is caught immediately.
+        let sz = core::mem::size_of::<OrderState>();
+        assert_eq!(sz, 832, "unexpected OrderState size: {sz} bytes");
+    }
 }

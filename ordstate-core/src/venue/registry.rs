@@ -2027,6 +2027,11 @@ impl VenueRegistry {
         if restate_rev == 0 {
             return Err(OrdstateError::validation("restate_rev must be > 0"));
         }
+        if reason == ExecRestatementReason::TriggerActivated {
+            return Err(OrdstateError::validation(
+                "engine restate cannot use TriggerActivated; use EngineTriggerStop",
+            ));
+        }
         let mut next = *self.slab.get(key)?;
         // Check monotonic restate_rev BEFORE !is_triggered so stale retries after trigger
         // return Ignored(Stale) instead of InvalidTransition.

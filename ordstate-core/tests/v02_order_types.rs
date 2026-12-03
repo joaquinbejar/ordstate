@@ -987,3 +987,262 @@ fn test_v02_replay_schema_v0_rejected_with_unsupported_schema_version() {
         })
     );
 }
+
+#[test]
+fn test_v02_l5_engine_restate_rejects_trigger_activated_reason() {
+    let cfg = RegistryConfig::for_orders(8, [0x51; 16]);
+    let mut vreg = VenueRegistry::try_new(cfg).expect("vreg");
+    let mut vbuf = [None; MAX_OUTPUTS_PER_CALL];
+
+    let vk = vreg
+        .apply(
+            VenueInput::ClientNewOrder {
+                cl_ord_id: cl("L5-1"),
+                report_exec_id: ex("L5-R1"),
+                instrument_id: inst("NVDA"),
+                side: Side::Sell,
+                ord_type: OrdType::TrailingStop,
+                tif: TimeInForce::Gtc,
+                term_price_scale: 2,
+                term_qty_scale: 0,
+                qty: qty(100),
+                limit_px: None,
+                stop_px: None,
+                expire_at: None,
+                exec_inst: ExecInstFlags::NONE,
+                display_qty: None,
+                min_qty: None,
+                price_spec: PriceSpec::Trail(TrailSpec {
+                    offset: TrailOffset::Bps(100),
+                    limit_offset: None,
+                }),
+                user_data: UserData(0),
+                ts: Timestamp(1),
+            },
+            &mut vbuf,
+        )
+        .expect("new")
+        .key
+        .expect("vk");
+    let _ = vreg
+        .apply(
+            VenueInput::EngineAcceptNew {
+                key: vk,
+                exec_id: ex("L5-A1"),
+                venue_order_id: vid("L5-V1"),
+                ts: Timestamp(2),
+            },
+            &mut vbuf,
+        )
+        .expect("ack");
+
+    let err = vreg
+        .apply(
+            VenueInput::EngineRestate {
+                key: vk,
+                exec_id: ex("L5-RS1"),
+                reason: ExecRestatementReason::TriggerActivated,
+                restate_rev: 1,
+                new_stop_px: px(10000),
+                ts: Timestamp(3),
+            },
+            &mut vbuf,
+        )
+        .expect_err("EngineRestate must reject TriggerActivated");
+    assert!(matches!(err, OrdstateError::Validation(_)));
+    assert!(!vreg.get_order(vk).expect("v").is_triggered);
+}
+
+#[test]
+fn test_v02_l3_invalid_terms_for_ord_type_and_l4_snapshot_preserves_omitted_fields() {
+    let cfg = RegistryConfig::for_orders(8, [0x52; 16]);
+    let mut creg = ClientRegistry::try_new(cfg).expect("creg");
+    let mut cbuf = [None; MAX_OUTPUTS_PER_CALL];
+
+    // 1. L3: Limit order receiving OnRestated with stop_px + Peg spec emits InvalidTermsForOrdType.
+    let ck_lim = creg
+        .apply(
+            ClientInput::SendNew {
+                cl_ord_id: cl("L3-LIM"),
+                instrument_id: inst("AAPL"),
+                side: Side::Buy,
+                ord_type: OrdType::Limit,
+                tif: TimeInForce::Gtc,
+                term_price_scale: 2,
+                term_qty_scale: 0,
+                qty: nz_qty(100),
+                limit_px: Some(px(15000)),
+                stop_px: None,
+                expire_at: None,
+                exec_inst: ExecInstFlags::from_bits(ExecInstFlags::ALL_OR_NONE),
+                display_qty: None,
+                min_qty: None,
+                price_spec: PriceSpec::None,
+                user_data: UserData(0),
+                ts: Timestamp(1),
+            },
+            &mut cbuf,
+        )
+        .expect("new")
+        .key
+        .expect("ck_lim");
+
+    let r_rest = creg
+        .apply(
+            ClientInput::OnRestated {
+                target: OrderRef::Key(ck_lim),
+                cl_ord_id: None,
+                venue_order_id: Some(vid("VL3-1")),
+                obs_boundary: ObsBoundary::try_new(1, 1).ok(),
+                restatement_reason: ExecRestatementReason::BrokerOption,
+                triggered: false,
+                new_qty: None,
+                new_limit_px: None,
+                new_stop_px: Some(px(14900)),
+                new_display_qty: FieldUpdate::Keep,
+                new_min_qty: FieldUpdate::Keep,
+                new_price_spec: FieldUpdate::Set(PriceSpec::Peg(PegSpec {
+                    ref_price: PegRefPrice::Midpoint,
+                    offset: None,
+                })),
+                reported_status: None,
+                ts: Timestamp(2),
+            },
+            &mut cbuf,
+        )
+        .expect("restated");
+    assert!(
+        cbuf[..r_rest.outputs_written]
+            .iter()
+            .flatten()
+            .any(|o| matches!(o, ClientOutput::InvalidTermsForOrdType { .. })),
+        "OnRestated with mismatched terms must emit InvalidTermsForOrdType"
+    );
+
+    // 2. L4: Authoritative snapshot with exec_inst == NONE preserves stored ALL_OR_NONE!
+    let r_snap = creg
+        .apply(
+            ClientInput::OnOrderSnapshot {
+                target: OrderRef::Key(ck_lim),
+                cl_ord_id: None,
+                venue_order_id: None,
+                snapshot: OrderSnapshot {
+                    side: Side::Buy,
+                    ord_type: OrdType::Limit,
+                    tif: TimeInForce::Gtc,
+                    ack: AckState::Acknowledged,
+                    closure: ClosureState::Open,
+                    reported_status: Some(ReportedStatus::new(b'0')),
+                    order_qty: nz_qty(100),
+                    limit_px: Some(px(15000)),
+                    stop_px: None,
+                    expire_at: None,
+                    is_triggered: false,
+                    exec_inst: ExecInstFlags::NONE, // broker omitted exec_inst
+                    display_qty: Some(nz_qty(500)), // invalid: > order_qty -> L3!
+                    min_qty: None,
+                    price_spec: PriceSpec::None,
+                    cum_qty: qty(0),
+                    leaves_qty: Some(qty(100)),
+                    avg_px: None,
+                    obs_boundary: ObsBoundary::try_new(1, 2).ok(),
+                },
+                authoritative: true,
+                cutover_proven: true,
+                resolved_cancel_req_id: None,
+                resolved_replace_req_id: None,
+                ts: Timestamp(3),
+            },
+            &mut cbuf,
+        )
+        .expect("snap");
+    assert!(
+        creg.get_order(ck_lim)
+            .expect("v")
+            .exec_inst
+            .is_all_or_none(),
+        "snapshot with exec_inst=0 must preserve ALL_OR_NONE"
+    );
+    assert!(
+        cbuf[..r_snap.outputs_written]
+            .iter()
+            .flatten()
+            .any(|o| matches!(o, ClientOutput::InvalidTermsForOrdType { .. })),
+        "snapshot with display_qty > order_qty must emit InvalidTermsForOrdType"
+    );
+
+    // 3. L4: TrailingStop + snapshot with PriceSpec::None preserves stored TrailSpec!
+    let trail_spec = PriceSpec::Trail(TrailSpec {
+        offset: TrailOffset::Bps(100),
+        limit_offset: None,
+    });
+    let ck_tr = creg
+        .apply(
+            ClientInput::SendNew {
+                cl_ord_id: cl("L4-TR"),
+                instrument_id: inst("NVDA"),
+                side: Side::Sell,
+                ord_type: OrdType::TrailingStop,
+                tif: TimeInForce::Gtc,
+                term_price_scale: 2,
+                term_qty_scale: 0,
+                qty: nz_qty(50),
+                limit_px: None,
+                stop_px: None,
+                expire_at: None,
+                exec_inst: ExecInstFlags::NONE,
+                display_qty: None,
+                min_qty: None,
+                price_spec: trail_spec,
+                user_data: UserData(0),
+                ts: Timestamp(4),
+            },
+            &mut cbuf,
+        )
+        .expect("new tr")
+        .key
+        .expect("ck_tr");
+
+    let _ = creg
+        .apply(
+            ClientInput::OnOrderSnapshot {
+                target: OrderRef::Key(ck_tr),
+                cl_ord_id: None,
+                venue_order_id: Some(vid("VL4-TR")),
+                snapshot: OrderSnapshot {
+                    side: Side::Sell,
+                    ord_type: OrdType::TrailingStop,
+                    tif: TimeInForce::Gtc,
+                    ack: AckState::Acknowledged,
+                    closure: ClosureState::Open,
+                    reported_status: Some(ReportedStatus::new(b'0')),
+                    order_qty: nz_qty(50),
+                    limit_px: None,
+                    stop_px: Some(px(12000)),
+                    expire_at: None,
+                    is_triggered: false,
+                    exec_inst: ExecInstFlags::NONE,
+                    display_qty: None,
+                    min_qty: None,
+                    price_spec: PriceSpec::None, // broker omitted trail spec
+                    cum_qty: qty(0),
+                    leaves_qty: Some(qty(50)),
+                    avg_px: None,
+                    obs_boundary: ObsBoundary::try_new(1, 3).ok(),
+                },
+                authoritative: true,
+                cutover_proven: true,
+                resolved_cancel_req_id: None,
+                resolved_replace_req_id: None,
+                ts: Timestamp(5),
+            },
+            &mut cbuf,
+        )
+        .expect("snap tr");
+    assert_eq!(
+        creg.get_order(ck_tr).expect("tr view").price_spec,
+        trail_spec,
+        "snapshot with PriceSpec::None must preserve stored TrailSpec"
+    );
+    creg.check_invariants().expect("creg invariants");
+}

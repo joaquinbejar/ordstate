@@ -824,6 +824,17 @@ fn venue_inputs_for(key: OrderKey, target: AbstractState) -> Vec<(&'static str, 
             },
         ),
         (
+            "EngineRestate",
+            VenueInput::EngineRestate {
+                key,
+                exec_id: eid("E_T_RST"),
+                reason: ExecRestatementReason::BrokerOption,
+                restate_rev: 1,
+                new_stop_px: px(10100),
+                ts: ts(100),
+            },
+        ),
+        (
             "EngineExpire",
             VenueInput::EngineExpire {
                 key,
@@ -1577,9 +1588,9 @@ fn generate_markdown() -> String {
     let v_states = venue_states();
     writeln!(
         out,
-        "## Venue Transitions ({} states x 17 inputs = {} transitions)",
+        "## Venue Transitions ({} states x 18 inputs = {} transitions)",
         v_states.len(),
-        v_states.len() * 17
+        v_states.len() * 18
     )
     .unwrap();
     writeln!(out).unwrap();
@@ -1589,7 +1600,7 @@ fn generate_markdown() -> String {
     for &state in &v_states {
         let (_, probe_key) = build_venue_in_state(state);
         let inputs = venue_inputs_for(probe_key, state);
-        assert_eq!(inputs.len(), 17, "must cover all 17 VenueInput variants");
+        assert_eq!(inputs.len(), 18, "must cover all 18 VenueInput variants");
 
         for (input_name, input) in inputs {
             let (mut reg, key) = build_venue_in_state(state);
@@ -1665,6 +1676,194 @@ fn generate_markdown() -> String {
                 result_str,
                 post_str,
                 outputs_str
+            )
+            .unwrap();
+        }
+    }
+
+    writeln!(out).unwrap();
+
+    // TrailingStopLimit order-class table (Untriggered vs Triggered)
+    writeln!(
+        out,
+        "## Venue TrailingStopLimit Transitions (3 states x 5 inputs = 15 transitions)"
+    )
+    .unwrap();
+    writeln!(out).unwrap();
+    writeln!(out, "| Pre-State | Input | Result | Post-State | Outputs |").unwrap();
+    writeln!(out, "|---|---|---|---|---|").unwrap();
+
+    let build_tsl = |phase: u8| -> (VenueRegistry, OrderKey) {
+        let mut reg =
+            VenueRegistry::try_new(RegistryConfig::for_orders(8, [0x77; 16])).expect("reg");
+        let mut buf = [None; MAX_OUTPUTS_PER_CALL];
+        let k = reg
+            .apply(
+                VenueInput::ClientNewOrder {
+                    cl_ord_id: cid("TSL0"),
+                    report_exec_id: eid("R_TSL0"),
+                    instrument_id: inst("NVDA"),
+                    side: Side::Sell,
+                    ord_type: OrdType::TrailingStopLimit,
+                    tif: TimeInForce::Gtc,
+                    term_price_scale: 2,
+                    term_qty_scale: 0,
+                    qty: q(10),
+                    limit_px: None,
+                    stop_px: None,
+                    expire_at: None,
+                    exec_inst: ExecInstFlags::NONE,
+                    display_qty: None,
+                    min_qty: None,
+                    price_spec: PriceSpec::Trail(TrailSpec {
+                        offset: TrailOffset::Bps(100),
+                        limit_offset: Some(px(-50)),
+                    }),
+                    user_data: UserData(0),
+                    ts: ts(1),
+                },
+                &mut buf,
+            )
+            .expect("new tsl")
+            .key
+            .expect("k");
+        if phase >= 1 {
+            let _ = reg
+                .apply(
+                    VenueInput::EngineAcceptNew {
+                        key: k,
+                        exec_id: eid("A_TSL0"),
+                        venue_order_id: vid("V_TSL0"),
+                        ts: ts(2),
+                    },
+                    &mut buf,
+                )
+                .expect("ack tsl");
+            let _ = reg
+                .apply(
+                    VenueInput::EngineRestate {
+                        key: k,
+                        exec_id: eid("RS_TSL1"),
+                        reason: ExecRestatementReason::BrokerOption,
+                        restate_rev: 1,
+                        new_stop_px: px(10000),
+                        ts: ts(3),
+                    },
+                    &mut buf,
+                )
+                .expect("restate 1");
+        }
+        if phase >= 2 {
+            let _ = reg
+                .apply(
+                    VenueInput::EngineTriggerStop {
+                        key: k,
+                        exec_id: Some(eid("TR_TSL0")),
+                        triggered_stop_px: Some(px(10000)),
+                        activated_limit_px: Some(px(9950)),
+                        ts: ts(4),
+                    },
+                    &mut buf,
+                )
+                .expect("trigger tsl");
+        }
+        (reg, k)
+    };
+
+    for (phase, label) in [
+        (0u8, "TSL/Unack/Open/Untriggered"),
+        (1u8, "TSL/Ack/Open/Untriggered(rev=1)"),
+        (2u8, "TSL/Ack/Open/Triggered(rev=1)"),
+    ] {
+        let (_, k_probe) = build_tsl(phase);
+        let tsl_inputs = vec![
+            (
+                "EngineRestate(rev=1,stale)",
+                VenueInput::EngineRestate {
+                    key: k_probe,
+                    exec_id: eid("RS_STALE"),
+                    reason: ExecRestatementReason::BrokerOption,
+                    restate_rev: 1,
+                    new_stop_px: px(9900),
+                    ts: ts(10),
+                },
+            ),
+            (
+                "EngineRestate(rev=2,fresh)",
+                VenueInput::EngineRestate {
+                    key: k_probe,
+                    exec_id: eid("RS_FRESH"),
+                    reason: ExecRestatementReason::BrokerOption,
+                    restate_rev: 2,
+                    new_stop_px: px(10200),
+                    ts: ts(10),
+                },
+            ),
+            (
+                "EngineTriggerStop",
+                VenueInput::EngineTriggerStop {
+                    key: k_probe,
+                    exec_id: Some(eid("TR_NOW")),
+                    triggered_stop_px: Some(px(10000)),
+                    activated_limit_px: Some(px(9950)),
+                    ts: ts(10),
+                },
+            ),
+            (
+                "EngineFill",
+                VenueInput::EngineFill {
+                    key: k_probe,
+                    exec_id: eid("F_TSL"),
+                    last_qty: nzq(5),
+                    last_px: px(9950),
+                    ts: ts(10),
+                },
+            ),
+            (
+                "EngineAcceptCancel",
+                VenueInput::EngineAcceptCancel {
+                    key: k_probe,
+                    exec_id: eid("C_TSL"),
+                    req_cl_ord_id: None,
+                    ts: ts(10),
+                },
+            ),
+        ];
+        for (in_name, inp) in tsl_inputs {
+            let (mut reg, k) = build_tsl(phase);
+            let mut buf = [None; MAX_OUTPUTS_PER_CALL];
+            let res = reg.apply(inp, &mut buf);
+            reg.check_invariants().expect("tsl invariants");
+            let (result_str, post_str, outputs_str) = match res {
+                Ok(ar) => {
+                    let names: Vec<&'static str> = buf[..ar.outputs_written]
+                        .iter()
+                        .flatten()
+                        .map(venue_output_name)
+                        .collect();
+                    let outs = if names.is_empty() {
+                        "-".to_string()
+                    } else {
+                        names.join(", ")
+                    };
+                    let v = reg.get_order(k).expect("tsl view");
+                    let post = format!(
+                        "`trig={},rev={}` (`{}`)",
+                        u8::from(v.is_triggered),
+                        v.last_restate_rev,
+                        ord_status_code(v.ord_status)
+                    );
+                    (format!("`{}`", outcome_label(ar.outcome)), post, outs)
+                }
+                Err(err) => (
+                    format!("`Err({})`", err_variant_name(&err)),
+                    "-".to_string(),
+                    "-".to_string(),
+                ),
+            };
+            writeln!(
+                out,
+                "| `{label}` | `{in_name}` | {result_str} | {post_str} | {outputs_str} |"
             )
             .unwrap();
         }

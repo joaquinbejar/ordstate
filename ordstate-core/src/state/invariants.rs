@@ -109,9 +109,15 @@ pub fn validate_order_terms(
             validate_trail_offset(ts.offset, price_scale)?;
         }
         OrdType::TrailingStopLimit => {
-            if limit_px.is_some() != is_triggered {
+            if !allow_unknown_exec_inst {
+                if limit_px.is_some() != is_triggered {
+                    return Err(OrdstateError::validation(
+                        "trailing stop-limit must have limit_px iff triggered",
+                    ));
+                }
+            } else if limit_px.is_some() && !is_triggered {
                 return Err(OrdstateError::validation(
-                    "trailing stop-limit must have limit_px iff triggered",
+                    "untriggered trailing stop-limit must not have limit_px",
                 ));
             }
             let PriceSpec::Trail(ts) = price_spec else {
@@ -249,6 +255,13 @@ pub fn check_venue_order_invariants(order: &OrderState) -> Result<(), OrdstateEr
     {
         return Err(OrdstateError::validation(
             "venue scales must equal immutable term scales",
+        ));
+    }
+
+    // Non-trailing orders must never carry a non-zero restate revision.
+    if !order.ord_type.is_trailing() && order.last_restate_rev != 0 {
+        return Err(OrdstateError::validation(
+            "non-trailing order must have last_restate_rev == 0",
         ));
     }
 
