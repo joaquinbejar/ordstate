@@ -2513,15 +2513,14 @@ impl ClientRegistry {
             });
         }
         if matched_orig_only && entry.rev_count > 0 {
-            let rev_ok = match (rev_num, entry.last_rev_num) {
+            let ordered_ok = match (rev_num, entry.last_rev_num) {
                 (Some(rn), Some(last)) => rn > last,
-                _ => false,
+                _ => match (obs_boundary, next.last_exec_boundary) {
+                    (Some(b), Some(le)) => b.cmp_in_epoch(le) == Some(Ordering::Greater),
+                    _ => false,
+                },
             };
-            let obs_ok = match (obs_boundary, next.last_exec_boundary) {
-                (Some(b), Some(le)) => b.cmp_in_epoch(le) == Some(Ordering::Greater),
-                _ => false,
-            };
-            if !rev_ok && !obs_ok {
+            if !ordered_ok {
                 return self.emit_uncertain(
                     key,
                     UncertainReason::ConflictingCorrection,
@@ -2729,15 +2728,14 @@ impl ClientRegistry {
             );
         }
         if matched_orig_only && entry.rev_count > 0 {
-            let rev_ok = match (rev_num, entry.last_rev_num) {
+            let ordered_ok = match (rev_num, entry.last_rev_num) {
                 (Some(rn), Some(last)) => rn > last,
-                _ => false,
+                _ => match (obs_boundary, next_orig.last_exec_boundary) {
+                    (Some(b), Some(le)) => b.cmp_in_epoch(le) == Some(Ordering::Greater),
+                    _ => false,
+                },
             };
-            let obs_ok = match (obs_boundary, next_orig.last_exec_boundary) {
-                (Some(b), Some(le)) => b.cmp_in_epoch(le) == Some(Ordering::Greater),
-                _ => false,
-            };
-            if !rev_ok && !obs_ok {
+            if !ordered_ok {
                 return self.emit_uncertain(
                     key,
                     UncertainReason::ConflictingCorrection,

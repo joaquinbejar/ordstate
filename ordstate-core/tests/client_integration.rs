@@ -975,3 +975,134 @@ fn test_client_trade_correct_cum_reported_overflow_routes_to_numeric_overflow() 
     assert_eq!(v.cum_executed.mantissa(), 1);
     assert_eq!(v.cum_reported.mantissa(), i64::MAX - 1);
 }
+
+#[test]
+fn test_client_regressed_rev_num_not_overridden_by_newer_obs_boundary() {
+    let mut reg = ClientRegistry::try_new(RegistryConfig::for_orders(8, [0x92; 16])).expect("reg");
+    let mut buf = [None; MAX_OUTPUTS_PER_CALL];
+
+    let k = reg
+        .apply(
+            ClientInput::SendNew {
+                cl_ord_id: id_cl("REV-1"),
+                instrument_id: id_inst("AAPL"),
+                side: Side::Buy,
+                ord_type: OrdType::Limit,
+                tif: TimeInForce::Gtc,
+                term_price_scale: 2,
+                term_qty_scale: 0,
+                qty: NonZeroQty::try_new(100, 0).expect("100"),
+                limit_px: Some(Price::try_new(10_000, 2).expect("px")),
+                stop_px: None,
+                expire_at: None,
+                user_data: UserData(0),
+                ts: Timestamp(1),
+            },
+            &mut buf,
+        )
+        .expect("new")
+        .key
+        .expect("k");
+    let _ = reg
+        .apply(
+            ClientInput::OnExecution {
+                target: OrderRef::Key(k),
+                cl_ord_id: Some(id_cl("REV-1")),
+                venue_order_id: Some(id_ven("REV-V")),
+                obs_boundary: ob(1, 1),
+                exec_id: id_exec("REV-E1"),
+                last_qty: NonZeroQty::try_new(60, 0).expect("60"),
+                last_px: Price::try_new(10_000, 2).expect("px"),
+                reported_cum: Some(Qty::try_new(60, 0).expect("60")),
+                reported_leaves: Some(Qty::try_new(40, 0).expect("40")),
+                reported_avg_px: None,
+                reported_status: None,
+                alias_segment: None,
+                freshness_proven: false,
+                ts: Timestamp(2),
+            },
+            &mut buf,
+        )
+        .expect("fill");
+    // Apply rev_num = 2 (qty 60 -> 45).
+    let r2 = reg
+        .apply(
+            ClientInput::OnTradeCorrect {
+                target: OrderRef::Key(k),
+                cl_ord_id: Some(id_cl("REV-1")),
+                venue_order_id: Some(id_ven("REV-V")),
+                obs_boundary: ob(1, 2),
+                exec_id: id_exec("REV-C2"),
+                exec_ref_id: id_exec("REV-E1"),
+                rev_num: Some(2),
+                new_qty: NonZeroQty::try_new(45, 0).expect("45"),
+                new_px: Price::try_new(9_900, 2).expect("px"),
+                reported_cum: Some(Qty::try_new(45, 0).expect("45")),
+                reported_leaves: Some(Qty::try_new(55, 0).expect("55")),
+                reported_status: None,
+                freshness_proven: false,
+                predecessor_proven: false,
+                ts: Timestamp(3),
+            },
+            &mut buf,
+        )
+        .expect("rev 2");
+    assert_eq!(r2.outcome, Outcome::Applied);
+    assert_eq!(reg.get_order(k).expect("v").cum_executed.mantissa(), 45);
+
+    // Regressed OnTradeCorrect (rev_num = 1 <= 2) with NEWER obs_boundary (1, 3) must NOT override rev 2!
+    let r_stale_corr = reg
+        .apply(
+            ClientInput::OnTradeCorrect {
+                target: OrderRef::Key(k),
+                cl_ord_id: Some(id_cl("REV-1")),
+                venue_order_id: Some(id_ven("REV-V")),
+                obs_boundary: ob(1, 3),
+                exec_id: id_exec("REV-C1-LATE"),
+                exec_ref_id: id_exec("REV-E1"),
+                rev_num: Some(1),
+                new_qty: NonZeroQty::try_new(55, 0).expect("55"),
+                new_px: Price::try_new(9_950, 2).expect("px"),
+                reported_cum: Some(Qty::try_new(55, 0).expect("55")),
+                reported_leaves: Some(Qty::try_new(45, 0).expect("45")),
+                reported_status: None,
+                freshness_proven: false,
+                predecessor_proven: false,
+                ts: Timestamp(4),
+            },
+            &mut buf,
+        )
+        .expect("stale corr");
+    assert_eq!(
+        r_stale_corr.outcome,
+        Outcome::Uncertain(UncertainReason::ConflictingCorrection)
+    );
+    assert_eq!(reg.get_order(k).expect("v").cum_executed.mantissa(), 45);
+
+    // Regressed OnTradeCancel (rev_num = 2 <= 2) with NEWER obs_boundary (1, 4) must ALSO be ConflictingCorrection!
+    let r_stale_bust = reg
+        .apply(
+            ClientInput::OnTradeCancel {
+                target: OrderRef::Key(k),
+                cl_ord_id: Some(id_cl("REV-1")),
+                venue_order_id: Some(id_ven("REV-V")),
+                obs_boundary: ob(1, 4),
+                exec_id: id_exec("REV-B2-LATE"),
+                exec_ref_id: id_exec("REV-E1"),
+                rev_num: Some(2),
+                reported_cum: Some(Qty::try_new(0, 0).expect("0")),
+                reported_leaves: Some(Qty::try_new(100, 0).expect("100")),
+                reported_status: None,
+                freshness_proven: false,
+                predecessor_proven: false,
+                ts: Timestamp(5),
+            },
+            &mut buf,
+        )
+        .expect("stale bust");
+    assert_eq!(
+        r_stale_bust.outcome,
+        Outcome::Uncertain(UncertainReason::ConflictingCorrection)
+    );
+    assert_eq!(reg.get_order(k).expect("v").cum_executed.mantissa(), 45);
+}
