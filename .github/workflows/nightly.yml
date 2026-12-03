@@ -1,0 +1,43 @@
+name: Nightly Randomized Verification
+
+on:
+  schedule:
+    - cron: '17 3 * * *'
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  proptest-deep:
+    name: Proptest (20k cases)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Run loopback and reference_models with 20,000 cases
+        env:
+          PROPTEST_CASES: 20000
+        run: |
+          cargo test -p ordstate-core --test loopback --all-features
+          cargo test -p ordstate-core --test reference_models --all-features
+
+  fuzz-smoke:
+    name: Fuzz (${{ matrix.target }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - fuzz_venue_apply
+          - fuzz_client_apply
+          - fuzz_ffi_venue
+          - fuzz_ffi_client
+          - fuzz_replay_codec
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+      - name: Install cargo-fuzz
+        run: cargo install --locked cargo-fuzz
+      - name: Run ${{ matrix.target }} for 180s
+        run: cargo +nightly fuzz run ${{ matrix.target }} -- -max_total_time=180

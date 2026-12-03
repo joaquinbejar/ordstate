@@ -96,3 +96,18 @@ The first matching guard determines the projected status:
      (`display_qty`) and `MinQty(110)` (`min_qty`), are modeled as orthogonal order terms.
      `ALL_OR_NONE` enforces the same partial-closure guard as `Fok` on `VenueRegistry`
      (allowing multi-print atomic fills) and emits `AllOrNonePartialClosure` on `ClientRegistry`.
+5. **Broker `OrdStatus(39)` on trade busts and corrections (`OnTradeCancel` / `OnTradeCorrect`):**
+   - Adapters **should always pass `reported_status`** (`OrdStatus` tag 39) on
+     `OnTradeCancel` and `OnTradeCorrect` so `ClientRegistry` can close the order
+     deterministically when a bust/correction transitions an order to `Canceled`, `Expired`,
+     or `Rejected` (for example, a busted `Fok` fill).
+   - If `reported_status` is omitted (`None`) while `reported_leaves == Some(0)` on an
+     unfilled open order, `ClientRegistry` cannot infer the terminal closure state and
+     flags `needs_reconciliation = true` with `ReconciliationRequired(ConflictingCorrection)`.
+6. **Omitted fields in `OnOrderSnapshot`:**
+   - Broker REST/status snapshots frequently omit immutable or order-type-specific fields.
+     `ClientRegistry::on_order_snapshot` treats `exec_inst == ExecInstFlags::NONE`,
+     `price_spec == PriceSpec::None`, and `expire_at == None` (on `Day`/`Gtd` orders) as
+     *not reported* and preserves the stored order values rather than erasing them.
+   - `exec_inst` is immutable for the lifetime of an order; adapters using `AdoptOrder`
+     should populate any known `exec_inst` flags at adoption time.

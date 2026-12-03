@@ -2874,7 +2874,7 @@ impl ClientRegistry {
             exec_id,
             exec_ref_id,
         })?;
-        apply_correction_reported_status(
+        let (had_pc, had_pr) = apply_correction_reported_status(
             key,
             &mut next,
             wm,
@@ -2884,6 +2884,12 @@ impl ClientRegistry {
         )?;
         self.bind_fact_aliases(key, &mut next, cl_ord_id, venue_order_id, &mut staged)?;
         let written = staged.flush_to(out_buf, ClientOutput::arena_bytes)?;
+        if had_pc {
+            self.aliases.retire_pending_cancel(key);
+        }
+        if had_pr {
+            self.aliases.retire_pending_replace(key);
+        }
 
         if let Ok(sr) = self.ledger.alloc_seen_report(
             SeenReportEntry {
@@ -3165,7 +3171,7 @@ impl ClientRegistry {
             new_qty: new_qty.as_qty(),
             new_px,
         })?;
-        apply_correction_reported_status(
+        let (had_pc, had_pr) = apply_correction_reported_status(
             key,
             &mut next,
             wm,
@@ -3175,6 +3181,12 @@ impl ClientRegistry {
         )?;
         self.bind_fact_aliases(key, &mut next, cl_ord_id, venue_order_id, &mut staged)?;
         let written = staged.flush_to(out_buf, ClientOutput::arena_bytes)?;
+        if had_pc {
+            self.aliases.retire_pending_cancel(key);
+        }
+        if had_pr {
+            self.aliases.retire_pending_replace(key);
+        }
 
         if q_delta > 0 {
             self.ledger
@@ -3950,10 +3962,28 @@ fn apply_correction_reported_status(
     reported_status: Option<ReportedStatus>,
     reported_leaves: Option<Qty>,
     staged: &mut StagedOutputs<ClientOutput>,
-) -> Result<(), OrdstateError> {
+) -> Result<(bool, bool), OrdstateError> {
     let Some(rs) = reported_status else {
-        return Ok(());
+        if wm != WatermarkOrder::Stale
+            && !next.closure.is_closed()
+            && reported_leaves.is_some_and(|rl| rl.mantissa() == 0)
+        {
+            let (eff_cum, _) = next.client_effective_quantities();
+            let not_filled = next
+                .order_qty_at_acct_scale()
+                .is_some_and(|oq| eff_cum < oq);
+            if not_filled {
+                next.needs_reconciliation = true;
+                staged.push(ClientOutput::ReconciliationRequired {
+                    order_key: key,
+                    reason: ReconcileReason::ConflictingCorrection,
+                })?;
+            }
+        }
+        return Ok((false, false));
     };
+    let mut had_pc = false;
+    let mut had_pr = false;
     match rs.to_ord_status() {
         None => {
             staged.push(ClientOutput::UnsupportedStatus {
@@ -3969,6 +3999,8 @@ fn apply_correction_reported_status(
                 Some(OrdStatus::Expired) => ClosureState::Expired,
                 _ => ClosureState::Rejected,
             };
+            had_pc = next.pending_cancel.take().is_some();
+            had_pr = next.pending_replace.take().is_some();
             next.closure = new_closure;
             next.closure_source = Some(ClosureSource::VenueFact);
             if next.expire_at.is_some() {
@@ -3982,18 +4014,48 @@ fn apply_correction_reported_status(
                 closure: new_closure,
                 closure_source: ClosureSource::VenueFact,
             })?;
+            if next.exec_inst.is_all_or_none() {
+                let (eff_cum, _) = next.client_effective_quantities();
+                if let Some(oq) = next.order_qty_at_acct_scale() {
+                    if eff_cum.get() > 0 && eff_cum < oq {
+                        staged.push(ClientOutput::AllOrNonePartialClosure {
+                            order_key: key,
+                            cum_qty: Qty::try_new(eff_cum.get(), next.acct_qty_scale)?,
+                            order_qty: Qty::try_new(oq.get(), next.acct_qty_scale)?,
+                        })?;
+                    }
+                }
+            }
         }
         Some(OrdStatus::New | OrdStatus::PartiallyFilled)
             if wm == WatermarkOrder::ApplyFull
                 && next.closure.is_closed()
                 && reported_leaves.is_some_and(|rl| rl.mantissa() > 0) =>
         {
+            let was_local = next.closure_source == Some(ClosureSource::LocalInference);
             next.closure = ClosureState::Open;
             next.closure_source = None;
+            if was_local {
+                staged.push(ClientOutput::LocalClosureReversed { order_key: key })?;
+            } else {
+                next.needs_reconciliation = true;
+                staged.push(ClientOutput::ReconciliationRequired {
+                    order_key: key,
+                    reason: ReconcileReason::UnexpectedFactOnClosed,
+                })?;
+            }
+            if let Some(exp) = next.expire_at {
+                next.deadline_rev = next.deadline_rev.checked_next()?;
+                staged.push(ClientOutput::ScheduleTimer {
+                    order_key: key,
+                    deadline_rev: next.deadline_rev,
+                    expire_at: exp,
+                })?;
+            }
         }
         _ => {}
     }
-    Ok(())
+    Ok((had_pc, had_pr))
 }
 
 #[inline]
