@@ -689,3 +689,88 @@ proptest! {
         }
     }
 }
+
+#[test]
+fn test_venue_fok_post_fill_bust_reopen_false_passes_invariants() {
+    let mut reg = VenueRegistry::try_new(RegistryConfig::for_orders(8, [0x77; 16])).expect("reg");
+    let mut buf = [None; MAX_OUTPUTS_PER_CALL];
+
+    let k = reg
+        .apply(
+            VenueInput::ClientNewOrder {
+                cl_ord_id: id_cl("FOK-BUST"),
+                report_exec_id: id_exec("RFB-1"),
+                instrument_id: id_inst("AAPL"),
+                side: Side::Buy,
+                ord_type: OrdType::Limit,
+                tif: TimeInForce::Fok,
+                term_price_scale: 2,
+                term_qty_scale: 0,
+                qty: Qty::try_new(10, 0).expect("10"),
+                limit_px: Some(Price::try_new(15_000, 2).expect("px")),
+                stop_px: None,
+                expire_at: None,
+                user_data: UserData(0),
+                ts: Timestamp(1),
+            },
+            &mut buf,
+        )
+        .expect("new")
+        .key
+        .expect("k");
+    let _ = reg
+        .apply(
+            VenueInput::EngineAcceptNew {
+                key: k,
+                exec_id: id_exec("AFB-1"),
+                venue_order_id: id_ven("VFB-1"),
+                ts: Timestamp(2),
+            },
+            &mut buf,
+        )
+        .expect("ack");
+    let _ = reg
+        .apply(
+            VenueInput::EngineFill {
+                key: k,
+                exec_id: id_exec("FFB-1"),
+                last_qty: NonZeroQty::try_new(4, 0).expect("4"),
+                last_px: Price::try_new(15_000, 2).expect("px"),
+                ts: Timestamp(3),
+            },
+            &mut buf,
+        )
+        .expect("fill 4");
+    let _ = reg
+        .apply(
+            VenueInput::EngineFill {
+                key: k,
+                exec_id: id_exec("FFB-2"),
+                last_qty: NonZeroQty::try_new(6, 0).expect("6"),
+                last_px: Price::try_new(15_000, 2).expect("px"),
+                ts: Timestamp(4),
+            },
+            &mut buf,
+        )
+        .expect("fill 6");
+    assert_eq!(reg.get_order(k).expect("v").ord_status, OrdStatus::Filled);
+
+    // Busting one print of a filled FOK with reopen = false closes as Canceled with cum = 4.
+    let _ = reg
+        .apply(
+            VenueInput::EngineBust {
+                key: k,
+                exec_id: id_exec("BFB-1"),
+                exec_ref_id: id_exec("FFB-2"),
+                reopen: false,
+                ts: Timestamp(5),
+            },
+            &mut buf,
+        )
+        .expect("bust");
+    let v = reg.get_order(k).expect("v");
+    assert_eq!(v.ord_status, OrdStatus::Canceled);
+    assert_eq!(v.cum_executed.mantissa(), 4);
+    reg.check_invariants()
+        .expect("post-bust FOK invariants must hold");
+}

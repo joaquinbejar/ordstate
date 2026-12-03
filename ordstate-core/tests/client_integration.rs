@@ -1106,3 +1106,112 @@ fn test_client_regressed_rev_num_not_overridden_by_newer_obs_boundary() {
     );
     assert_eq!(reg.get_order(k).expect("v").cum_executed.mantissa(), 45);
 }
+
+#[test]
+fn test_client_bust_and_correct_cannot_drive_cum_accounted_negative() {
+    let mut reg = ClientRegistry::try_new(RegistryConfig::for_orders(8, [0x93; 16])).expect("reg");
+    let mut buf = [None; MAX_OUTPUTS_PER_CALL];
+
+    let k = reg
+        .apply(
+            ClientInput::SendNew {
+                cl_ord_id: id_cl("NEG-1"),
+                instrument_id: id_inst("AAPL"),
+                side: Side::Buy,
+                ord_type: OrdType::Limit,
+                tif: TimeInForce::Gtc,
+                term_price_scale: 2,
+                term_qty_scale: 0,
+                qty: NonZeroQty::try_new(100, 0).expect("100"),
+                limit_px: Some(Price::try_new(10_000, 2).expect("px")),
+                stop_px: None,
+                expire_at: None,
+                user_data: UserData(0),
+                ts: Timestamp(1),
+            },
+            &mut buf,
+        )
+        .expect("new")
+        .key
+        .expect("k");
+    let _ = reg
+        .apply(
+            ClientInput::OnExecution {
+                target: OrderRef::Key(k),
+                cl_ord_id: Some(id_cl("NEG-1")),
+                venue_order_id: Some(id_ven("NEG-V")),
+                obs_boundary: ob(1, 1),
+                exec_id: id_exec("NEG-E1"),
+                last_qty: NonZeroQty::try_new(10, 0).expect("10"),
+                last_px: Price::try_new(10_000, 2).expect("px"),
+                reported_cum: Some(Qty::try_new(10, 0).expect("10")),
+                reported_leaves: Some(Qty::try_new(90, 0).expect("90")),
+                reported_avg_px: None,
+                reported_status: None,
+                alias_segment: None,
+                freshness_proven: false,
+                ts: Timestamp(2),
+            },
+            &mut buf,
+        )
+        .expect("fill");
+    // Authoritative snapshot with cutover_proven = true lowers cum_accounted to 5 (cum_adjustments = -5).
+    let _ = reg
+        .apply(
+            ClientInput::OnOrderSnapshot {
+                target: OrderRef::Key(k),
+                cl_ord_id: Some(id_cl("NEG-1")),
+                venue_order_id: Some(id_ven("NEG-V")),
+                snapshot: OrderSnapshot {
+                    obs_boundary: ob(2, 1),
+                    side: Side::Buy,
+                    ord_type: OrdType::Limit,
+                    tif: TimeInForce::Gtc,
+                    ack: AckState::Acknowledged,
+                    closure: ClosureState::Open,
+                    reported_status: None,
+                    order_qty: NonZeroQty::try_new(100, 0).expect("100"),
+                    limit_px: Some(Price::try_new(10_000, 2).expect("px")),
+                    stop_px: None,
+                    expire_at: None,
+                    cum_qty: Qty::try_new(5, 0).expect("5"),
+                    leaves_qty: Some(Qty::try_new(95, 0).expect("95")),
+                    avg_px: None,
+                },
+                authoritative: true,
+                cutover_proven: true,
+                resolved_cancel_req_id: None,
+                resolved_replace_req_id: None,
+                ts: Timestamp(3),
+            },
+            &mut buf,
+        )
+        .expect("snap");
+    // Busting pre-anchor fill of 10 would drive cum_accounted to 5 - 10 = -5 -> must return UntrustedCorrectionBase!
+    let r_bust = reg
+        .apply(
+            ClientInput::OnTradeCancel {
+                target: OrderRef::Key(k),
+                cl_ord_id: Some(id_cl("NEG-1")),
+                venue_order_id: Some(id_ven("NEG-V")),
+                obs_boundary: ob(2, 2),
+                exec_id: id_exec("NEG-BUST"),
+                exec_ref_id: id_exec("NEG-E1"),
+                rev_num: None,
+                reported_cum: None,
+                reported_leaves: None,
+                reported_status: None,
+                freshness_proven: true,
+                predecessor_proven: true,
+                ts: Timestamp(4),
+            },
+            &mut buf,
+        )
+        .expect("bust guarded");
+    assert_eq!(
+        r_bust.outcome,
+        Outcome::Uncertain(UncertainReason::UntrustedCorrectionBase)
+    );
+    assert_eq!(reg.get_order(k).expect("v").cum_accounted.mantissa(), 5);
+    reg.check_invariants().expect("invariants must hold");
+}

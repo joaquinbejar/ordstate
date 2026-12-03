@@ -2536,6 +2536,14 @@ impl ClientRegistry {
         let old_term = entry.qty.checked_mul_price(old_px)?;
         next.cum_executed = next.cum_executed.checked_sub(entry.qty)?;
         next.cum_accounted = next.cum_accounted.checked_sub(entry.qty)?;
+        if next.cum_executed.get() < 0 || next.cum_accounted.get() < 0 {
+            return self.emit_uncertain(
+                key,
+                UncertainReason::UntrustedCorrectionBase,
+                ReconcileReason::UntrustedCorrectionBase,
+                out_buf,
+            );
+        }
         next.notional = next.notional.checked_sub(old_term)?;
         advance_exec_boundary(&mut next, obs_boundary, true);
 
@@ -2781,8 +2789,22 @@ impl ClientRegistry {
             let rp = new_px.widen_to(w.acct_price_scale)?;
             let new_term = rq.checked_mul_price(rp)?;
 
-            w.cum_executed = w.cum_executed.checked_sub(old_q)?.checked_add(rq)?;
-            w.cum_accounted = w.cum_accounted.checked_sub(old_q)?.checked_add(rq)?;
+            let new_exec =
+                i128::from(w.cum_executed.get()) - i128::from(old_q.get()) + i128::from(rq.get());
+            let new_acct =
+                i128::from(w.cum_accounted.get()) - i128::from(old_q.get()) + i128::from(rq.get());
+            w.cum_executed =
+                RawQty(
+                    i64::try_from(new_exec).map_err(|_| MathError::ArithmeticOverflow {
+                        op: "cum_executed correct",
+                    })?,
+                );
+            w.cum_accounted =
+                RawQty(
+                    i64::try_from(new_acct).map_err(|_| MathError::ArithmeticOverflow {
+                        op: "cum_accounted correct",
+                    })?,
+                );
             w.notional = w.notional.checked_sub(old_term)?.checked_add(new_term)?;
             if apply_delta_to_cum_reported {
                 let delta = i128::from(rq.get()) - i128::from(old_q.get());
@@ -2817,6 +2839,14 @@ impl ClientRegistry {
                 });
             }
         };
+        if next.cum_executed.get() < 0 || next.cum_accounted.get() < 0 {
+            return self.emit_uncertain(
+                key,
+                UncertainReason::UntrustedCorrectionBase,
+                ReconcileReason::UntrustedCorrectionBase,
+                out_buf,
+            );
+        }
 
         advance_exec_boundary(&mut next, obs_boundary, true);
 

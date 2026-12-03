@@ -45,8 +45,9 @@ impl<'a> Cursor<'a> {
     }
 
     pub fn bytes(&mut self, max_len: usize) -> &'a [u8] {
+        let raw = self.u8();
         let rem = self.data.len().saturating_sub(self.pos);
-        let len = (usize::from(self.u8()) % (max_len + 1)).min(rem);
+        let len = (usize::from(raw) % (max_len + 1)).min(rem);
         let start = self.pos;
         self.pos += len;
         &self.data[start..start + len]

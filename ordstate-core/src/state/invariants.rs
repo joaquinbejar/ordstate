@@ -64,14 +64,21 @@ pub fn check_venue_order_invariants(order: &OrderState) -> Result<(), OrdstateEr
         ));
     }
 
-    // FOK orders cannot be closed with a partial fill.
+    // FOK orders cannot be rejected or expired with a partial fill.
+    // (`ClosureState::Canceled` with a partial fill is reachable legitimately via a
+    // post-trade `EngineBust`/`EngineCorrect` with `reopen = false` after the FOK
+    // order was `Filled`; `EngineAcceptCancel` and `EngineExpire` enforce
+    // `FokPartialClosure` directly.)
     if order.tif == TimeInForce::Fok
-        && order.closure.is_closed()
+        && matches!(
+            order.closure,
+            ClosureState::Rejected | ClosureState::Expired
+        )
         && order.cum_executed.get() > 0
         && order.cum_executed < order.order_qty
     {
         return Err(OrdstateError::validation(
-            "fok venue order closed with partial fill",
+            "fok venue order rejected or expired with partial fill",
         ));
     }
 
