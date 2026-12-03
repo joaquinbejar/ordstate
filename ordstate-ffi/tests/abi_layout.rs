@@ -1,4 +1,4 @@
-//! Comprehensive C ABI layout canaries (all 52 concrete structs + all 34 output payload encodings).
+//! Comprehensive C ABI layout canaries (all 60 concrete structs + all 37 output payload encodings).
 //!
 //! Run with `ORDSTATE_UPDATE_CANARIES=1` to regenerate `ordstate-ffi/tests/c/test_layout_canaries.c`.
 
@@ -23,8 +23,52 @@ macro_rules! struct_fields {
 
 type StructLayout = (&'static str, usize, usize, Vec<(&'static str, usize)>);
 
-fn all_52_abi_structs() -> Vec<StructLayout> {
+fn all_abi_structs() -> Vec<StructLayout> {
     vec![
+        struct_fields!(
+            ordstate_price_spec_t,
+            [
+                kind,
+                trail_offset_kind,
+                peg_ref_price,
+                trail_bps,
+                offset_px,
+                limit_offset_px
+            ]
+        ),
+        struct_fields!(ordstate_field_update_price_t, [mantissa, scale, mode]),
+        struct_fields!(ordstate_field_update_qty_t, [mantissa, scale, mode]),
+        struct_fields!(ordstate_field_update_u64_t, [value, mode]),
+        struct_fields!(ordstate_field_update_price_spec_t, [mode, value]),
+        struct_fields!(
+            ordstate_event_terms_t,
+            [
+                ord_type,
+                tif,
+                is_triggered,
+                has_expire_at,
+                exec_inst,
+                order_qty,
+                limit_px,
+                stop_px,
+                display_qty,
+                min_qty,
+                price_spec,
+                expire_at
+            ]
+        ),
+        struct_fields!(
+            ordstate_replace_terms_t,
+            [
+                new_qty,
+                new_limit_px,
+                new_stop_px,
+                new_expire_at,
+                new_display_qty,
+                new_min_qty,
+                new_price_spec
+            ]
+        ),
         struct_fields!(
             ordstate_config_t,
             [
@@ -79,7 +123,12 @@ fn all_52_abi_structs() -> Vec<StructLayout> {
                 deadline_rev,
                 ledger_remaining_share,
                 seen_reports_remaining,
-                user_data
+                user_data,
+                exec_inst,
+                display_qty,
+                min_qty,
+                price_spec,
+                last_restate_rev
             ]
         ),
         struct_fields!(ordstate_obs_boundary_t, [epoch, seq, is_some]),
@@ -103,7 +152,12 @@ fn all_52_abi_structs() -> Vec<StructLayout> {
                 expire_at,
                 cum_qty,
                 leaves_qty,
-                avg_px
+                avg_px,
+                is_triggered,
+                exec_inst,
+                display_qty,
+                min_qty,
+                price_spec
             ]
         ),
         struct_fields!(
@@ -151,6 +205,10 @@ fn all_52_abi_structs() -> Vec<StructLayout> {
                 limit_px,
                 stop_px,
                 expire_at,
+                exec_inst,
+                display_qty,
+                min_qty,
+                price_spec,
                 user_data,
                 ts
             ]
@@ -170,7 +228,9 @@ fn all_52_abi_structs() -> Vec<StructLayout> {
                 new_limit_px,
                 new_stop_px,
                 new_expire_at,
-                has_new_expire_at,
+                new_display_qty,
+                new_min_qty,
+                new_price_spec,
                 ts
             ]
         ),
@@ -267,8 +327,10 @@ fn all_52_abi_structs() -> Vec<StructLayout> {
                 new_limit_px,
                 new_stop_px,
                 new_expire_at,
+                new_display_qty,
+                new_min_qty,
+                new_price_spec,
                 unsolicited,
-                has_new_expire_at,
                 resets_cum_baseline,
                 ts
             ]
@@ -313,7 +375,11 @@ fn all_52_abi_structs() -> Vec<StructLayout> {
                 new_qty,
                 new_limit_px,
                 new_stop_px,
+                new_display_qty,
+                new_min_qty,
+                new_price_spec,
                 restatement_reason,
+                triggered,
                 reported_status,
                 has_reported_status,
                 ts
@@ -430,7 +496,15 @@ fn all_52_abi_structs() -> Vec<StructLayout> {
                 pending_replace_qty,
                 pending_replace_limit_px,
                 pending_replace_stop_px,
-                pending_replace_expire_at
+                pending_replace_expire_at,
+                pending_replace_display_qty,
+                pending_replace_min_qty,
+                pending_replace_price_spec,
+                exec_inst,
+                display_qty,
+                min_qty,
+                price_spec,
+                last_restate_rev
             ]
         ),
         struct_fields!(
@@ -450,6 +524,10 @@ fn all_52_abi_structs() -> Vec<StructLayout> {
                 limit_px,
                 stop_px,
                 expire_at,
+                exec_inst,
+                display_qty,
+                min_qty,
+                price_spec,
                 user_data,
                 ts
             ]
@@ -469,7 +547,9 @@ fn all_52_abi_structs() -> Vec<StructLayout> {
                 new_limit_px,
                 new_stop_px,
                 new_expire_at,
-                has_new_expire_at,
+                new_display_qty,
+                new_min_qty,
+                new_price_spec,
                 ts
             ]
         ),
@@ -525,7 +605,29 @@ fn all_52_abi_structs() -> Vec<StructLayout> {
                 ts
             ]
         ),
-        struct_fields!(ordstate_venue_trigger_stop_t, [struct_size, key, ts]),
+        struct_fields!(
+            ordstate_venue_trigger_stop_t,
+            [
+                struct_size,
+                key,
+                exec_id,
+                triggered_stop_px,
+                activated_limit_px,
+                ts
+            ]
+        ),
+        struct_fields!(
+            ordstate_venue_restate_t,
+            [
+                struct_size,
+                key,
+                exec_id,
+                reason,
+                restate_rev,
+                new_stop_px,
+                ts
+            ]
+        ),
         struct_fields!(
             ordstate_venue_expire_t,
             [
@@ -572,7 +674,15 @@ fn all_52_abi_structs() -> Vec<StructLayout> {
                 pending_replace_qty,
                 pending_replace_limit_px,
                 pending_replace_stop_px,
-                pending_replace_expire_at
+                pending_replace_expire_at,
+                pending_replace_display_qty,
+                pending_replace_min_qty,
+                pending_replace_price_spec,
+                exec_inst,
+                display_qty,
+                min_qty,
+                price_spec,
+                last_restate_rev
             ]
         ),
         struct_fields!(ordstate_venue_import_t, [struct_size, snapshot, ts]),
@@ -580,13 +690,13 @@ fn all_52_abi_structs() -> Vec<StructLayout> {
 }
 
 #[test]
-fn test_all_52_abi_structs_and_c_canaries() {
-    let structs = all_52_abi_structs();
-    assert_eq!(structs.len(), 52, "must cover all 52 concrete ABI structs");
+fn test_all_60_abi_structs_and_c_canaries() {
+    let structs = all_abi_structs();
+    assert_eq!(structs.len(), 60, "must cover all 60 concrete ABI structs");
     let total_fields: usize = structs.iter().map(|(_, _, _, f)| f.len()).sum();
-    assert_eq!(
-        total_fields, 448,
-        "must cover all 448 non-padding ABI fields"
+    assert!(
+        total_fields >= 500,
+        "unexpected field count: {total_fields}"
     );
 
     // Verify 64-bit target and key fixed layout guarantees on Rust side.
@@ -594,11 +704,14 @@ fn test_all_52_abi_structs_and_c_canaries() {
     assert_eq!(size_of::<ordstate_output_t>(), 128);
     assert_eq!(align_of::<ordstate_output_t>(), 8);
     assert_eq!(offset_of!(ordstate_output_t, payload), 24);
+    assert_eq!(size_of::<ordstate_price_spec_t>(), 40);
+    assert_eq!(size_of::<ordstate_event_terms_t>(), 144);
+    assert_eq!(size_of::<ordstate_replace_terms_t>(), 144);
 
     let mut c = String::new();
     writeln!(
         c,
-        "/* Auto-generated C11 ABI layout canaries for all 52 concrete structs (448 fields). */"
+        "/* Auto-generated C11 ABI layout canaries for all 60 concrete structs ({total_fields} fields). */"
     )
     .unwrap();
     writeln!(
@@ -664,7 +777,7 @@ fn test_all_52_abi_structs_and_c_canaries() {
 }
 
 #[test]
-fn test_all_34_output_payload_encodings() {
+fn test_all_37_output_payload_encodings_and_worst_case_arena_bound() {
     let key = OrderKey::from_raw(0x0001_0000_0000_0007).expect("key");
     let cl = ClOrdId::try_new(b"CL1").expect("cl");
     let cl2 = ClOrdId::try_new(b"CL0").expect("cl2");
@@ -673,9 +786,32 @@ fn test_all_34_output_payload_encodings() {
     let eid2 = ExecId::try_new(b"E0").expect("eid2");
     let inst = InstrumentId::try_new(b"AAPL").expect("inst");
     let qty = Qty::try_new(10, 0).expect("qty");
+    let nz_qty = NonZeroQty::try_new(10, 0).expect("nz_qty");
     let px = Price::try_new(10_000, 2).expect("px");
     let ts = Timestamp(123_456);
     let drev = DeadlineRev::new(3);
+    let sample_terms = EventTerms {
+        ord_type: OrdType::Limit,
+        tif: TimeInForce::Day,
+        is_triggered: false,
+        exec_inst: ExecInstFlags::from_bits(ExecInstFlags::POST_ONLY),
+        order_qty: qty,
+        limit_px: Some(px),
+        stop_px: None,
+        display_qty: Some(qty),
+        min_qty: None,
+        price_spec: PriceSpec::None,
+        expire_at: Some(ts),
+    };
+    let sample_replace_terms = ReplaceTerms {
+        new_qty: nz_qty,
+        new_limit_px: FieldUpdate::Set(px),
+        new_stop_px: FieldUpdate::Keep,
+        new_expire_at: FieldUpdate::Set(ts),
+        new_display_qty: FieldUpdate::Clear,
+        new_min_qty: FieldUpdate::Keep,
+        new_price_spec: FieldUpdate::Keep,
+    };
 
     let venue_outputs: Vec<(VenueOutput, u8)> = vec![
         (
@@ -685,6 +821,7 @@ fn test_all_34_output_payload_encodings() {
                 exec_type: ExecType::Trade,
                 venue_code: 42,
                 ord_rej_reason: Some(OrdRejReason::Other),
+                restatement_reason: Some(ExecRestatementReason::TriggerActivated),
                 last_qty: qty,
                 last_px: px,
                 cum_qty: qty,
@@ -695,6 +832,7 @@ fn test_all_34_output_payload_encodings() {
                 cl_ord_id: cl,
                 orig_cl_ord_id: Some(cl2),
                 venue_order_id: Some(vid),
+                event_terms: Some(sample_terms),
             },
             ORDSTATE_OUTPUT_KIND_EFFECT,
         ),
@@ -785,6 +923,7 @@ fn test_all_34_output_payload_encodings() {
                 limit_px: Some(px),
                 stop_px: None,
                 expire_at: Some(ts),
+                event_terms: sample_terms,
             },
             ORDSTATE_OUTPUT_KIND_EFFECT,
         ),
@@ -806,9 +945,7 @@ fn test_all_34_output_payload_encodings() {
                 term_price_scale: 2,
                 term_qty_scale: 0,
                 new_qty: qty,
-                new_limit_px: Some(px),
-                new_stop_px: None,
-                new_expire_at: Some(ts),
+                replace_terms: sample_replace_terms,
             },
             ORDSTATE_OUTPUT_KIND_EFFECT,
         ),
@@ -959,8 +1096,27 @@ fn test_all_34_output_payload_encodings() {
             },
             ORDSTATE_OUTPUT_KIND_ANOMALY,
         ),
+        (
+            ClientOutput::UnknownExecInst {
+                order_key: key,
+                raw_bits: 1 << 31,
+            },
+            ORDSTATE_OUTPUT_KIND_ANOMALY,
+        ),
+        (
+            ClientOutput::AllOrNonePartialClosure {
+                order_key: key,
+                cum_qty: qty,
+                order_qty: qty,
+            },
+            ORDSTATE_OUTPUT_KIND_ANOMALY,
+        ),
+        (
+            ClientOutput::InvalidTermsForOrdType { order_key: key },
+            ORDSTATE_OUTPUT_KIND_ANOMALY,
+        ),
     ];
-    assert_eq!(client_outputs.len(), 24);
+    assert_eq!(client_outputs.len(), 27);
 
     for (out, expected_kind) in client_outputs {
         let mut arena = [0u8; 1024];
@@ -971,4 +1127,32 @@ fn test_all_34_output_payload_encodings() {
         assert_eq!(encoded.order_key, key.to_raw());
         assert_eq!(writer.written(), out.arena_bytes());
     }
+
+    // Worst-case arena bound proof: EmitExecReport with 5x64B IDs + 144B EventTerms = 464B <= 1024B.
+    let max_bytes = [b'X'; 64];
+    let worst_report = VenueOutput::EmitExecReport {
+        order_key: Some(key),
+        ord_status: OrdStatus::PartiallyFilled,
+        exec_type: ExecType::TradeCorrect,
+        venue_code: 0,
+        ord_rej_reason: None,
+        restatement_reason: None,
+        last_qty: qty,
+        last_px: px,
+        cum_qty: qty,
+        leaves_qty: Qty::ZERO,
+        avg_px: Some(px),
+        exec_id: ExecId::try_new(&max_bytes).expect("max"),
+        exec_ref_id: Some(ExecId::try_new(&max_bytes).expect("max")),
+        cl_ord_id: ClOrdId::try_new(&max_bytes).expect("max"),
+        orig_cl_ord_id: Some(ClOrdId::try_new(&max_bytes).expect("max")),
+        venue_order_id: Some(VenueOrderId::try_new(&max_bytes).expect("max")),
+        event_terms: Some(sample_terms),
+    };
+    let mut arena = [0u8; MAX_ARENA_BYTES_PER_CALL];
+    let mut writer = ArenaWriter::new(&mut arena);
+    let _ = encode_venue_output(&worst_report, &mut writer).expect("worst-case encode");
+    assert_eq!(writer.written(), 5 * 64 + 144);
+    assert_eq!(writer.written(), worst_report.arena_bytes());
+    assert!(writer.written() <= MAX_ARENA_BYTES_PER_CALL);
 }

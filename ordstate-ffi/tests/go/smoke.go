@@ -29,7 +29,7 @@ func RunVenueSmoke() error {
 	if got := uint32(C.ordstate_abi_version_major()); got != 0 {
 		return fmt.Errorf("expected ABI major 0, got %d", got)
 	}
-	if got := uint32(C.ordstate_abi_version_minor()); got != 1 {
+	if got := uint32(C.ordstate_abi_version_minor()); got != 2 {
 		return fmt.Errorf("expected ABI minor 1, got %d", got)
 	}
 	if got := uint64(C.ordstate_abi_capabilities()); got != 0 {

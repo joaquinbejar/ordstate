@@ -15,10 +15,12 @@ use crate::abi_types::{
     ordstate_order_view_t, ordstate_outcome_t, ordstate_purge_t,
 };
 use crate::guard::{
-    check_struct_size, copy_bytes_out, decode_bool, decode_config, decode_nz_qty, decode_obs,
+    check_struct_size, copy_bytes_out, decode_bool, decode_config, decode_fu_nz_qty,
+    decode_fu_price, decode_fu_price_spec, decode_fu_ts, decode_nz_qty, decode_obs,
     decode_opt_ext_id, decode_opt_nz_qty, decode_opt_price, decode_opt_qty, decode_order_ref,
-    decode_order_snapshot, decode_price, decode_req_ext_id, encode_order_snapshot,
-    encode_order_view, guard_mut, ordstate_client_t, validate_apply_outputs, write_ffi_outputs,
+    decode_order_snapshot, decode_price, decode_price_spec, decode_req_ext_id,
+    encode_order_snapshot, encode_order_view, guard_mut, ordstate_client_t, validate_apply_outputs,
+    write_ffi_outputs,
 };
 use crate::output::{encode_client_output, ordstate_output_t};
 use crate::status::{
@@ -623,6 +625,10 @@ pub unsafe extern "C" fn ordstate_client_send_new(
                     } else {
                         None
                     },
+                    exec_inst: ExecInstFlags::from_bits(i.exec_inst),
+                    display_qty: decode_opt_nz_qty(i.display_qty)?,
+                    min_qty: decode_opt_nz_qty(i.min_qty)?,
+                    price_spec: decode_price_spec(i.price_spec)?,
                     user_data: UserData(i.user_data),
                     ts: Timestamp(i.ts),
                 })
@@ -703,13 +709,12 @@ pub unsafe extern "C" fn ordstate_client_send_replace(
                     req_cl_ord_id: ClOrdId::from_ext_id(decode_req_ext_id(i.req_cl_ord_id)?),
                     target: decode_order_ref(i.target)?,
                     new_qty: decode_nz_qty(i.new_qty)?,
-                    new_limit_px: decode_opt_price(i.new_limit_px)?,
-                    new_stop_px: decode_opt_price(i.new_stop_px)?,
-                    new_expire_at: if decode_bool(i.has_new_expire_at)? {
-                        Some(Timestamp(i.new_expire_at))
-                    } else {
-                        None
-                    },
+                    new_limit_px: decode_fu_price(i.new_limit_px)?,
+                    new_stop_px: decode_fu_price(i.new_stop_px)?,
+                    new_expire_at: decode_fu_ts(i.new_expire_at)?,
+                    new_display_qty: decode_fu_nz_qty(i.new_display_qty)?,
+                    new_min_qty: decode_fu_nz_qty(i.new_min_qty)?,
+                    new_price_spec: decode_fu_price_spec(i.new_price_spec)?,
                     ts: Timestamp(i.ts),
                 })
             },
@@ -1066,13 +1071,12 @@ pub unsafe extern "C" fn ordstate_client_on_replaced(
                     new_venue_order_id: decode_opt_ext_id(i.new_venue_order_id)?
                         .map(VenueOrderId::from_ext_id),
                     new_qty: decode_nz_qty(i.new_qty)?,
-                    new_limit_px: decode_opt_price(i.new_limit_px)?,
-                    new_stop_px: decode_opt_price(i.new_stop_px)?,
-                    new_expire_at: if decode_bool(i.has_new_expire_at)? {
-                        Some(Timestamp(i.new_expire_at))
-                    } else {
-                        None
-                    },
+                    new_limit_px: decode_fu_price(i.new_limit_px)?,
+                    new_stop_px: decode_fu_price(i.new_stop_px)?,
+                    new_expire_at: decode_fu_ts(i.new_expire_at)?,
+                    new_display_qty: decode_fu_nz_qty(i.new_display_qty)?,
+                    new_min_qty: decode_fu_nz_qty(i.new_min_qty)?,
+                    new_price_spec: decode_fu_price_spec(i.new_price_spec)?,
                     resets_cum_baseline: decode_bool(i.resets_cum_baseline)?,
                     ts: Timestamp(i.ts),
                 })
@@ -1213,9 +1217,13 @@ pub unsafe extern "C" fn ordstate_client_on_restated(
                     obs_boundary: decode_obs(i.obs_boundary)?,
                     restatement_reason: ExecRestatementReason::from_u8(i.restatement_reason)
                         .ok_or(ORDSTATE_STATUS_INVALID_ENUM)?,
+                    triggered: decode_bool(i.triggered)?,
                     new_qty: decode_opt_nz_qty(i.new_qty)?,
                     new_limit_px: decode_opt_price(i.new_limit_px)?,
                     new_stop_px: decode_opt_price(i.new_stop_px)?,
+                    new_display_qty: decode_fu_nz_qty(i.new_display_qty)?,
+                    new_min_qty: decode_fu_nz_qty(i.new_min_qty)?,
+                    new_price_spec: decode_fu_price_spec(i.new_price_spec)?,
                     reported_status: if decode_bool(i.has_reported_status)? {
                         Some(ReportedStatus::new(i.reported_status))
                     } else {

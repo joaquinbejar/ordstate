@@ -146,18 +146,18 @@ fuzz_target!(|data: &[u8]| {
                 2 => {
                     let mut inp: ordstate_venue_client_replace_t = zeroed();
                     inp.struct_size = size_of::<ordstate_venue_client_replace_t>() as u32;
-                    inp.has_new_expire_at = cur.u8() & 1;
                     inp.cl_ord_id = bytes_of(&cl_raw[..4]);
                     inp.orig_cl_ord_id = bytes_of(&cl2_raw[..4]);
                     inp.report_exec_id = bytes_of(&eid_raw[..4]);
                     inp.new_qty.mantissa = i64::from(cur.u8() % 20);
                     inp.new_limit_px.mantissa = 10100;
                     inp.new_limit_px.scale = 2;
-                    inp.new_limit_px.is_some = cur.u8() & 1;
+                    inp.new_limit_px.mode = cur.u8() % 3;
                     inp.new_stop_px.mantissa = 9900;
                     inp.new_stop_px.scale = 2;
-                    inp.new_stop_px.is_some = cur.u8() & 1;
-                    inp.new_expire_at = ts + 1000;
+                    inp.new_stop_px.mode = cur.u8() % 3;
+                    inp.new_expire_at.value = ts + 1000;
+                    inp.new_expire_at.mode = cur.u8() % 3;
                     inp.ts = ts;
                     let _ = ordstate_venue_on_client_replace(
                         handle,

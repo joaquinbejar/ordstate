@@ -232,11 +232,248 @@ static void test_client_e2e(void) {
     ordstate_client_free(client);
 }
 
+static void test_v02_trailing_stop_limit_c11_e2e_and_client_loopback(void) {
+    ordstate_config_t cfg = make_config();
+    ordstate_diag_t diag;
+    memset(&diag, 0, sizeof(diag));
+    diag.struct_size = (uint32_t)sizeof(diag);
+
+    ordstate_venue_t *venue = NULL;
+    ordstate_client_t *client = NULL;
+    assert(ordstate_venue_create(&cfg, &venue, &diag) == ORDSTATE_STATUS_OK);
+    assert(ordstate_client_create(&cfg, &client, &diag) == ORDSTATE_STATUS_OK);
+
+    ordstate_output_t out_buf[ORDSTATE_MAX_OUTPUTS_PER_CALL];
+    uint8_t arena[ORDSTATE_MAX_ARENA_BYTES_PER_CALL];
+    ordstate_outcome_t outcome;
+    memset(&outcome, 0, sizeof(outcome));
+    outcome.struct_size = (uint32_t)sizeof(outcome);
+
+    /* 1. Client SendNew (TrailingStopLimit, Absolute 2.00, limit_offset 0.50) */
+    ordstate_client_send_new_t cnew;
+    memset(&cnew, 0, sizeof(cnew));
+    cnew.struct_size = (uint32_t)sizeof(cnew);
+    cnew.cl_ord_id = cbytes("TSL-C1");
+    cnew.instrument_id = cbytes("NVDA");
+    cnew.side = 1;     /* Sell */
+    cnew.ord_type = 5; /* TrailingStopLimit */
+    cnew.tif = 1;      /* Gtc */
+    cnew.term_price_scale = 2;
+    cnew.term_qty_scale = 0;
+    cnew.qty.mantissa = 100;
+    cnew.price_spec.kind = ORDSTATE_PRICE_SPEC_TRAIL;
+    cnew.price_spec.trail_offset_kind = ORDSTATE_TRAIL_OFFSET_ABSOLUTE;
+    cnew.price_spec.offset_px.mantissa = 200;
+    cnew.price_spec.offset_px.scale = 2;
+    cnew.price_spec.offset_px.is_some = 1;
+    cnew.price_spec.limit_offset_px.mantissa = 50;
+    cnew.price_spec.limit_offset_px.scale = 2;
+    cnew.price_spec.limit_offset_px.is_some = 1;
+    cnew.ts = 100;
+
+    assert(ordstate_client_send_new(
+               client, &cnew, out_buf, ORDSTATE_MAX_OUTPUTS_PER_CALL,
+               sizeof(ordstate_output_t), arena, sizeof(arena), &outcome, &diag) ==
+           ORDSTATE_STATUS_OK);
+    uint64_t ck = outcome.order_key;
+    assert(ck != 0 && outcome.outputs_written == 1);
+
+    /* Decode ordstate_event_terms_t from SendNewOrder payload[56..64] via memcpy (no UB). */
+    ordstate_span_t terms_span;
+    memcpy(&terms_span, out_buf[0].payload + 56, sizeof(terms_span));
+    assert(terms_span.len == sizeof(ordstate_event_terms_t));
+    ordstate_event_terms_t c_terms;
+    memcpy(&c_terms, arena + terms_span.offset, sizeof(c_terms));
+    assert(c_terms.ord_type == 5);
+    assert(c_terms.price_spec.kind == ORDSTATE_PRICE_SPEC_TRAIL);
+    assert(c_terms.price_spec.offset_px.mantissa == 200);
+
+    /* 2. Venue ClientNewOrder + EngineAcceptNew */
+    ordstate_venue_client_new_t vnew;
+    memset(&vnew, 0, sizeof(vnew));
+    vnew.struct_size = (uint32_t)sizeof(vnew);
+    vnew.cl_ord_id = cbytes("TSL-C1");
+    vnew.report_exec_id = cbytes("R-1");
+    vnew.instrument_id = cbytes("NVDA");
+    vnew.side = 1;
+    vnew.ord_type = 5;
+    vnew.tif = 1;
+    vnew.term_price_scale = 2;
+    vnew.term_qty_scale = 0;
+    vnew.qty.mantissa = 100;
+    vnew.price_spec = c_terms.price_spec;
+    vnew.ts = 100;
+    assert(ordstate_venue_on_client_new(
+               venue, &vnew, out_buf, ORDSTATE_MAX_OUTPUTS_PER_CALL,
+               sizeof(ordstate_output_t), arena, sizeof(arena), &outcome, &diag) ==
+           ORDSTATE_STATUS_OK);
+    uint64_t vk = outcome.order_key;
+
+    ordstate_venue_accept_new_t vack;
+    memset(&vack, 0, sizeof(vack));
+    vack.struct_size = (uint32_t)sizeof(vack);
+    vack.key = vk;
+    vack.exec_id = cbytes("EA-1");
+    vack.venue_order_id = cbytes("V-TSL-1");
+    vack.ts = 200;
+    assert(ordstate_venue_on_engine_accept_new(
+               venue, &vack, out_buf, ORDSTATE_MAX_OUTPUTS_PER_CALL,
+               sizeof(ordstate_output_t), arena, sizeof(arena), &outcome, &diag) ==
+           ORDSTATE_STATUS_OK);
+
+    ordstate_client_ack_new_t cack;
+    memset(&cack, 0, sizeof(cack));
+    cack.struct_size = (uint32_t)sizeof(cack);
+    cack.target.struct_size = (uint32_t)sizeof(cack.target);
+    cack.target.kind = 0;
+    cack.target.order_key = ck;
+    cack.cl_ord_id = cbytes("TSL-C1");
+    cack.venue_order_id = cbytes("V-TSL-1");
+    cack.obs_boundary.is_some = 1;
+    cack.obs_boundary.epoch = 1;
+    cack.obs_boundary.seq = 1;
+    cack.ts = 200;
+    assert(ordstate_client_on_ack_new(
+               client, &cack, out_buf, ORDSTATE_MAX_OUTPUTS_PER_CALL,
+               sizeof(ordstate_output_t), arena, sizeof(arena), &outcome, &diag) ==
+           ORDSTATE_STATUS_OK);
+
+    /* 3. Client SendReplace (qty=150, Keep stop_px) -> decode ordstate_replace_terms_t via memcpy */
+    ordstate_client_send_replace_t crpl;
+    memset(&crpl, 0, sizeof(crpl));
+    crpl.struct_size = (uint32_t)sizeof(crpl);
+    crpl.req_cl_ord_id = cbytes("TSL-C2");
+    crpl.target = cack.target;
+    crpl.new_qty.mantissa = 150;
+    crpl.ts = 250;
+    assert(ordstate_client_send_replace(
+               client, &crpl, out_buf, ORDSTATE_MAX_OUTPUTS_PER_CALL,
+               sizeof(ordstate_output_t), arena, sizeof(arena), &outcome, &diag) ==
+           ORDSTATE_STATUS_OK);
+    ordstate_span_t rpl_span;
+    memcpy(&rpl_span, out_buf[0].payload + 64, sizeof(rpl_span));
+    assert(rpl_span.len == sizeof(ordstate_replace_terms_t));
+    ordstate_replace_terms_t rpl_terms;
+    memcpy(&rpl_terms, arena + rpl_span.offset, sizeof(rpl_terms));
+    assert(rpl_terms.new_qty.mantissa == 150);
+    assert(rpl_terms.new_stop_px.mode == ORDSTATE_FIELD_UPDATE_KEEP);
+
+    /* 4. Venue EngineRestate A(rev=1, 100.00) -> B(rev=2, 105.00) -> A(rev=1, 100.00) [Stale!] */
+    ordstate_venue_restate_t rs;
+    memset(&rs, 0, sizeof(rs));
+    rs.struct_size = (uint32_t)sizeof(rs);
+    rs.key = vk;
+    rs.exec_id = cbytes("RS-1");
+    rs.reason = 4; /* BrokerOption */
+    rs.restate_rev = 1;
+    rs.new_stop_px.mantissa = 10000;
+    rs.new_stop_px.scale = 2;
+    rs.ts = 300;
+    assert(ordstate_venue_on_engine_restate(
+               venue, &rs, out_buf, ORDSTATE_MAX_OUTPUTS_PER_CALL,
+               sizeof(ordstate_output_t), arena, sizeof(arena), &outcome, &diag) ==
+           ORDSTATE_STATUS_OK);
+    assert(outcome.kind == 0);
+
+    rs.exec_id = cbytes("RS-2");
+    rs.restate_rev = 2;
+    rs.new_stop_px.mantissa = 10500;
+    rs.ts = 310;
+    assert(ordstate_venue_on_engine_restate(
+               venue, &rs, out_buf, ORDSTATE_MAX_OUTPUTS_PER_CALL,
+               sizeof(ordstate_output_t), arena, sizeof(arena), &outcome, &diag) ==
+           ORDSTATE_STATUS_OK);
+    assert(outcome.kind == 0);
+
+    /* Retry A (rev=1) -> Ignored(Stale) */
+    rs.exec_id = cbytes("RS-1");
+    rs.restate_rev = 1;
+    rs.new_stop_px.mantissa = 10000;
+    rs.ts = 320;
+    assert(ordstate_venue_on_engine_restate(
+               venue, &rs, out_buf, ORDSTATE_MAX_OUTPUTS_PER_CALL,
+               sizeof(ordstate_output_t), arena, sizeof(arena), &outcome, &diag) ==
+           ORDSTATE_STATUS_OK);
+    assert(outcome.kind == 1); /* Ignored */
+
+    /* 5. Venue EngineTriggerStop -> emits StopTriggered + EmitExecReport(Restated, TriggerActivated) */
+    ordstate_venue_trigger_stop_t trig;
+    memset(&trig, 0, sizeof(trig));
+    trig.struct_size = (uint32_t)sizeof(trig);
+    trig.key = vk;
+    trig.exec_id = cbytes("TRIG-1");
+    trig.triggered_stop_px.mantissa = 10500;
+    trig.triggered_stop_px.scale = 2;
+    trig.triggered_stop_px.is_some = 1;
+    trig.activated_limit_px.mantissa = 10450;
+    trig.activated_limit_px.scale = 2;
+    trig.activated_limit_px.is_some = 1;
+    trig.ts = 400;
+    assert(ordstate_venue_on_engine_trigger_stop(
+               venue, &trig, out_buf, ORDSTATE_MAX_OUTPUTS_PER_CALL,
+               sizeof(ordstate_output_t), arena, sizeof(arena), &outcome, &diag) ==
+           ORDSTATE_STATUS_OK);
+    assert(outcome.outputs_written == 2);
+
+    /* Decode ordstate_event_terms_t from EmitExecReport payload[88..96] via memcpy. */
+    ordstate_event_terms_t trig_terms;
+    memset(&trig_terms, 0, sizeof(trig_terms));
+    int found_trig_report = 0;
+    for (uint32_t i = 0; i < outcome.outputs_written; ++i) {
+        if (out_buf[i].kind == 0 && out_buf[i].sub_kind == 0) {
+            assert(out_buf[i].payload[84] == 7); /* ExecRestatementReason::TriggerActivated */
+            assert(out_buf[i].payload[85] == 1);
+            ordstate_span_t sp;
+            memcpy(&sp, out_buf[i].payload + 88, sizeof(sp));
+            assert(sp.len == sizeof(ordstate_event_terms_t));
+            memcpy(&trig_terms, arena + sp.offset, sizeof(trig_terms));
+            found_trig_report = 1;
+        }
+    }
+    assert(found_trig_report == 1);
+    assert(trig_terms.is_triggered == 1);
+    assert(trig_terms.limit_px.is_some == 1 && trig_terms.limit_px.mantissa == 10450);
+
+    /* 6. Client loopback: OnRestated(triggered=1) -> client matches venue BEFORE any fill! */
+    ordstate_client_restated_t crest;
+    memset(&crest, 0, sizeof(crest));
+    crest.struct_size = (uint32_t)sizeof(crest);
+    crest.target = cack.target;
+    crest.obs_boundary.is_some = 1;
+    crest.obs_boundary.epoch = 1;
+    crest.obs_boundary.seq = 2;
+    crest.restatement_reason = 7; /* TriggerActivated */
+    crest.triggered = 1;
+    crest.new_limit_px = trig_terms.limit_px;
+    crest.new_stop_px = trig_terms.stop_px;
+    crest.ts = 400;
+    assert(ordstate_client_on_restated(
+               client, &crest, out_buf, ORDSTATE_MAX_OUTPUTS_PER_CALL,
+               sizeof(ordstate_output_t), arena, sizeof(arena), &outcome, &diag) ==
+           ORDSTATE_STATUS_OK);
+
+    ordstate_order_view_t vv, cv;
+    memset(&vv, 0, sizeof(vv));
+    memset(&cv, 0, sizeof(cv));
+    vv.struct_size = (uint32_t)sizeof(vv);
+    cv.struct_size = (uint32_t)sizeof(cv);
+    assert(ordstate_venue_get_order(venue, vk, &vv, &diag) == ORDSTATE_STATUS_OK);
+    assert(ordstate_client_get_order(client, ck, &cv, &diag) == ORDSTATE_STATUS_OK);
+    assert(vv.is_triggered == 1 && cv.is_triggered == 1);
+    assert(vv.limit_px.mantissa == 10450 && cv.limit_px.mantissa == 10450);
+    assert(vv.stop_px.mantissa == 10500 && cv.stop_px.mantissa == 10500);
+    assert(vv.last_restate_rev == 2);
+
+    ordstate_venue_free(venue);
+    ordstate_client_free(client);
+}
+
 int main(void) {
     assert(ordstate_abi_version_major() == 0u);
-    assert(ordstate_abi_version_minor() == 1u);
+    assert(ordstate_abi_version_minor() == 2u);
     assert(ordstate_abi_capabilities() == 0u);
     test_venue_e2e_and_export_replay();
     test_client_e2e();
+    test_v02_trailing_stop_limit_c11_e2e_and_client_loopback();
     return 0;
 }

@@ -1,4 +1,4 @@
-//! C ABI status codes (`0..=30`), exhaustive `OrdstateError` mapping, and diagnostics.
+//! C ABI status codes (`0..=31`), exhaustive `OrdstateError` mapping, and diagnostics.
 
 #![allow(non_camel_case_types)]
 
@@ -10,7 +10,7 @@ use ordstate_core::error::{
 
 use crate::abi_types::ordstate_diag_t;
 
-/// C ABI status code (`uint32_t`, codes `0..=30`).
+/// C ABI status code (`uint32_t`, codes `0..=31`).
 pub type ordstate_status_t = u32;
 
 /// Operation succeeded.
@@ -75,8 +75,10 @@ pub const ORDSTATE_STATUS_INVALID_REPLAY_RECORD: ordstate_status_t = 28;
 pub const ORDSTATE_STATUS_POISONED: ordstate_status_t = 29;
 /// Unexpected internal error.
 pub const ORDSTATE_STATUS_INTERNAL: ordstate_status_t = 30;
+/// All-or-None order cannot close partially filled.
+pub const ORDSTATE_STATUS_ALL_OR_NONE_PARTIAL_CLOSURE: ordstate_status_t = 31;
 
-/// Maps an [`OrdstateError`] exhaustively to its C ABI status code (`0..=30`).
+/// Maps an [`OrdstateError`] exhaustively to its C ABI status code (`0..=31`).
 #[inline]
 #[must_use]
 pub fn map_error(err: &OrdstateError) -> ordstate_status_t {
@@ -115,14 +117,15 @@ pub fn map_error(err: &OrdstateError) -> ordstate_status_t {
             TransitionError::Overfill => ORDSTATE_STATUS_OVERFILL,
             TransitionError::StopNotTriggered => ORDSTATE_STATUS_STOP_NOT_TRIGGERED,
             TransitionError::FokPartialClosure => ORDSTATE_STATUS_FOK_PARTIAL_CLOSURE,
+            TransitionError::AllOrNonePartialClosure => ORDSTATE_STATUS_ALL_OR_NONE_PARTIAL_CLOSURE,
             TransitionError::UnknownExecRef => ORDSTATE_STATUS_UNKNOWN_EXEC_REF,
             TransitionError::OrderNotTerminal => ORDSTATE_STATUS_ORDER_NOT_TERMINAL,
             TransitionError::PurgeUnconfirmed => ORDSTATE_STATUS_PURGE_UNCONFIRMED,
             _ => ORDSTATE_STATUS_INTERNAL,
         },
-        OrdstateError::Replay(ReplayError::InvalidReplayRecord { .. }) => {
-            ORDSTATE_STATUS_INVALID_REPLAY_RECORD
-        }
+        OrdstateError::Replay(
+            ReplayError::InvalidReplayRecord { .. } | ReplayError::UnsupportedSchemaVersion { .. },
+        ) => ORDSTATE_STATUS_INVALID_REPLAY_RECORD,
         _ => ORDSTATE_STATUS_INTERNAL,
     }
 }

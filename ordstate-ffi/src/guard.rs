@@ -9,11 +9,16 @@ use ordstate_core::client::OrderSnapshot;
 use ordstate_core::prelude::*;
 
 use crate::abi_types::{
-    ordstate_bytes_t, ordstate_config_t, ordstate_diag_t, ordstate_obs_boundary_t,
+    ORDSTATE_FIELD_UPDATE_CLEAR, ORDSTATE_FIELD_UPDATE_KEEP, ORDSTATE_FIELD_UPDATE_SET,
+    ORDSTATE_PRICE_SPEC_NONE, ORDSTATE_PRICE_SPEC_PEG, ORDSTATE_PRICE_SPEC_TRAIL,
+    ORDSTATE_TRAIL_OFFSET_ABSOLUTE, ORDSTATE_TRAIL_OFFSET_BPS, ordstate_bytes_t, ordstate_config_t,
+    ordstate_diag_t, ordstate_field_update_price_spec_t, ordstate_field_update_price_t,
+    ordstate_field_update_qty_t, ordstate_field_update_u64_t, ordstate_obs_boundary_t,
     ordstate_opt_price_t, ordstate_opt_qty_t, ordstate_order_ref_t, ordstate_order_snapshot_t,
-    ordstate_order_view_t, ordstate_outcome_t, ordstate_price_t, ordstate_qty_t,
+    ordstate_order_view_t, ordstate_outcome_t, ordstate_price_spec_t, ordstate_price_t,
+    ordstate_qty_t,
 };
-use crate::output::{ArenaWriter, ordstate_output_t};
+use crate::output::{ArenaWriter, ordstate_output_t, price_spec_to_c};
 use crate::status::{
     ORDSTATE_STATUS_BUFFER_TOO_SMALL, ORDSTATE_STATUS_ID_TOO_LONG, ORDSTATE_STATUS_INVALID_ENUM,
     ORDSTATE_STATUS_INVALID_STRUCT_SIZE, ORDSTATE_STATUS_NULL_POINTER, ORDSTATE_STATUS_OK,
@@ -300,6 +305,206 @@ pub fn decode_obs(b: ordstate_obs_boundary_t) -> Result<Option<ObsBoundary>, ord
     }
 }
 
+/// Decodes [`ordstate_price_spec_t`] into [`PriceSpec`].
+#[inline]
+pub fn decode_price_spec(s: ordstate_price_spec_t) -> Result<PriceSpec, ordstate_status_t> {
+    match s.kind {
+        ORDSTATE_PRICE_SPEC_NONE => Ok(PriceSpec::None),
+        ORDSTATE_PRICE_SPEC_TRAIL => {
+            let offset = match s.trail_offset_kind {
+                ORDSTATE_TRAIL_OFFSET_ABSOLUTE => {
+                    let p =
+                        decode_opt_price(s.offset_px)?.ok_or(ORDSTATE_STATUS_VALIDATION_FAILED)?;
+                    TrailOffset::Absolute(p)
+                }
+                ORDSTATE_TRAIL_OFFSET_BPS => TrailOffset::Bps(s.trail_bps),
+                _ => return Err(ORDSTATE_STATUS_INVALID_ENUM),
+            };
+            let limit_offset = decode_opt_price(s.limit_offset_px)?;
+            Ok(PriceSpec::Trail(TrailSpec {
+                offset,
+                limit_offset,
+            }))
+        }
+        ORDSTATE_PRICE_SPEC_PEG => {
+            let ref_price =
+                PegRefPrice::from_u8(s.peg_ref_price).ok_or(ORDSTATE_STATUS_INVALID_ENUM)?;
+            let offset = decode_opt_price(s.offset_px)?;
+            Ok(PriceSpec::Peg(PegSpec { ref_price, offset }))
+        }
+        _ => Err(ORDSTATE_STATUS_INVALID_ENUM),
+    }
+}
+
+/// Decodes [`ordstate_field_update_price_t`] into `FieldUpdate<Price>`.
+#[inline]
+pub fn decode_fu_price(
+    u: ordstate_field_update_price_t,
+) -> Result<FieldUpdate<Price>, ordstate_status_t> {
+    match u.mode {
+        ORDSTATE_FIELD_UPDATE_KEEP => Ok(FieldUpdate::Keep),
+        ORDSTATE_FIELD_UPDATE_SET => Price::try_new(u.mantissa, u.scale)
+            .map(FieldUpdate::Set)
+            .map_err(|e| map_error(&e.into())),
+        ORDSTATE_FIELD_UPDATE_CLEAR => Ok(FieldUpdate::Clear),
+        _ => Err(ORDSTATE_STATUS_INVALID_ENUM),
+    }
+}
+
+/// Decodes [`ordstate_field_update_qty_t`] into `FieldUpdate<Qty>`.
+#[inline]
+pub fn decode_fu_qty(
+    u: ordstate_field_update_qty_t,
+) -> Result<FieldUpdate<Qty>, ordstate_status_t> {
+    match u.mode {
+        ORDSTATE_FIELD_UPDATE_KEEP => Ok(FieldUpdate::Keep),
+        ORDSTATE_FIELD_UPDATE_SET => Qty::try_new(u.mantissa, u.scale)
+            .map(FieldUpdate::Set)
+            .map_err(|e| map_error(&e)),
+        ORDSTATE_FIELD_UPDATE_CLEAR => Ok(FieldUpdate::Clear),
+        _ => Err(ORDSTATE_STATUS_INVALID_ENUM),
+    }
+}
+
+/// Decodes [`ordstate_field_update_qty_t`] into `FieldUpdate<NonZeroQty>`.
+#[inline]
+pub fn decode_fu_nz_qty(
+    u: ordstate_field_update_qty_t,
+) -> Result<FieldUpdate<NonZeroQty>, ordstate_status_t> {
+    match u.mode {
+        ORDSTATE_FIELD_UPDATE_KEEP => Ok(FieldUpdate::Keep),
+        ORDSTATE_FIELD_UPDATE_SET => NonZeroQty::try_new(u.mantissa, u.scale)
+            .map(FieldUpdate::Set)
+            .map_err(|e| map_error(&e)),
+        ORDSTATE_FIELD_UPDATE_CLEAR => Ok(FieldUpdate::Clear),
+        _ => Err(ORDSTATE_STATUS_INVALID_ENUM),
+    }
+}
+
+/// Decodes [`ordstate_field_update_u64_t`] into `FieldUpdate<Timestamp>`.
+#[inline]
+pub fn decode_fu_ts(
+    u: ordstate_field_update_u64_t,
+) -> Result<FieldUpdate<Timestamp>, ordstate_status_t> {
+    match u.mode {
+        ORDSTATE_FIELD_UPDATE_KEEP => Ok(FieldUpdate::Keep),
+        ORDSTATE_FIELD_UPDATE_SET => Ok(FieldUpdate::Set(Timestamp(u.value))),
+        ORDSTATE_FIELD_UPDATE_CLEAR => Ok(FieldUpdate::Clear),
+        _ => Err(ORDSTATE_STATUS_INVALID_ENUM),
+    }
+}
+
+/// Decodes [`ordstate_field_update_price_spec_t`] into `FieldUpdate<PriceSpec>`.
+#[inline]
+pub fn decode_fu_price_spec(
+    u: ordstate_field_update_price_spec_t,
+) -> Result<FieldUpdate<PriceSpec>, ordstate_status_t> {
+    match u.mode {
+        ORDSTATE_FIELD_UPDATE_KEEP => Ok(FieldUpdate::Keep),
+        ORDSTATE_FIELD_UPDATE_SET => decode_price_spec(u.value).map(FieldUpdate::Set),
+        ORDSTATE_FIELD_UPDATE_CLEAR => Ok(FieldUpdate::Clear),
+        _ => Err(ORDSTATE_STATUS_INVALID_ENUM),
+    }
+}
+
+#[inline]
+pub(crate) fn encode_fu_raw_price(
+    u: FieldUpdate<ordstate_core::types::fixed::RawPrice>,
+    scale: u8,
+) -> ordstate_field_update_price_t {
+    match u {
+        FieldUpdate::Keep => ordstate_field_update_price_t {
+            mantissa: 0,
+            scale: 0,
+            mode: ORDSTATE_FIELD_UPDATE_KEEP,
+            _pad: [0; 6],
+        },
+        FieldUpdate::Set(p) => ordstate_field_update_price_t {
+            mantissa: p.get(),
+            scale,
+            mode: ORDSTATE_FIELD_UPDATE_SET,
+            _pad: [0; 6],
+        },
+        FieldUpdate::Clear => ordstate_field_update_price_t {
+            mantissa: 0,
+            scale: 0,
+            mode: ORDSTATE_FIELD_UPDATE_CLEAR,
+            _pad: [0; 6],
+        },
+    }
+}
+
+#[inline]
+pub(crate) fn encode_fu_raw_qty(
+    u: FieldUpdate<ordstate_core::types::fixed::RawQty>,
+    scale: u8,
+) -> ordstate_field_update_qty_t {
+    match u {
+        FieldUpdate::Keep => ordstate_field_update_qty_t {
+            mantissa: 0,
+            scale: 0,
+            mode: ORDSTATE_FIELD_UPDATE_KEEP,
+            _pad: [0; 6],
+        },
+        FieldUpdate::Set(q) => ordstate_field_update_qty_t {
+            mantissa: q.get(),
+            scale,
+            mode: ORDSTATE_FIELD_UPDATE_SET,
+            _pad: [0; 6],
+        },
+        FieldUpdate::Clear => ordstate_field_update_qty_t {
+            mantissa: 0,
+            scale: 0,
+            mode: ORDSTATE_FIELD_UPDATE_CLEAR,
+            _pad: [0; 6],
+        },
+    }
+}
+
+#[inline]
+pub(crate) fn encode_fu_ts(u: FieldUpdate<Timestamp>) -> ordstate_field_update_u64_t {
+    match u {
+        FieldUpdate::Keep => ordstate_field_update_u64_t {
+            value: 0,
+            mode: ORDSTATE_FIELD_UPDATE_KEEP,
+            _pad: [0; 7],
+        },
+        FieldUpdate::Set(t) => ordstate_field_update_u64_t {
+            value: t.as_nanos(),
+            mode: ORDSTATE_FIELD_UPDATE_SET,
+            _pad: [0; 7],
+        },
+        FieldUpdate::Clear => ordstate_field_update_u64_t {
+            value: 0,
+            mode: ORDSTATE_FIELD_UPDATE_CLEAR,
+            _pad: [0; 7],
+        },
+    }
+}
+
+#[inline]
+pub(crate) fn encode_fu_price_spec(
+    u: FieldUpdate<PriceSpec>,
+) -> ordstate_field_update_price_spec_t {
+    match u {
+        FieldUpdate::Keep => ordstate_field_update_price_spec_t {
+            mode: ORDSTATE_FIELD_UPDATE_KEEP,
+            _pad: [0; 7],
+            value: ordstate_price_spec_t::default(),
+        },
+        FieldUpdate::Set(s) => ordstate_field_update_price_spec_t {
+            mode: ORDSTATE_FIELD_UPDATE_SET,
+            _pad: [0; 7],
+            value: price_spec_to_c(s),
+        },
+        FieldUpdate::Clear => ordstate_field_update_price_spec_t {
+            mode: ORDSTATE_FIELD_UPDATE_CLEAR,
+            _pad: [0; 7],
+            value: ordstate_price_spec_t::default(),
+        },
+    }
+}
+
 /// Decodes [`ordstate_order_ref_t`] into [`OrderRef`].
 ///
 /// # Safety
@@ -363,6 +568,11 @@ pub fn decode_order_snapshot(
         } else {
             None
         },
+        is_triggered: decode_bool(s.is_triggered)?,
+        exec_inst: ExecInstFlags::from_bits(s.exec_inst),
+        display_qty: decode_opt_nz_qty(s.display_qty)?,
+        min_qty: decode_opt_nz_qty(s.min_qty)?,
+        price_spec: decode_price_spec(s.price_spec)?,
         cum_qty: decode_qty(s.cum_qty)?,
         leaves_qty: decode_opt_qty(s.leaves_qty)?,
         avg_px: decode_opt_price(s.avg_px)?,
@@ -410,6 +620,12 @@ pub fn encode_order_snapshot(s: &OrderSnapshot) -> ordstate_order_snapshot_t {
         },
         leaves_qty: encode_opt_qty(s.leaves_qty),
         avg_px: encode_opt_price(s.avg_px),
+        is_triggered: u8::from(s.is_triggered),
+        _pad1: [0; 3],
+        exec_inst: s.exec_inst.bits(),
+        display_qty: encode_opt_qty(s.display_qty.map(NonZeroQty::as_qty)),
+        min_qty: encode_opt_qty(s.min_qty.map(NonZeroQty::as_qty)),
+        price_spec: price_spec_to_c(s.price_spec),
     }
 }
 
@@ -455,6 +671,12 @@ pub fn encode_order_view(v: &OrderView) -> ordstate_order_view_t {
         ledger_remaining_share: v.ledger_remaining_share,
         seen_reports_remaining: v.seen_reports_remaining,
         user_data: v.user_data.get(),
+        exec_inst: v.exec_inst.bits(),
+        _pad2: 0,
+        display_qty: encode_opt_qty(v.display_qty),
+        min_qty: encode_opt_qty(v.min_qty),
+        price_spec: price_spec_to_c(v.price_spec),
+        last_restate_rev: v.last_restate_rev,
     }
 }
 

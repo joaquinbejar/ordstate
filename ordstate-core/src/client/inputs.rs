@@ -8,6 +8,7 @@ use crate::types::fixed::{NonZeroQty, Price, Qty};
 use crate::types::ids::{
     ClOrdId, ExecId, ExtId, InstrumentId, ObsBoundary, OrderKey, OrderRef, UserData, VenueOrderId,
 };
+use crate::types::modifiers::{ExecInstFlags, FieldUpdate, PriceSpec};
 use crate::types::time::{DeadlineRev, Timestamp};
 
 /// Order state snapshot delivered by a broker poll/REST response or used for `AdoptOrder`.
@@ -19,6 +20,10 @@ pub struct OrderSnapshot {
     pub ord_type: OrdType,
     /// Time in force.
     pub tif: TimeInForce,
+    /// Whether a stop or trailing-stop order is triggered.
+    pub is_triggered: bool,
+    /// Orthogonal execution instructions (`POST_ONLY`, `ALL_OR_NONE`).
+    pub exec_inst: ExecInstFlags,
     /// Acknowledgement state observed in the snapshot.
     pub ack: AckState,
     /// Non-fill closure state observed in the snapshot.
@@ -31,6 +36,12 @@ pub struct OrderSnapshot {
     pub limit_px: Option<Price>,
     /// Active stop price.
     pub stop_px: Option<Price>,
+    /// Optional iceberg display quantity (`MaxFloor`).
+    pub display_qty: Option<NonZeroQty>,
+    /// Optional minimum execution quantity (`MinQty`).
+    pub min_qty: Option<NonZeroQty>,
+    /// Trailing or pegged price specification.
+    pub price_spec: PriceSpec,
     /// Optional expiration timestamp.
     pub expire_at: Option<Timestamp>,
     /// Cumulative executed quantity observed in the snapshot.
@@ -59,17 +70,25 @@ pub enum ClientInput {
         ord_type: OrdType,
         /// Time in force.
         tif: TimeInForce,
+        /// Orthogonal execution instructions (`POST_ONLY`, `ALL_OR_NONE`).
+        exec_inst: ExecInstFlags,
         /// Immutable command price scale (`0..=12`).
         term_price_scale: u8,
         /// Immutable command quantity scale (`0..=12`).
         term_qty_scale: u8,
         /// Requested order quantity (`> 0`).
         qty: NonZeroQty,
-        /// Limit price (`Some` for `Limit`/`StopLimit`).
+        /// Limit price (`Some` for `Limit`/`StopLimit`, optional cap/floor for `Pegged`).
         limit_px: Option<Price>,
-        /// Stop price (`Some` for `Stop`/`StopLimit`).
+        /// Stop price (`Some` for `Stop`/`StopLimit`, optional initial stop for trailing).
         stop_px: Option<Price>,
-        /// Expiration timestamp (`Some` required for `Day`/`Gtd`).
+        /// Optional iceberg display quantity (`MaxFloor`).
+        display_qty: Option<NonZeroQty>,
+        /// Optional minimum execution quantity (`MinQty`).
+        min_qty: Option<NonZeroQty>,
+        /// Trailing or pegged price specification.
+        price_spec: PriceSpec,
+        /// Expiration timestamp (`Some` required for `Day`/`Gtd`; optional effective expiry for auctions).
         expire_at: Option<Timestamp>,
         /// Opaque caller metadata.
         user_data: UserData,
@@ -93,12 +112,18 @@ pub enum ClientInput {
         target: OrderRef,
         /// Requested new quantity (`> 0`).
         new_qty: NonZeroQty,
-        /// Requested new limit price.
-        new_limit_px: Option<Price>,
-        /// Requested new stop price.
-        new_stop_px: Option<Price>,
-        /// Requested new expiration timestamp.
-        new_expire_at: Option<Timestamp>,
+        /// Tri-state update for limit price.
+        new_limit_px: FieldUpdate<Price>,
+        /// Tri-state update for stop price (must be `Keep` on trailing orders).
+        new_stop_px: FieldUpdate<Price>,
+        /// Tri-state update for expiration timestamp.
+        new_expire_at: FieldUpdate<Timestamp>,
+        /// Tri-state update for iceberg display quantity.
+        new_display_qty: FieldUpdate<NonZeroQty>,
+        /// Tri-state update for minimum execution quantity.
+        new_min_qty: FieldUpdate<NonZeroQty>,
+        /// Tri-state update for trailing/pegged price specification.
+        new_price_spec: FieldUpdate<PriceSpec>,
         /// Caller-supplied UTC timestamp (nanoseconds).
         ts: Timestamp,
     },
@@ -230,12 +255,18 @@ pub enum ClientInput {
         new_venue_order_id: Option<VenueOrderId>,
         /// New active order quantity (`> 0`).
         new_qty: NonZeroQty,
-        /// New limit price.
-        new_limit_px: Option<Price>,
-        /// New stop price.
-        new_stop_px: Option<Price>,
-        /// New expiration timestamp.
-        new_expire_at: Option<Timestamp>,
+        /// Tri-state update for limit price (`Keep` = not reported by broker).
+        new_limit_px: FieldUpdate<Price>,
+        /// Tri-state update for stop price (`Keep` = not reported by broker).
+        new_stop_px: FieldUpdate<Price>,
+        /// Tri-state update for expiration timestamp (`Keep` = not reported by broker).
+        new_expire_at: FieldUpdate<Timestamp>,
+        /// Tri-state update for iceberg display quantity (`Keep` = not reported by broker).
+        new_display_qty: FieldUpdate<NonZeroQty>,
+        /// Tri-state update for minimum execution quantity (`Keep` = not reported by broker).
+        new_min_qty: FieldUpdate<NonZeroQty>,
+        /// Tri-state update for trailing/pegged price specification (`Keep` = not reported by broker).
+        new_price_spec: FieldUpdate<PriceSpec>,
         /// `true` if the broker resets `CumQty` to `0` on the replacement order ID.
         resets_cum_baseline: bool,
         /// Caller-supplied UTC timestamp (nanoseconds).
@@ -291,12 +322,20 @@ pub enum ClientInput {
         obs_boundary: Option<ObsBoundary>,
         /// Restatement reason.
         restatement_reason: ExecRestatementReason,
+        /// `true` if this restatement signals trailing stop trigger activation.
+        triggered: bool,
         /// Optional updated order quantity.
         new_qty: Option<NonZeroQty>,
         /// Optional updated limit price.
         new_limit_px: Option<Price>,
         /// Optional updated stop price.
         new_stop_px: Option<Price>,
+        /// Tri-state update for iceberg display quantity.
+        new_display_qty: FieldUpdate<NonZeroQty>,
+        /// Tri-state update for minimum execution quantity.
+        new_min_qty: FieldUpdate<NonZeroQty>,
+        /// Tri-state update for trailing/pegged price specification.
+        new_price_spec: FieldUpdate<PriceSpec>,
         /// Optional raw FIX tag 39 status byte.
         reported_status: Option<ReportedStatus>,
         /// Caller-supplied UTC timestamp (nanoseconds).

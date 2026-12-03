@@ -140,6 +140,9 @@ pub enum TransitionError {
     /// Fill-or-Kill order attempted to close with a partial fill.
     #[error("fill-or-kill order cannot close partially filled")]
     FokPartialClosure,
+    /// All-or-None order attempted to close with a partial fill.
+    #[error("all-or-none order cannot close partially filled")]
+    AllOrNonePartialClosure,
     /// Execution reference ID was not found in the active ledger.
     #[error("unknown execution reference id")]
     UnknownExecRef,
@@ -155,11 +158,19 @@ pub enum TransitionError {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Error)]
 #[non_exhaustive]
 pub enum ReplayError {
-    /// Replay record is truncated, malformed, or uses an unsupported schema version.
+    /// Replay record is truncated or malformed.
     #[error("invalid replay record: {reason}")]
     InvalidReplayRecord {
         /// Short lowercase explanation of the decode failure.
         reason: &'static str,
+    },
+    /// Replay record uses an unsupported wire schema version.
+    #[error("unsupported replay schema version: found {found}, expected {expected}")]
+    UnsupportedSchemaVersion {
+        /// Schema version found in the record header.
+        found: u32,
+        /// Schema version expected by this build.
+        expected: u32,
     },
 }
 

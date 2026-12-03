@@ -50,12 +50,19 @@ pub fn run_exchange_order_types_matrix() {
                 let vid = venue_id(&format!("V-{combo_count:02}"));
 
                 let limit_px = match ot {
-                    OrdType::Limit | OrdType::StopLimit => Some(px(100_00, 2)),
-                    OrdType::Market | OrdType::Stop => None,
+                    OrdType::Limit | OrdType::StopLimit | OrdType::Pegged => Some(px(100_00, 2)),
+                    OrdType::Market
+                    | OrdType::Stop
+                    | OrdType::TrailingStop
+                    | OrdType::TrailingStopLimit => None,
                 };
                 let stop_px = match ot {
                     OrdType::Stop | OrdType::StopLimit => Some(px(99_50, 2)),
-                    OrdType::Market | OrdType::Limit => None,
+                    OrdType::Market
+                    | OrdType::Limit
+                    | OrdType::TrailingStop
+                    | OrdType::TrailingStopLimit
+                    | OrdType::Pegged => None,
                 };
                 let expire_at = if tif.requires_expire_at() {
                     Some(Timestamp(ts + 100_000))
@@ -78,6 +85,10 @@ pub fn run_exchange_order_types_matrix() {
                         limit_px,
                         stop_px,
                         expire_at,
+                        exec_inst: ExecInstFlags::NONE,
+                        display_qty: None,
+                        min_qty: None,
+                        price_spec: PriceSpec::None,
                         user_data: UserData(u64::from(combo_count)),
                         ts: Timestamp(ts),
                     },
@@ -128,6 +139,9 @@ pub fn run_exchange_order_types_matrix() {
                         &format!("trigger_{combo_count}"),
                         VenueInput::EngineTriggerStop {
                             key,
+                            exec_id: None,
+                            triggered_stop_px: None,
+                            activated_limit_px: None,
                             ts: Timestamp(ts),
                         },
                         Outcome::Applied,
@@ -143,9 +157,12 @@ pub fn run_exchange_order_types_matrix() {
                             orig_cl_ord_id: cl,
                             report_exec_id: exec_id(&format!("MRR-{combo_count:02}")),
                             new_qty: qty(10, 0),
-                            new_limit_px: limit_px,
-                            new_stop_px: Some(px(98_00, 2)),
-                            new_expire_at: expire_at,
+                            new_limit_px: FieldUpdate::from_option(limit_px),
+                            new_stop_px: FieldUpdate::Set(px(98_00, 2)),
+                            new_expire_at: FieldUpdate::from_option(expire_at),
+                            new_display_qty: FieldUpdate::Keep,
+                            new_min_qty: FieldUpdate::Keep,
+                            new_price_spec: FieldUpdate::Keep,
                             ts: Timestamp(ts),
                         },
                         Outcome::Applied,
@@ -269,6 +286,10 @@ pub fn run_exchange_order_types_matrix() {
                 limit_px: Some(net_px),
                 stop_px: None,
                 expire_at: None,
+                exec_inst: ExecInstFlags::NONE,
+                display_qty: None,
+                min_qty: None,
+                price_spec: PriceSpec::None,
                 user_data: UserData(900 + idx as u64),
                 ts: Timestamp(ts),
             },
@@ -357,6 +378,10 @@ pub fn run_exchange_order_types_matrix() {
                 limit_px: lpx,
                 stop_px: spx,
                 expire_at: exp,
+                exec_inst: ExecInstFlags::NONE,
+                display_qty: None,
+                min_qty: None,
+                price_spec: PriceSpec::None,
                 user_data: UserData(0),
                 ts: Timestamp(ts),
             },

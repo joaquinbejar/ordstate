@@ -6,7 +6,232 @@
 use crate::error::OrdstateError;
 use crate::state::order::OrderState;
 use crate::types::enums::{AckState, ClosureState, OrdType, TimeInForce};
-use crate::types::fixed::MAX_SCALE;
+use crate::types::fixed::{MAX_SCALE, RawPrice, RawQty};
+use crate::types::modifiers::{ExecInstFlags, MAX_TRAIL_BPS, PriceSpec, TrailOffset};
+use crate::types::time::Timestamp;
+
+/// Validates the full v0.2 single-order structural matrix for commands and venue orders.
+///
+/// # Errors
+/// Returns [`OrdstateError::Validation`] if any `(OrdType, TimeInForce, ExecInstFlags,
+/// display_qty, min_qty, price_spec, limit_px, stop_px, expire_at)` rule is violated.
+#[allow(clippy::too_many_arguments)]
+pub fn validate_order_terms(
+    ord_type: OrdType,
+    tif: TimeInForce,
+    is_triggered: bool,
+    exec_inst: ExecInstFlags,
+    order_qty: RawQty,
+    limit_px: Option<RawPrice>,
+    stop_px: Option<RawPrice>,
+    display_qty: Option<RawQty>,
+    min_qty: Option<RawQty>,
+    price_spec: PriceSpec,
+    expire_at: Option<Timestamp>,
+    price_scale: u8,
+    allow_unknown_exec_inst: bool,
+) -> Result<(), OrdstateError> {
+    if order_qty.get() <= 0 {
+        return Err(OrdstateError::validation("order_qty must be positive"));
+    }
+    if !allow_unknown_exec_inst && exec_inst.has_unknown_bits() {
+        return Err(OrdstateError::validation("unknown exec_inst bits"));
+    }
+    if tif.requires_expire_at() && expire_at.is_none() {
+        return Err(OrdstateError::validation(
+            "day/gtd order must have expire_at",
+        ));
+    }
+    if is_triggered && !ord_type.is_stop_like() {
+        return Err(OrdstateError::validation(
+            "only stop or trailing-stop orders may be triggered",
+        ));
+    }
+
+    if tif.is_auction() {
+        if !matches!(ord_type, OrdType::Market | OrdType::Limit) {
+            return Err(OrdstateError::validation(
+                "auction tif requires market or limit order",
+            ));
+        }
+        if exec_inst.is_post_only() {
+            return Err(OrdstateError::validation(
+                "auction tif is incompatible with post_only",
+            ));
+        }
+    }
+
+    match ord_type {
+        OrdType::Market => {
+            if limit_px.is_some() || stop_px.is_some() || price_spec != PriceSpec::None {
+                return Err(OrdstateError::validation(
+                    "market order must not have limit_px, stop_px, or price_spec",
+                ));
+            }
+        }
+        OrdType::Limit => {
+            if limit_px.is_none() || stop_px.is_some() || price_spec != PriceSpec::None {
+                return Err(OrdstateError::validation(
+                    "limit order must have limit_px and no stop_px or price_spec",
+                ));
+            }
+        }
+        OrdType::Stop => {
+            if limit_px.is_some() || stop_px.is_none() || price_spec != PriceSpec::None {
+                return Err(OrdstateError::validation(
+                    "stop order must have stop_px and no limit_px or price_spec",
+                ));
+            }
+        }
+        OrdType::StopLimit => {
+            if limit_px.is_none() || stop_px.is_none() || price_spec != PriceSpec::None {
+                return Err(OrdstateError::validation(
+                    "stop-limit order must have limit_px and stop_px and no price_spec",
+                ));
+            }
+        }
+        OrdType::TrailingStop => {
+            if limit_px.is_some() {
+                return Err(OrdstateError::validation(
+                    "trailing stop must not have limit_px",
+                ));
+            }
+            let PriceSpec::Trail(ts) = price_spec else {
+                return Err(OrdstateError::validation(
+                    "trailing stop requires PriceSpec::Trail",
+                ));
+            };
+            if ts.limit_offset.is_some() {
+                return Err(OrdstateError::validation(
+                    "trailing stop must not have limit_offset",
+                ));
+            }
+            validate_trail_offset(ts.offset, price_scale)?;
+        }
+        OrdType::TrailingStopLimit => {
+            if limit_px.is_some() != is_triggered {
+                return Err(OrdstateError::validation(
+                    "trailing stop-limit must have limit_px iff triggered",
+                ));
+            }
+            let PriceSpec::Trail(ts) = price_spec else {
+                return Err(OrdstateError::validation(
+                    "trailing stop-limit requires PriceSpec::Trail",
+                ));
+            };
+            let Some(lo) = ts.limit_offset else {
+                return Err(OrdstateError::validation(
+                    "trailing stop-limit requires limit_offset",
+                ));
+            };
+            if lo.scale() > price_scale {
+                return Err(OrdstateError::validation(
+                    "limit_offset scale exceeds term_price_scale",
+                ));
+            }
+            validate_trail_offset(ts.offset, price_scale)?;
+        }
+        OrdType::Pegged => {
+            if stop_px.is_some() {
+                return Err(OrdstateError::validation(
+                    "pegged order must not have stop_px",
+                ));
+            }
+            let PriceSpec::Peg(ps) = price_spec else {
+                return Err(OrdstateError::validation(
+                    "pegged order requires PriceSpec::Peg",
+                ));
+            };
+            if let Some(off) = ps.offset {
+                if off.scale() > price_scale {
+                    return Err(OrdstateError::validation(
+                        "peg offset scale exceeds term_price_scale",
+                    ));
+                }
+            }
+        }
+    }
+
+    if exec_inst.is_post_only() {
+        if !matches!(ord_type, OrdType::Limit | OrdType::Pegged) {
+            return Err(OrdstateError::validation(
+                "post_only requires limit or pegged order",
+            ));
+        }
+        if !matches!(tif, TimeInForce::Day | TimeInForce::Gtc | TimeInForce::Gtd) {
+            return Err(OrdstateError::validation(
+                "post_only requires day, gtc, or gtd",
+            ));
+        }
+    }
+
+    if exec_inst.is_all_or_none() && matches!(tif, TimeInForce::Ioc | TimeInForce::Fok) {
+        return Err(OrdstateError::validation(
+            "all_or_none is incompatible with ioc and fok",
+        ));
+    }
+
+    if let Some(dq) = display_qty {
+        if dq.get() <= 0 || dq > order_qty {
+            return Err(OrdstateError::validation(
+                "display_qty must be in (0, order_qty]",
+            ));
+        }
+        if !matches!(
+            ord_type,
+            OrdType::Limit | OrdType::StopLimit | OrdType::Pegged
+        ) {
+            return Err(OrdstateError::validation(
+                "display_qty requires limit, stop-limit, or pegged order",
+            ));
+        }
+        if matches!(tif, TimeInForce::Ioc | TimeInForce::Fok) || exec_inst.is_all_or_none() {
+            return Err(OrdstateError::validation(
+                "display_qty is incompatible with ioc, fok, and all_or_none",
+            ));
+        }
+    }
+
+    if let Some(mq) = min_qty {
+        if mq.get() <= 0 || mq > order_qty {
+            return Err(OrdstateError::validation(
+                "min_qty must be in (0, order_qty]",
+            ));
+        }
+        if exec_inst.is_all_or_none() {
+            return Err(OrdstateError::validation(
+                "min_qty is incompatible with all_or_none",
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+fn validate_trail_offset(offset: TrailOffset, price_scale: u8) -> Result<(), OrdstateError> {
+    match offset {
+        TrailOffset::Absolute(p) => {
+            if p.mantissa() <= 0 {
+                return Err(OrdstateError::validation(
+                    "trailing absolute offset must be strictly positive",
+                ));
+            }
+            if p.scale() > price_scale {
+                return Err(OrdstateError::validation(
+                    "trailing offset scale exceeds term_price_scale",
+                ));
+            }
+        }
+        TrailOffset::Bps(bps) => {
+            if bps == 0 || bps > MAX_TRAIL_BPS {
+                return Err(OrdstateError::validation(
+                    "trailing bps offset must be in 1..=9999",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
 
 /// Validates all order-local invariants for a **venue** [`OrderState`].
 ///
@@ -64,12 +289,12 @@ pub fn check_venue_order_invariants(order: &OrderState) -> Result<(), OrdstateEr
         ));
     }
 
-    // FOK orders cannot be rejected or expired with a partial fill.
+    // FOK and ALL_OR_NONE orders cannot be rejected or expired with a partial fill.
     // (`ClosureState::Canceled` with a partial fill is reachable legitimately via a
-    // post-trade `EngineBust`/`EngineCorrect` with `reopen = false` after the FOK
-    // order was `Filled`; `EngineAcceptCancel` and `EngineExpire` enforce
-    // `FokPartialClosure` directly.)
-    if order.tif == TimeInForce::Fok
+    // post-trade `EngineBust`/`EngineCorrect` with `reopen = false` after the order
+    // was `Filled`; `EngineAcceptCancel` and `EngineExpire` enforce partial closure
+    // guards directly.)
+    if (order.tif == TimeInForce::Fok || order.exec_inst.is_all_or_none())
         && matches!(
             order.closure,
             ClosureState::Rejected | ClosureState::Expired
@@ -78,9 +303,25 @@ pub fn check_venue_order_invariants(order: &OrderState) -> Result<(), OrdstateEr
         && order.cum_executed < order.order_qty
     {
         return Err(OrdstateError::validation(
-            "fok venue order rejected or expired with partial fill",
+            "fok/all_or_none venue order rejected or expired with partial fill",
         ));
     }
+
+    validate_order_terms(
+        order.ord_type,
+        order.tif,
+        order.is_triggered,
+        order.exec_inst,
+        order.order_qty,
+        order.limit_px,
+        order.stop_px,
+        order.display_qty,
+        order.min_qty,
+        order.price_spec,
+        order.expire_at,
+        order.term_price_scale,
+        false,
+    )?;
 
     Ok(())
 }
@@ -161,40 +402,9 @@ fn check_common_scale_and_term_invariants(order: &OrderState) -> Result<(), Ords
         ));
     }
 
-    match order.ord_type {
-        OrdType::Market => {
-            if order.limit_px.is_some() || order.stop_px.is_some() {
-                return Err(OrdstateError::validation(
-                    "market order must not have limit_px or stop_px",
-                ));
-            }
-        }
-        OrdType::Limit => {
-            if order.limit_px.is_none() || order.stop_px.is_some() {
-                return Err(OrdstateError::validation(
-                    "limit order must have limit_px and no stop_px",
-                ));
-            }
-        }
-        OrdType::Stop => {
-            if order.limit_px.is_some() || order.stop_px.is_none() {
-                return Err(OrdstateError::validation(
-                    "stop order must have stop_px and no limit_px",
-                ));
-            }
-        }
-        OrdType::StopLimit => {
-            if order.limit_px.is_none() || order.stop_px.is_none() {
-                return Err(OrdstateError::validation(
-                    "stop-limit order must have both limit_px and stop_px",
-                ));
-            }
-        }
-    }
-
-    if order.is_triggered && !matches!(order.ord_type, OrdType::Stop | OrdType::StopLimit) {
+    if order.is_triggered && !order.ord_type.is_stop_like() {
         return Err(OrdstateError::validation(
-            "only stop or stop-limit orders may be triggered",
+            "only stop or trailing-stop orders may be triggered",
         ));
     }
 
@@ -229,6 +439,11 @@ mod tests {
             expire_at: Some(Timestamp(1_000_000)),
             deadline_rev: DeadlineRev::INITIAL,
             is_triggered: false,
+            exec_inst: ExecInstFlags::NONE,
+            display_qty: None,
+            min_qty: None,
+            price_spec: PriceSpec::None,
+            last_restate_rev: 0,
             acct_price_scale: 2,
             acct_qty_scale: 0,
             cum_executed: RawQty(0),

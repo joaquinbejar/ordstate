@@ -145,14 +145,14 @@ fuzz_target!(|data: &[u8]| {
                 2 => {
                     let mut inp: ordstate_client_send_replace_t = zeroed();
                     inp.struct_size = size_of::<ordstate_client_send_replace_t>() as u32;
-                    inp.has_new_expire_at = 1;
                     inp.req_cl_ord_id = bytes_of(&cl_raw[..4]);
                     inp.target = target;
                     inp.new_qty.mantissa = i64::from((cur.u8() % 20) + 1);
                     inp.new_limit_px.mantissa = 10100;
                     inp.new_limit_px.scale = 2;
-                    inp.new_limit_px.is_some = 1;
-                    inp.new_expire_at = ts + 1000;
+                    inp.new_limit_px.mode = ORDSTATE_FIELD_UPDATE_SET;
+                    inp.new_expire_at.value = ts + 1000;
+                    inp.new_expire_at.mode = ORDSTATE_FIELD_UPDATE_SET;
                     inp.ts = ts;
                     let _ = ordstate_client_send_replace(
                         handle,
@@ -310,7 +310,6 @@ fuzz_target!(|data: &[u8]| {
                     let mut inp: ordstate_client_replaced_t = zeroed();
                     inp.struct_size = size_of::<ordstate_client_replaced_t>() as u32;
                     inp.unsolicited = cur.u8() & 1;
-                    inp.has_new_expire_at = 1;
                     inp.resets_cum_baseline = cur.u8() & 1;
                     inp.target = target;
                     inp.cl_ord_id = bytes_of(&cl_raw[..4]);
@@ -321,8 +320,9 @@ fuzz_target!(|data: &[u8]| {
                     inp.new_qty.mantissa = i64::from((cur.u8() % 20) + 1);
                     inp.new_limit_px.mantissa = 10100;
                     inp.new_limit_px.scale = 2;
-                    inp.new_limit_px.is_some = 1;
-                    inp.new_expire_at = ts + 1000;
+                    inp.new_limit_px.mode = ORDSTATE_FIELD_UPDATE_SET;
+                    inp.new_expire_at.value = ts + 1000;
+                    inp.new_expire_at.mode = ORDSTATE_FIELD_UPDATE_SET;
                     inp.ts = ts;
                     let _ = ordstate_client_on_replaced(
                         handle,
