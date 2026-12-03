@@ -4032,18 +4032,13 @@ fn apply_correction_reported_status(
                 && next.closure.is_closed()
                 && reported_leaves.is_some_and(|rl| rl.mantissa() > 0) =>
         {
-            let was_local = next.closure_source == Some(ClosureSource::LocalInference);
             next.closure = ClosureState::Open;
             next.closure_source = None;
-            if was_local {
-                staged.push(ClientOutput::LocalClosureReversed { order_key: key })?;
-            } else {
-                next.needs_reconciliation = true;
-                staged.push(ClientOutput::ReconciliationRequired {
-                    order_key: key,
-                    reason: ReconcileReason::UnexpectedFactOnClosed,
-                })?;
-            }
+            next.needs_reconciliation = true;
+            staged.push(ClientOutput::ReconciliationRequired {
+                order_key: key,
+                reason: ReconcileReason::UnexpectedFactOnClosed,
+            })?;
             if let Some(exp) = next.expire_at {
                 next.deadline_rev = next.deadline_rev.checked_next()?;
                 staged.push(ClientOutput::ScheduleTimer {

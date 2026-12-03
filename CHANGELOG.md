@@ -4,13 +4,16 @@ All notable changes to `ordstate` are documented in this file.
 
 ## [0.2.1] - 2026-12-03
 
-Patch release on C ABI `0.2` and Replay Schema `v1` (fully binary- and schema-compatible with `0.2.0`).
+Patch release on **C ABI `0.2`** (binary-compatible with `0.2.0`) with **Replay Schema `v2`**.
+
+### Replay Compatibility
+- **Replay Schema `v2`** (`REPLAY_SCHEMA_VERSION = 2`): explicitly rejects `v0` (`0.1.0`) and `v1` (`0.2.0`) logs with `ReplayError::UnsupportedSchemaVersion { found: 0 | 1, expected: 2 }` because client trade-correction reducer state transitions changed (clearing pending requests/aliases on closing corrections, bumping `deadline_rev` on reopen, and flagging `needs_reconciliation` when `reported_status` is omitted with `leaves == 0`).
 
 ### Fixed
 - **Client closing corrections clear pending requests & check `ALL_OR_NONE`:** `ClientRegistry::on_trade_cancel` and `on_trade_correct` now clear in-flight `pending_cancel` and `pending_replace` (retiring their aliases) and emit `AllOrNonePartialClosure` when a terminal `reported_status` closes an `ALL_OR_NONE` order at partial quantity.
-- **Client correction reopen re-arms timer and notifies host:** When a trade bust/correction with `OrdStatus` `New`/`PartiallyFilled` and `reported_leaves > 0` reopens a closed order, `ClientRegistry` now bumps `deadline_rev`, emits `ScheduleTimer` if `expire_at` is set, and emits `LocalClosureReversed` (for local closures) or `ReconciliationRequired(UnexpectedFactOnClosed)` (for venue-fact closures).
+- **Client correction reopen re-arms timer and notifies host:** When a trade bust/correction with `OrdStatus` `New`/`PartiallyFilled` and `reported_leaves > 0` reopens a closed order, `ClientRegistry` now bumps `deadline_rev`, emits `ScheduleTimer` if `expire_at` is set, and emits `ReconciliationRequired(UnexpectedFactOnClosed)`.
 - **Client bust/correction without `reported_status`:** When `reported_status` is omitted (`None`) while `reported_leaves == Some(0)` on an unfilled open order, `ClientRegistry` flags `needs_reconciliation = true` and emits `ReconciliationRequired(ConflictingCorrection)`.
-- **Venue reference model replace alignment:** Aligned the independent venue reference test model (`ref_venue.rs`) with FIX replace-down-to-filled staging (`new_qty <= cum_executed` staged as `PendingReplace` and clamped to `cum_executed` on `EngineAcceptReplace`).
+- **Reference model test alignments:** Aligned `ref_venue.rs` with FIX replace-down-to-filled staging (`new_qty <= cum_executed` staged as `PendingReplace` and clamped to `cum_executed` on `EngineAcceptReplace`), and aligned `ref_client.rs` to preserve `pending_cancel` across `OnReplaced`.
 
 ### Documentation & CI
 - Documented broker `OrdStatus(39)` expectations on trade corrections and omitted-field semantics on `OnOrderSnapshot` in `docs/fix-deviations.md`.
@@ -38,6 +41,6 @@ Pre-1.0 release introducing C ABI `0.2` and Replay Schema `v1`.
 - Fixed `ClientRegistry::on_order_snapshot` overwriting `expire_at` with `None` on `Day`/`Gtd` orders when omitted by broker snapshots (present in `0.1.0`).
 - Preserved immutable `exec_inst` flags on `ClientRegistry::on_order_snapshot`.
 
-## [0.1.0] - 2026-12-03
+## [0.1.0] - 2026-12-02
 
 - Initial pre-1.0 release of `ordstate-core` and `ordstate-ffi` (C ABI `0.1`, Replay Schema `v0`).

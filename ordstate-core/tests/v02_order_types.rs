@@ -12,7 +12,7 @@
 use ordstate_core::prelude::*;
 use ordstate_core::replay::codec::{
     MAX_RECORD_BYTES, PERSPECTIVE_CLIENT, PERSPECTIVE_VENUE, REPLAY_SCHEMA_VERSION,
-    decode_client_input, decode_venue_input, encode_venue_input,
+    decode_client_input, decode_venue_input, encode_client_input, encode_venue_input,
 };
 
 fn cl(s: &str) -> ClOrdId {
@@ -953,7 +953,7 @@ fn test_v02_trailing_stop_limit_restate_aba_trigger_replace_races_and_client_loo
 }
 
 #[test]
-fn test_v02_replay_schema_v0_rejected_with_unsupported_schema_version() {
+fn test_v02_replay_schema_v0_and_v1_rejected_with_unsupported_schema_version() {
     let mut buf = [0u8; MAX_RECORD_BYTES];
     let len = encode_venue_input(
         &VenueInput::VenuePurge {
@@ -964,26 +964,64 @@ fn test_v02_replay_schema_v0_rejected_with_unsupported_schema_version() {
         &mut buf,
     )
     .expect("encode");
-    assert_eq!(u32::from_le_bytes(buf[0..4].try_into().expect("4")), 1);
-    assert_eq!(REPLAY_SCHEMA_VERSION, 1);
+    assert_eq!(u32::from_le_bytes(buf[0..4].try_into().expect("4")), 2);
+    assert_eq!(REPLAY_SCHEMA_VERSION, 2);
 
-    // Mutate header version to v0 (0) -> must fail with UnsupportedSchemaVersion { found: 0, expected: 1 }.
-    buf[0..4].copy_from_slice(&0u32.to_le_bytes());
-    buf[4] = PERSPECTIVE_VENUE;
-    assert_eq!(
-        decode_venue_input(&buf[..len]),
-        Err(ReplayError::UnsupportedSchemaVersion {
-            found: 0,
-            expected: 1,
-        })
-    );
+    // Mutate header version to v0 (0.1.0) and v1 (0.2.0) -> both must fail with UnsupportedSchemaVersion.
+    for old_ver in [0u32, 1u32] {
+        buf[0..4].copy_from_slice(&old_ver.to_le_bytes());
+        buf[4] = PERSPECTIVE_VENUE;
+        assert_eq!(
+            decode_venue_input(&buf[..len]),
+            Err(ReplayError::UnsupportedSchemaVersion {
+                found: old_ver,
+                expected: 2,
+            })
+        );
 
-    buf[4] = PERSPECTIVE_CLIENT;
+        buf[4] = PERSPECTIVE_CLIENT;
+        assert_eq!(
+            decode_client_input(&buf[..len]),
+            Err(ReplayError::UnsupportedSchemaVersion {
+                found: old_ver,
+                expected: 2,
+            })
+        );
+    }
+
+    // End-to-end ClientRegistry::replay_record rejects a 0.2.0 (v1) OnTradeCancel log record.
+    let cfg = RegistryConfig::for_orders(8, [0x59; 16]);
+    let mut creg = ClientRegistry::try_new(cfg).expect("creg");
+    let mut cbuf = [None; MAX_OUTPUTS_PER_CALL];
+    let mut c_rec_buf = [0u8; MAX_RECORD_BYTES];
+    let c_len = encode_client_input(
+        &ClientInput::OnTradeCancel {
+            target: OrderRef::Key(OrderKey::try_new(0, 1).expect("k")),
+            cl_ord_id: None,
+            venue_order_id: Some(vid("V1-LOG")),
+            obs_boundary: ObsBoundary::try_new(1, 2).ok(),
+            exec_id: ex("V1-TC1"),
+            exec_ref_id: ex("V1-F1"),
+            rev_num: None,
+            reported_cum: Some(qty(0)),
+            reported_leaves: Some(qty(0)),
+            reported_status: Some(ReportedStatus::new(b'4')),
+            freshness_proven: false,
+            predecessor_proven: false,
+            ts: Timestamp(10),
+        },
+        &mut c_rec_buf,
+    )
+    .expect("encode client trade cancel");
+    c_rec_buf[0..4].copy_from_slice(&1u32.to_le_bytes());
+    let err = creg
+        .replay_record(&c_rec_buf[..c_len], &mut cbuf)
+        .expect_err("v1 client replay record must be rejected");
     assert_eq!(
-        decode_client_input(&buf[..len]),
-        Err(ReplayError::UnsupportedSchemaVersion {
-            found: 0,
-            expected: 1,
+        err,
+        OrdstateError::Replay(ReplayError::UnsupportedSchemaVersion {
+            found: 1,
+            expected: 2,
         })
     );
 }
