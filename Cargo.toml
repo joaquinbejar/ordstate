@@ -9,7 +9,7 @@ members = [
 [workspace.package]
 version = "0.2.1"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.90"
 license = "MIT"
 authors = ["Joaquin Bejar"]
 repository = "https://github.com/joaquinbejar/ordstate"

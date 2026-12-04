@@ -5,7 +5,7 @@ CARGO ?= cargo
 CBINDGEN ?= cbindgen
 CC ?= clang
 CXX ?= clang++
-MSRV ?= 1.85.0
+MSRV ?= 1.90.0
 
 FFI_CRATE := ordstate-ffi
 FFI_HEADER := $(FFI_CRATE)/include/ordstate.h

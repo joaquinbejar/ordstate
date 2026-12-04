@@ -252,7 +252,7 @@ ordstate-core = { version = "0.2", default-features = false, features = ["client
 
 ## Status
 
-`ordstate` is currently at **`v0.2.1`** (**ABI `0.2`**, **Replay Schema `v2`**, pre-1.0). All verification gates—unit/property suites, zero-allocation coverage across all 38 inputs, generated transition tables (701 transitions), C11/C++20 ASan+UBSan tests, Miri FFI tests, Go `cgo -race` tests, Java 22 Panama FFM tests, Windows LLP64 layout canaries, MSRV 1.85.0, feature-matrix builds, and fuzz target compilation—pass. ABI `1.0` will be frozen after production trace validation and multi-consumer soak verification.
+`ordstate` is currently at **`v0.2.1`** (**ABI `0.2`**, **Replay Schema `v2`**, pre-1.0). All verification gates—unit/property suites, zero-allocation coverage across all 38 inputs, generated transition tables (701 transitions), C11/C++20 ASan+UBSan tests, Miri FFI tests, Go `cgo -race` tests, Java 22 Panama FFM tests, Windows LLP64 layout canaries, MSRV 1.90.0, feature-matrix builds, and fuzz target compilation—pass. ABI `1.0` will be frozen after production trace validation and multi-consumer soak verification.
 
 ## Quick Start
 
@@ -433,7 +433,7 @@ make fmt               # Check rustfmt formatting
 make clippy            # Run clippy across all targets and features (-D warnings)
 make test              # Run full Rust test suite (--all-features --workspace)
 make release           # Build release workspace binaries and libraries
-make msrv              # Verify compilation on MSRV (Rust 1.85.0)
+make msrv              # Verify compilation on MSRV (Rust 1.90.0)
 make feature-matrix    # Verify clippy across all feature combinations
 ```
 
