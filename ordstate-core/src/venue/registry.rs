@@ -463,10 +463,10 @@ impl VenueRegistry {
             } => self.on_venue_purge(key, confirm_discard_history, ts, out_buf),
         };
 
-        if res.is_ok() {
-            if let Ok(len) = encode_venue_input(&input, &mut self.last_record_buf) {
-                self.last_record_len = len;
-            }
+        if res.is_ok()
+            && let Ok(len) = encode_venue_input(&input, &mut self.last_record_buf)
+        {
+            self.last_record_len = len;
         }
 
         #[cfg(feature = "strict-invariants")]
@@ -491,26 +491,26 @@ impl VenueRegistry {
                     "active_cl_ord_id missing or points to wrong order",
                 ));
             }
-            if let Some(vid) = order.active_venue_order_id {
-                if self.aliases.resolve_venue_order_id(&vid) != Some(key) {
-                    return Err(OrdstateError::validation(
-                        "active_venue_order_id missing or points to wrong order",
-                    ));
-                }
+            if let Some(vid) = order.active_venue_order_id
+                && self.aliases.resolve_venue_order_id(&vid) != Some(key)
+            {
+                return Err(OrdstateError::validation(
+                    "active_venue_order_id missing or points to wrong order",
+                ));
             }
-            if let Some(pc) = order.pending_cancel {
-                if self.aliases.resolve_cl_ord_id(&pc.req_cl_ord_id) != Some(key) {
-                    return Err(OrdstateError::validation(
-                        "pending_cancel alias missing or points to wrong order",
-                    ));
-                }
+            if let Some(pc) = order.pending_cancel
+                && self.aliases.resolve_cl_ord_id(&pc.req_cl_ord_id) != Some(key)
+            {
+                return Err(OrdstateError::validation(
+                    "pending_cancel alias missing or points to wrong order",
+                ));
             }
-            if let Some(pr) = order.pending_replace {
-                if self.aliases.resolve_cl_ord_id(&pr.req_cl_ord_id) != Some(key) {
-                    return Err(OrdstateError::validation(
-                        "pending_replace alias missing or points to wrong order",
-                    ));
-                }
+            if let Some(pr) = order.pending_replace
+                && self.aliases.resolve_cl_ord_id(&pr.req_cl_ord_id) != Some(key)
+            {
+                return Err(OrdstateError::validation(
+                    "pending_replace alias missing or points to wrong order",
+                ));
             }
 
             // Notional must match active ledger sum while history is complete.
@@ -1135,10 +1135,10 @@ impl VenueRegistry {
         if next.exec_inst.is_all_or_none() && next.cum_executed.get() > 0 {
             return Err(TransitionError::AllOrNonePartialClosure.into());
         }
-        if let Some(req) = req_cl_ord_id {
-            if next.pending_cancel.map(|p| p.req_cl_ord_id) != Some(req) {
-                return Err(TransitionError::StaleRequestId.into());
-            }
+        if let Some(req) = req_cl_ord_id
+            && next.pending_cancel.map(|p| p.req_cl_ord_id) != Some(req)
+        {
+            return Err(TransitionError::StaleRequestId.into());
         }
 
         let was_armed = next.ack == AckState::Acknowledged && next.expire_at.is_some();
@@ -1150,19 +1150,19 @@ impl VenueRegistry {
 
         let mut staged = StagedOutputs::new();
         // Unsolicited cancel with an in-flight pending cancel emits CancelReject for it.
-        if req_cl_ord_id.is_none() {
-            if let Some(pc) = prev_pc {
-                staged.push(VenueOutput::EmitCancelReject {
-                    order_key: Some(key),
-                    ord_status: OrdStatus::Canceled,
-                    venue_code: 0,
-                    cl_ord_id: pc.req_cl_ord_id,
-                    orig_cl_ord_id: orig_cl,
-                    venue_order_id: next.active_venue_order_id,
-                    response_to: CxlRejResponseTo::Cancel,
-                    cxl_rej_reason: CxlRejReason::TooLateToCancel,
-                })?;
-            }
+        if req_cl_ord_id.is_none()
+            && let Some(pc) = prev_pc
+        {
+            staged.push(VenueOutput::EmitCancelReject {
+                order_key: Some(key),
+                ord_status: OrdStatus::Canceled,
+                venue_code: 0,
+                cl_ord_id: pc.req_cl_ord_id,
+                orig_cl_ord_id: orig_cl,
+                venue_order_id: next.active_venue_order_id,
+                response_to: CxlRejResponseTo::Cancel,
+                cxl_rej_reason: CxlRejReason::TooLateToCancel,
+            })?;
         }
         if let Some(pr) = prev_pr {
             staged.push(VenueOutput::EmitCancelReject {
@@ -1323,15 +1323,15 @@ impl VenueRegistry {
         if pr.new_qty <= next.cum_executed {
             // Replace down to or below cum_executed immediately fills the order.
             next.order_qty = next.cum_executed;
-            if let Some(dq) = next.display_qty {
-                if dq > next.order_qty {
-                    next.display_qty = Some(next.order_qty);
-                }
+            if let Some(dq) = next.display_qty
+                && dq > next.order_qty
+            {
+                next.display_qty = Some(next.order_qty);
             }
-            if let Some(mq) = next.min_qty {
-                if mq > next.order_qty {
-                    next.min_qty = Some(next.order_qty);
-                }
+            if let Some(mq) = next.min_qty
+                && mq > next.order_qty
+            {
+                next.min_qty = Some(next.order_qty);
             }
             if old_expire.is_some() {
                 staged.push(VenueOutput::CancelTimer {
@@ -1567,10 +1567,10 @@ impl VenueRegistry {
         );
         match seen_res {
             Ok(sr) => {
-                if let Some(evicted_key) = sr.evicted_order {
-                    if let Ok(ev_o) = self.slab.get_mut(evicted_key) {
-                        ev_o.history_incomplete = true;
-                    }
+                if let Some(evicted_key) = sr.evicted_order
+                    && let Ok(ev_o) = self.slab.get_mut(evicted_key)
+                {
+                    ev_o.history_incomplete = true;
                 }
                 match self.ledger.alloc_exec_entry(
                     ExecEntry {
@@ -1719,10 +1719,10 @@ impl VenueRegistry {
             },
             allow_evict,
         )?;
-        if let Some(evicted_key) = sr.evicted_order {
-            if let Ok(ev_o) = self.slab.get_mut(evicted_key) {
-                ev_o.history_incomplete = true;
-            }
+        if let Some(evicted_key) = sr.evicted_order
+            && let Ok(ev_o) = self.slab.get_mut(evicted_key)
+        {
+            ev_o.history_incomplete = true;
         }
         self.ledger.update_exec_curr_report(exec_slot, sr.slot);
         if let Some(e) = self.ledger.get_exec_mut(exec_slot) {
@@ -1882,10 +1882,10 @@ impl VenueRegistry {
             },
             allow_evict,
         )?;
-        if let Some(evicted_key) = sr.evicted_order {
-            if let Ok(ev_o) = self.slab.get_mut(evicted_key) {
-                ev_o.history_incomplete = true;
-            }
+        if let Some(evicted_key) = sr.evicted_order
+            && let Ok(ev_o) = self.slab.get_mut(evicted_key)
+        {
+            ev_o.history_incomplete = true;
         }
         self.ledger.update_exec_curr_report(exec_slot, sr.slot);
         if let Some(e) = self.ledger.get_exec_mut(exec_slot) {
@@ -2102,14 +2102,14 @@ impl VenueRegistry {
         if next.exec_inst.is_all_or_none() && next.cum_executed.get() > 0 {
             return Err(TransitionError::AllOrNonePartialClosure.into());
         }
-        if let Some(exp_rev) = expected_deadline_rev {
-            if exp_rev != next.deadline_rev {
-                return Ok(ApplyResult {
-                    key: Some(key),
-                    outcome: Outcome::Ignored(IgnoreReason::StaleTimer),
-                    outputs_written: 0,
-                });
-            }
+        if let Some(exp_rev) = expected_deadline_rev
+            && exp_rev != next.deadline_rev
+        {
+            return Ok(ApplyResult {
+                key: Some(key),
+                outcome: Outcome::Ignored(IgnoreReason::StaleTimer),
+                outputs_written: 0,
+            });
         }
 
         let prev_pc = next.pending_cancel.take();
@@ -2386,20 +2386,18 @@ impl VenueRegistry {
 
         let mut staged = StagedOutputs::new();
         staged.push(VenueOutput::OrderImported { order_key: key })?;
-        if needs_timer {
-            if let Some(exp) = order.expire_at {
-                if ts < exp {
-                    staged.push(VenueOutput::ScheduleTimer {
-                        order_key: key,
-                        deadline_rev: order.deadline_rev,
-                        expire_at: exp,
-                    })?;
-                } else {
-                    staged.push(VenueOutput::ExpiryDue {
-                        order_key: key,
-                        deadline_rev: order.deadline_rev,
-                    })?;
-                }
+        if needs_timer && let Some(exp) = order.expire_at {
+            if ts < exp {
+                staged.push(VenueOutput::ScheduleTimer {
+                    order_key: key,
+                    deadline_rev: order.deadline_rev,
+                    expire_at: exp,
+                })?;
+            } else {
+                staged.push(VenueOutput::ExpiryDue {
+                    order_key: key,
+                    deadline_rev: order.deadline_rev,
+                })?;
             }
         }
         let written = staged.flush_to(out_buf, VenueOutput::arena_bytes)?;

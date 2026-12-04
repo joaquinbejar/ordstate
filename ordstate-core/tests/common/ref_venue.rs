@@ -391,6 +391,7 @@ impl RefVenueModel {
                     }
                 }
             }
+            _ => {}
         }
 
         reg.check_invariants()

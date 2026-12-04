@@ -148,12 +148,12 @@ pub fn validate_order_terms(
                     "pegged order requires PriceSpec::Peg",
                 ));
             };
-            if let Some(off) = ps.offset {
-                if off.scale() > price_scale {
-                    return Err(OrdstateError::validation(
-                        "peg offset scale exceeds term_price_scale",
-                    ));
-                }
+            if let Some(off) = ps.offset
+                && off.scale() > price_scale
+            {
+                return Err(OrdstateError::validation(
+                    "peg offset scale exceeds term_price_scale",
+                ));
             }
         }
     }

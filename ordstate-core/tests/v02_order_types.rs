@@ -953,7 +953,7 @@ fn test_v02_trailing_stop_limit_restate_aba_trigger_replace_races_and_client_loo
 }
 
 #[test]
-fn test_v02_replay_schema_v0_and_v1_rejected_with_unsupported_schema_version() {
+fn test_v02_replay_schema_v0_v1_v2_rejected_with_unsupported_schema_version() {
     let mut buf = [0u8; MAX_RECORD_BYTES];
     let len = encode_venue_input(
         &VenueInput::VenuePurge {
@@ -964,18 +964,18 @@ fn test_v02_replay_schema_v0_and_v1_rejected_with_unsupported_schema_version() {
         &mut buf,
     )
     .expect("encode");
-    assert_eq!(u32::from_le_bytes(buf[0..4].try_into().expect("4")), 2);
-    assert_eq!(REPLAY_SCHEMA_VERSION, 2);
+    assert_eq!(u32::from_le_bytes(buf[0..4].try_into().expect("4")), 3);
+    assert_eq!(REPLAY_SCHEMA_VERSION, 3);
 
-    // Mutate header version to v0 (0.1.0) and v1 (0.2.0) -> both must fail with UnsupportedSchemaVersion.
-    for old_ver in [0u32, 1u32] {
+    // Mutate header version to v0 (0.1.0), v1 (0.2.0), and v2 (0.2.1) -> all must fail with UnsupportedSchemaVersion.
+    for old_ver in [0u32, 1u32, 2u32] {
         buf[0..4].copy_from_slice(&old_ver.to_le_bytes());
         buf[4] = PERSPECTIVE_VENUE;
         assert_eq!(
             decode_venue_input(&buf[..len]),
             Err(ReplayError::UnsupportedSchemaVersion {
                 found: old_ver,
-                expected: 2,
+                expected: 3,
             })
         );
 
@@ -984,12 +984,12 @@ fn test_v02_replay_schema_v0_and_v1_rejected_with_unsupported_schema_version() {
             decode_client_input(&buf[..len]),
             Err(ReplayError::UnsupportedSchemaVersion {
                 found: old_ver,
-                expected: 2,
+                expected: 3,
             })
         );
     }
 
-    // End-to-end ClientRegistry::replay_record rejects a 0.2.0 (v1) OnTradeCancel log record.
+    // End-to-end ClientRegistry::replay_record rejects a 0.2.1 (v2) OnTradeCancel log record.
     let cfg = RegistryConfig::for_orders(8, [0x59; 16]);
     let mut creg = ClientRegistry::try_new(cfg).expect("creg");
     let mut cbuf = [None; MAX_OUTPUTS_PER_CALL];
@@ -998,10 +998,10 @@ fn test_v02_replay_schema_v0_and_v1_rejected_with_unsupported_schema_version() {
         &ClientInput::OnTradeCancel {
             target: OrderRef::Key(OrderKey::try_new(0, 1).expect("k")),
             cl_ord_id: None,
-            venue_order_id: Some(vid("V1-LOG")),
+            venue_order_id: Some(vid("V2-LOG")),
             obs_boundary: ObsBoundary::try_new(1, 2).ok(),
-            exec_id: ex("V1-TC1"),
-            exec_ref_id: ex("V1-F1"),
+            exec_id: ex("V2-TC1"),
+            exec_ref_id: ex("V2-F1"),
             rev_num: None,
             reported_cum: Some(qty(0)),
             reported_leaves: Some(qty(0)),
@@ -1013,15 +1013,15 @@ fn test_v02_replay_schema_v0_and_v1_rejected_with_unsupported_schema_version() {
         &mut c_rec_buf,
     )
     .expect("encode client trade cancel");
-    c_rec_buf[0..4].copy_from_slice(&1u32.to_le_bytes());
+    c_rec_buf[0..4].copy_from_slice(&2u32.to_le_bytes());
     let err = creg
         .replay_record(&c_rec_buf[..c_len], &mut cbuf)
-        .expect_err("v1 client replay record must be rejected");
+        .expect_err("v2 client replay record must be rejected");
     assert_eq!(
         err,
         OrdstateError::Replay(ReplayError::UnsupportedSchemaVersion {
-            found: 1,
-            expected: 2,
+            found: 2,
+            expected: 3,
         })
     );
 }
@@ -2157,6 +2157,91 @@ fn test_v02_client_snapshot_worst_case_output_bound_and_atomic_retry() {
     assert_eq!(
         creg.get_order(ck).expect("closed").closure,
         ClosureState::Canceled
+    );
+    creg.check_invariants().expect("creg invariants");
+}
+
+#[test]
+fn test_v10_client_local_closure_reversed_rearms_timer_on_day_order() {
+    let cfg = RegistryConfig::for_orders(8, [0x5B; 16]);
+    let mut creg = ClientRegistry::try_new(cfg).expect("creg");
+    let mut buf = [None; MAX_OUTPUTS_PER_CALL];
+
+    let exp = Timestamp(80_000);
+    let ck = creg
+        .apply(
+            ClientInput::SendNew {
+                cl_ord_id: cl("DAY-LCR"),
+                instrument_id: inst("AAPL"),
+                side: Side::Buy,
+                ord_type: OrdType::Limit,
+                tif: TimeInForce::Day,
+                term_price_scale: 2,
+                term_qty_scale: 0,
+                qty: nz_qty(100),
+                limit_px: Some(px(15000)),
+                stop_px: None,
+                expire_at: Some(exp),
+                exec_inst: ExecInstFlags::NONE,
+                display_qty: None,
+                min_qty: None,
+                price_spec: PriceSpec::None,
+                user_data: UserData(0),
+                ts: Timestamp(1),
+            },
+            &mut buf,
+        )
+        .expect("new")
+        .key
+        .expect("ck");
+
+    let _ = creg
+        .apply(
+            ClientInput::SendFailed {
+                req_cl_ord_id: cl("DAY-LCR"),
+                reason: LocalRejectReason::TransportDisconnected,
+                ts: Timestamp(2),
+            },
+            &mut buf,
+        )
+        .expect("send failed");
+    let rev_before = creg.get_order(ck).expect("closed").deadline_rev;
+    assert_eq!(
+        creg.get_order(ck).expect("closed").closure,
+        ClosureState::Rejected
+    );
+
+    // Late OnAckNew reverses the LocalInference closure and MUST re-arm ScheduleTimer!
+    let ack = creg
+        .apply(
+            ClientInput::OnAckNew {
+                target: OrderRef::Key(ck),
+                cl_ord_id: Some(cl("DAY-LCR")),
+                venue_order_id: Some(vid("VLCR-1")),
+                obs_boundary: ObsBoundary::try_new(1, 1).ok(),
+                ts: Timestamp(3),
+            },
+            &mut buf,
+        )
+        .expect("ack reverses local close");
+    let v = creg.get_order(ck).expect("reopened");
+    assert_eq!(v.closure, ClosureState::Open);
+    assert!(v.deadline_rev > rev_before);
+    assert!(
+        buf[..ack.outputs_written]
+            .iter()
+            .flatten()
+            .any(|o| matches!(o, ClientOutput::LocalClosureReversed { .. }))
+    );
+    assert!(
+        buf[..ack.outputs_written]
+            .iter()
+            .flatten()
+            .any(|o| matches!(
+                o,
+                ClientOutput::ScheduleTimer { expire_at, .. } if *expire_at == exp
+            )),
+        "reversing LocalInference closure on Day order must re-arm ScheduleTimer"
     );
     creg.check_invariants().expect("creg invariants");
 }

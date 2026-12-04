@@ -170,6 +170,7 @@ fn venue_output_name(o: &VenueOutput) -> &'static str {
         VenueOutput::ExpiryDue { .. } => "ExpiryDue",
         VenueOutput::OrderImported { .. } => "OrderImported",
         VenueOutput::OrderPurged { .. } => "OrderPurged",
+        _ => "UnknownVenueOutput",
     }
 }
 
@@ -202,6 +203,7 @@ fn client_output_name(o: &ClientOutput) -> &'static str {
         ClientOutput::UnknownExecInst { .. } => "UnknownExecInst",
         ClientOutput::AllOrNonePartialClosure { .. } => "AllOrNonePartialClosure",
         ClientOutput::InvalidTermsForOrdType { .. } => "InvalidTermsForOrdType",
+        _ => "UnknownClientOutput",
     }
 }
 

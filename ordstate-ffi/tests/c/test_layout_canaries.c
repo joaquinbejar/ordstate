@@ -1,4 +1,4 @@
-/* Auto-generated C11 ABI layout canaries for all 60 concrete structs (537 fields). */
+/* Auto-generated C11 ABI layout canaries for all 60 concrete structs (539 fields). */
 /* Verified against Rust layout by `ordstate-ffi/tests/abi_layout.rs`. */
 #include <stdalign.h>
 #include <stddef.h>
@@ -36,27 +36,29 @@ _Static_assert(offsetof(ordstate_field_update_price_spec_t, mode) == 0, "offseto
 _Static_assert(offsetof(ordstate_field_update_price_spec_t, value) == 8, "offsetof(ordstate_field_update_price_spec_t, value) == 8");
 _Static_assert(sizeof(ordstate_event_terms_t) == 144, "sizeof(ordstate_event_terms_t) == 144");
 _Static_assert(_Alignof(ordstate_event_terms_t) == 8, "alignof(ordstate_event_terms_t) == 8");
-_Static_assert(offsetof(ordstate_event_terms_t, ord_type) == 0, "offsetof(ordstate_event_terms_t, ord_type) == 0");
-_Static_assert(offsetof(ordstate_event_terms_t, tif) == 1, "offsetof(ordstate_event_terms_t, tif) == 1");
-_Static_assert(offsetof(ordstate_event_terms_t, is_triggered) == 2, "offsetof(ordstate_event_terms_t, is_triggered) == 2");
-_Static_assert(offsetof(ordstate_event_terms_t, has_expire_at) == 3, "offsetof(ordstate_event_terms_t, has_expire_at) == 3");
-_Static_assert(offsetof(ordstate_event_terms_t, exec_inst) == 4, "offsetof(ordstate_event_terms_t, exec_inst) == 4");
-_Static_assert(offsetof(ordstate_event_terms_t, order_qty) == 8, "offsetof(ordstate_event_terms_t, order_qty) == 8");
-_Static_assert(offsetof(ordstate_event_terms_t, limit_px) == 24, "offsetof(ordstate_event_terms_t, limit_px) == 24");
-_Static_assert(offsetof(ordstate_event_terms_t, stop_px) == 40, "offsetof(ordstate_event_terms_t, stop_px) == 40");
-_Static_assert(offsetof(ordstate_event_terms_t, display_qty) == 56, "offsetof(ordstate_event_terms_t, display_qty) == 56");
-_Static_assert(offsetof(ordstate_event_terms_t, min_qty) == 72, "offsetof(ordstate_event_terms_t, min_qty) == 72");
-_Static_assert(offsetof(ordstate_event_terms_t, price_spec) == 88, "offsetof(ordstate_event_terms_t, price_spec) == 88");
-_Static_assert(offsetof(ordstate_event_terms_t, expire_at) == 128, "offsetof(ordstate_event_terms_t, expire_at) == 128");
-_Static_assert(sizeof(ordstate_replace_terms_t) == 144, "sizeof(ordstate_replace_terms_t) == 144");
+_Static_assert(offsetof(ordstate_event_terms_t, struct_size) == 0, "offsetof(ordstate_event_terms_t, struct_size) == 0");
+_Static_assert(offsetof(ordstate_event_terms_t, ord_type) == 4, "offsetof(ordstate_event_terms_t, ord_type) == 4");
+_Static_assert(offsetof(ordstate_event_terms_t, tif) == 5, "offsetof(ordstate_event_terms_t, tif) == 5");
+_Static_assert(offsetof(ordstate_event_terms_t, is_triggered) == 6, "offsetof(ordstate_event_terms_t, is_triggered) == 6");
+_Static_assert(offsetof(ordstate_event_terms_t, has_expire_at) == 7, "offsetof(ordstate_event_terms_t, has_expire_at) == 7");
+_Static_assert(offsetof(ordstate_event_terms_t, exec_inst) == 8, "offsetof(ordstate_event_terms_t, exec_inst) == 8");
+_Static_assert(offsetof(ordstate_event_terms_t, order_qty) == 16, "offsetof(ordstate_event_terms_t, order_qty) == 16");
+_Static_assert(offsetof(ordstate_event_terms_t, limit_px) == 32, "offsetof(ordstate_event_terms_t, limit_px) == 32");
+_Static_assert(offsetof(ordstate_event_terms_t, stop_px) == 48, "offsetof(ordstate_event_terms_t, stop_px) == 48");
+_Static_assert(offsetof(ordstate_event_terms_t, display_qty) == 64, "offsetof(ordstate_event_terms_t, display_qty) == 64");
+_Static_assert(offsetof(ordstate_event_terms_t, min_qty) == 80, "offsetof(ordstate_event_terms_t, min_qty) == 80");
+_Static_assert(offsetof(ordstate_event_terms_t, price_spec) == 96, "offsetof(ordstate_event_terms_t, price_spec) == 96");
+_Static_assert(offsetof(ordstate_event_terms_t, expire_at) == 136, "offsetof(ordstate_event_terms_t, expire_at) == 136");
+_Static_assert(sizeof(ordstate_replace_terms_t) == 152, "sizeof(ordstate_replace_terms_t) == 152");
 _Static_assert(_Alignof(ordstate_replace_terms_t) == 8, "alignof(ordstate_replace_terms_t) == 8");
-_Static_assert(offsetof(ordstate_replace_terms_t, new_qty) == 0, "offsetof(ordstate_replace_terms_t, new_qty) == 0");
-_Static_assert(offsetof(ordstate_replace_terms_t, new_limit_px) == 16, "offsetof(ordstate_replace_terms_t, new_limit_px) == 16");
-_Static_assert(offsetof(ordstate_replace_terms_t, new_stop_px) == 32, "offsetof(ordstate_replace_terms_t, new_stop_px) == 32");
-_Static_assert(offsetof(ordstate_replace_terms_t, new_expire_at) == 48, "offsetof(ordstate_replace_terms_t, new_expire_at) == 48");
-_Static_assert(offsetof(ordstate_replace_terms_t, new_display_qty) == 64, "offsetof(ordstate_replace_terms_t, new_display_qty) == 64");
-_Static_assert(offsetof(ordstate_replace_terms_t, new_min_qty) == 80, "offsetof(ordstate_replace_terms_t, new_min_qty) == 80");
-_Static_assert(offsetof(ordstate_replace_terms_t, new_price_spec) == 96, "offsetof(ordstate_replace_terms_t, new_price_spec) == 96");
+_Static_assert(offsetof(ordstate_replace_terms_t, struct_size) == 0, "offsetof(ordstate_replace_terms_t, struct_size) == 0");
+_Static_assert(offsetof(ordstate_replace_terms_t, new_qty) == 8, "offsetof(ordstate_replace_terms_t, new_qty) == 8");
+_Static_assert(offsetof(ordstate_replace_terms_t, new_limit_px) == 24, "offsetof(ordstate_replace_terms_t, new_limit_px) == 24");
+_Static_assert(offsetof(ordstate_replace_terms_t, new_stop_px) == 40, "offsetof(ordstate_replace_terms_t, new_stop_px) == 40");
+_Static_assert(offsetof(ordstate_replace_terms_t, new_expire_at) == 56, "offsetof(ordstate_replace_terms_t, new_expire_at) == 56");
+_Static_assert(offsetof(ordstate_replace_terms_t, new_display_qty) == 72, "offsetof(ordstate_replace_terms_t, new_display_qty) == 72");
+_Static_assert(offsetof(ordstate_replace_terms_t, new_min_qty) == 88, "offsetof(ordstate_replace_terms_t, new_min_qty) == 88");
+_Static_assert(offsetof(ordstate_replace_terms_t, new_price_spec) == 104, "offsetof(ordstate_replace_terms_t, new_price_spec) == 104");
 _Static_assert(sizeof(ordstate_config_t) == 52, "sizeof(ordstate_config_t) == 52");
 _Static_assert(_Alignof(ordstate_config_t) == 4, "alignof(ordstate_config_t) == 4");
 _Static_assert(offsetof(ordstate_config_t, struct_size) == 0, "offsetof(ordstate_config_t, struct_size) == 0");

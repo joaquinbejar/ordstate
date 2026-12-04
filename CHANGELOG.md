@@ -2,6 +2,25 @@
 
 All notable changes to `ordstate` are documented in this file.
 
+## [1.0.0-rc.1] - 2026-12-04
+
+Release candidate for the stable `1.0` Rust API and **C ABI `1.0`**.
+
+### Breaking Changes
+- **C ABI `1.0`:** Bumped `ORDSTATE_ABI_VERSION_MAJOR = 1`, `ORDSTATE_ABI_VERSION_MINOR = 0` and added `struct_size: u32` at offset `0` to both arena term blocks (`ordstate_event_terms_t` remains 144 B; `ordstate_replace_terms_t` is now 152 B).
+- **Rust SemVer freeze (`#[non_exhaustive]`):** Marked `VenueInput`, `VenueOutput`, `ClientInput`, and `ClientOutput` as `#[non_exhaustive]` so future `1.x` minor releases can add variants without breaking downstream crates.
+- **Replay Schema `v3` (`REPLAY_SCHEMA_VERSION = 3`):** Explicitly rejects `v0`/`v1`/`v2` logs with `ReplayError::UnsupportedSchemaVersion`.
+- **MSRV `1.90.0`:** Raised Minimum Supported Rust Version from `1.85.0` to `1.90.0`.
+
+### Fixed
+- **Re-arm timer on `LocalClosureReversed`:** When `OnAckNew`, `OnExecution`, `OnReplaced`, or `OnOrderSnapshot` reverses a `LocalInference` closure on an order with `expire_at`, `ClientRegistry` now bumps `deadline_rev` and emits `ScheduleTimer` (updated `docs/transitions.md`).
+
+### Added
+- Native prebuilt release artifacts workflow (`.github/workflows/release.yml`) for `linux-x86_64`, `linux-aarch64`, `macos-arm64`, and `windows-x86_64` with clean-environment C11 smoke tests and `SHA256SUMS.txt`.
+- C ABI Criterion benchmark (`ordstate-ffi/benches/ffi_apply_bench.rs`) measuring full lifecycle including 144-byte `ordstate_event_terms_t` arena write and `memcpy` decode.
+- Synthetic multi-broker profile simulation suite (`ordstate-core/tests/broker_trace_sim.rs`) covering tastytrade, IBKR, IG, Hyperliquid, and all 7 `OrdType`s, 7 `TimeInForce` values, and execution modifiers (validated via synthetic simulation).
+- `CONTRIBUTING.md` (MIT + DCO) and reproducible multi-target fuzz campaign script (`scripts/run_fuzz_campaign.sh`).
+
 ## [0.2.1] - 2026-12-03
 
 Patch release on **C ABI `0.2`** (binary-compatible with `0.2.0`) with **Replay Schema `v2`**.

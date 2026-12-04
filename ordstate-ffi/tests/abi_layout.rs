@@ -43,6 +43,7 @@ fn all_abi_structs() -> Vec<StructLayout> {
         struct_fields!(
             ordstate_event_terms_t,
             [
+                struct_size,
                 ord_type,
                 tif,
                 is_triggered,
@@ -60,6 +61,7 @@ fn all_abi_structs() -> Vec<StructLayout> {
         struct_fields!(
             ordstate_replace_terms_t,
             [
+                struct_size,
                 new_qty,
                 new_limit_px,
                 new_stop_px,
@@ -706,7 +708,7 @@ fn test_all_60_abi_structs_and_c_canaries() {
     assert_eq!(offset_of!(ordstate_output_t, payload), 24);
     assert_eq!(size_of::<ordstate_price_spec_t>(), 40);
     assert_eq!(size_of::<ordstate_event_terms_t>(), 144);
-    assert_eq!(size_of::<ordstate_replace_terms_t>(), 144);
+    assert_eq!(size_of::<ordstate_replace_terms_t>(), 152);
 
     let mut c = String::new();
     writeln!(

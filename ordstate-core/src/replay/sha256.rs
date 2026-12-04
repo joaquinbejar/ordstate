@@ -86,14 +86,11 @@ const H0: [u32; 8] = [
 #[must_use]
 pub fn sha256(data: &[u8]) -> [u8; 32] {
     let mut h = H0;
-    let mut chunks = data.chunks_exact(64);
-    for block in &mut chunks {
-        let mut b = [0u8; 64];
-        b.copy_from_slice(block);
-        compress(&mut h, &b);
+    let (blocks, rem) = data.as_chunks::<64>();
+    for block in blocks {
+        compress(&mut h, block);
     }
 
-    let rem = chunks.remainder();
     let mut tail = [0u8; 128];
     tail[..rem.len()].copy_from_slice(rem);
     tail[rem.len()] = 0x80;

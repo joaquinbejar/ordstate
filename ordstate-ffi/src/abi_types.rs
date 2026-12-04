@@ -193,6 +193,8 @@ pub struct ordstate_field_update_price_spec_t {
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ordstate_event_terms_t {
+    /// Structure size in bytes (`sizeof(ordstate_event_terms_t)` == 144).
+    pub struct_size: u32,
     /// `OrdType` (`0..=6`).
     pub ord_type: u8,
     /// `TimeInForce` (`0..=6`).
@@ -203,6 +205,8 @@ pub struct ordstate_event_terms_t {
     pub has_expire_at: u8,
     /// `ExecInstFlags` raw bitmask.
     pub exec_inst: u32,
+    /// Explicit zero padding for 8-byte alignment.
+    pub _pad0: u32,
     /// Active order quantity at the moment of the event.
     pub order_qty: ordstate_qty_t,
     /// Active limit price (or cap/floor for `Pegged`, activated limit for `TrailingStopLimit`).
@@ -217,15 +221,17 @@ pub struct ordstate_event_terms_t {
     pub price_spec: ordstate_price_spec_t,
     /// Optional effective expiration timestamp (UTC nanoseconds, valid when `has_expire_at == 1`).
     pub expire_at: u64,
-    /// Reserved zero bytes.
-    pub _reserved: u64,
 }
 
 /// Immutable tri-state replace intent written to `out_arena` for `SendReplaceRequest`
-/// (`144` bytes, decode via `memcpy`).
+/// (`152` bytes, decode via `memcpy`).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct ordstate_replace_terms_t {
+    /// Structure size in bytes (`sizeof(ordstate_replace_terms_t)` == 152).
+    pub struct_size: u32,
+    /// Explicit zero padding for 8-byte alignment.
+    pub _pad0: u32,
     /// Requested new order quantity.
     pub new_qty: ordstate_qty_t,
     /// Tri-state update for limit price.
@@ -243,11 +249,11 @@ pub struct ordstate_replace_terms_t {
 }
 
 #[allow(dead_code)]
-const fn _assert_v02_arena_block_sizes() {
+const fn _assert_v10_arena_block_sizes() {
     const {
         assert!(core::mem::size_of::<ordstate_price_spec_t>() == 40);
         assert!(core::mem::size_of::<ordstate_event_terms_t>() == 144);
-        assert!(core::mem::size_of::<ordstate_replace_terms_t>() == 144);
+        assert!(core::mem::size_of::<ordstate_replace_terms_t>() == 152);
     }
 }
 

@@ -71,14 +71,14 @@ dependencies = [
 
 [[package]]
 name = "ordstate-core"
-version = "0.2.1"
+version = "1.0.0-rc.1"
 dependencies = [
  "thiserror",
 ]
 
 [[package]]
 name = "ordstate-ffi"
-version = "0.2.1"
+version = "1.0.0-rc.1"
 dependencies = [
  "ordstate-core",
 ]

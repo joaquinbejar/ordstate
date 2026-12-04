@@ -57,6 +57,7 @@ pub struct OrderSnapshot {
 /// All 20 inputs accepted by [`crate::client::ClientRegistry::apply`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[allow(clippy::large_enum_variant)]
+#[non_exhaustive]
 pub enum ClientInput {
     /// Local intent: send a new order to the venue.
     SendNew {

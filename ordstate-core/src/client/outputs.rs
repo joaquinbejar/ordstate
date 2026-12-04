@@ -11,11 +11,12 @@ use crate::types::time::{DeadlineRev, Timestamp};
 /// Exact byte size of `ordstate_event_terms_t` written into the C ABI byte arena.
 pub const CLIENT_EVENT_TERMS_ARENA_BYTES: usize = 144;
 /// Exact byte size of `ordstate_replace_terms_t` written into the C ABI byte arena.
-pub const CLIENT_REPLACE_TERMS_ARENA_BYTES: usize = 144;
+pub const CLIENT_REPLACE_TERMS_ARENA_BYTES: usize = 152;
 
 /// Tagged output emitted by [`crate::client::ClientRegistry::apply`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[allow(clippy::large_enum_variant)]
+#[non_exhaustive]
 pub enum ClientOutput {
     // --- Effects ---
     /// Effect: transmit a new order to the venue.
