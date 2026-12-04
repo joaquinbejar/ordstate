@@ -70,6 +70,7 @@ pub struct VenueOrderSnapshot {
 /// All 18 inputs accepted by [`crate::venue::VenueRegistry::apply`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[allow(clippy::large_enum_variant)]
+#[non_exhaustive]
 pub enum VenueInput {
     /// Remote client submits a new order (two-phase: staged until `EngineAcceptNew`/`EngineRejectNew`).
     ClientNewOrder {

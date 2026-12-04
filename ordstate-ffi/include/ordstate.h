@@ -10,14 +10,14 @@
 #include <stdbool.h>
 
 /*
- Current C ABI major version (`0` during pre-1.0 development).
+ Current C ABI major version (`1` for stable 1.0 layout).
  */
-#define ORDSTATE_ABI_VERSION_MAJOR 0
+#define ORDSTATE_ABI_VERSION_MAJOR 1
 
 /*
- Current C ABI minor version (`2` for v0.2.0 layout).
+ Current C ABI minor version (`0` for 1.0 layout).
  */
-#define ORDSTATE_ABI_VERSION_MINOR 2
+#define ORDSTATE_ABI_VERSION_MINOR 0
 
 /*
  Current C ABI capability bitmask (`0` in initial pre-1.0 layout).
@@ -2878,6 +2878,10 @@ typedef struct ordstate_venue_import_t {
  */
 typedef struct ordstate_event_terms_t {
     /*
+     Structure size in bytes (`sizeof(ordstate_event_terms_t)` == 144).
+     */
+    uint32_t struct_size;
+    /*
      `OrdType` (`0..=6`).
      */
     uint8_t ord_type;
@@ -2897,6 +2901,10 @@ typedef struct ordstate_event_terms_t {
      `ExecInstFlags` raw bitmask.
      */
     uint32_t exec_inst;
+    /*
+     Explicit zero padding for 8-byte alignment.
+     */
+    uint32_t _pad0;
     /*
      Active order quantity at the moment of the event.
      */
@@ -2925,17 +2933,21 @@ typedef struct ordstate_event_terms_t {
      Optional effective expiration timestamp (UTC nanoseconds, valid when `has_expire_at == 1`).
      */
     uint64_t expire_at;
-    /*
-     Reserved zero bytes.
-     */
-    uint64_t _reserved;
 } ordstate_event_terms_t;
 
 /*
  Immutable tri-state replace intent written to `out_arena` for `SendReplaceRequest`
- (`144` bytes, decode via `memcpy`).
+ (`152` bytes, decode via `memcpy`).
  */
 typedef struct ordstate_replace_terms_t {
+    /*
+     Structure size in bytes (`sizeof(ordstate_replace_terms_t)` == 152).
+     */
+    uint32_t struct_size;
+    /*
+     Explicit zero padding for 8-byte alignment.
+     */
+    uint32_t _pad0;
     /*
      Requested new order quantity.
      */

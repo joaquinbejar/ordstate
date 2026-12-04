@@ -22,17 +22,14 @@ pub fn siphash_1_3(k0: u64, k1: u64, data: &[u8]) -> u64 {
     let mut v2 = k0 ^ 0x6c79_6765_6e65_7261;
     let mut v3 = k1 ^ 0x7465_6462_7974_6573;
 
-    let mut chunks = data.chunks_exact(8);
-    for chunk in &mut chunks {
-        let mut buf = [0u8; 8];
-        buf.copy_from_slice(chunk);
+    let (chunks, rem) = data.as_chunks::<8>();
+    for &buf in chunks {
         let m = u64::from_le_bytes(buf);
         v3 ^= m;
         sip_round(&mut v0, &mut v1, &mut v2, &mut v3);
         v0 ^= m;
     }
 
-    let rem = chunks.remainder();
     let mut b = ((data.len() as u64) & 0xff) << 56;
     for (i, &byte) in rem.iter().enumerate() {
         b |= u64::from(byte) << (i * 8);

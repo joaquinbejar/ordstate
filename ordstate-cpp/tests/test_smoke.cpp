@@ -6,8 +6,8 @@
 #include "ordstate.hpp"
 
 int main() {
-    assert(ordstate::abi_version_major() == 0u);
-    assert(ordstate::abi_version_minor() == 2u);
+    assert(ordstate::abi_version_major() == 1u);
+    assert(ordstate::abi_version_minor() == 0u);
     assert(ordstate::abi_capabilities() == 0u);
 
     ordstate_config_t cfg{};

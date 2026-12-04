@@ -61,8 +61,8 @@ static ordstate_obs_boundary_t ob(uint64_t epoch, uint64_t seq) {
 #define OUT_ARGS out_buf, ORDSTATE_MAX_OUTPUTS_PER_CALL, sizeof(ordstate_output_t), arena, sizeof(arena), &outcome, &diag
 
 static void test_common_symbols(void) {
-    assert(ordstate_abi_version_major() == 0u);
-    assert(ordstate_abi_version_minor() == 2u);
+    assert(ordstate_abi_version_major() == 1u);
+    assert(ordstate_abi_version_minor() == 0u);
     assert(ordstate_abi_capabilities() == 0u);
 }
 

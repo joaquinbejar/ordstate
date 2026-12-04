@@ -302,8 +302,7 @@ fn run_loopback(actions: Vec<LoopAction>, with_drops_and_repair: bool) {
                         &mut vbuf,
                     )
                     .is_ok()
-                {
-                    if let Ok(ar) = venue.apply(
+                    && let Ok(ar) = venue.apply(
                         VenueInput::EngineAcceptReplace {
                             key: vk,
                             exec_id: id_exec(&format!("VE-R-{idx}")),
@@ -312,21 +311,21 @@ fn run_loopback(actions: Vec<LoopAction>, with_drops_and_repair: bool) {
                             ts: Timestamp(ts.0 + 1),
                         },
                         &mut vbuf,
-                    ) {
-                        for out in vbuf[..ar.outputs_written].iter().flatten() {
-                            seq += 1;
-                            push_faulted(
-                                &mut wire_queue,
-                                WireMsg {
-                                    slot: s,
-                                    seq,
-                                    out: *out,
-                                    new_qty: Some(nq),
-                                    new_px: Some(npx),
-                                },
-                                fault,
-                            );
-                        }
+                    )
+                {
+                    for out in vbuf[..ar.outputs_written].iter().flatten() {
+                        seq += 1;
+                        push_faulted(
+                            &mut wire_queue,
+                            WireMsg {
+                                slot: s,
+                                seq,
+                                out: *out,
+                                new_qty: Some(nq),
+                                new_px: Some(npx),
+                            },
+                            fault,
+                        );
                     }
                 }
             }

@@ -593,10 +593,10 @@ impl LedgerPool {
             .map_or(NONE_IDX, |h| h.exec_head);
         while cur != NONE_IDX {
             if let Some(s) = self.exec_slots.get_mut(cur as usize) {
-                if let Some(e) = s.entry.as_mut() {
-                    if let Some(w) = e.qty.get().checked_mul(factor) {
-                        e.qty = RawQty(w);
-                    }
+                if let Some(e) = s.entry.as_mut()
+                    && let Some(w) = e.qty.get().checked_mul(factor)
+                {
+                    e.qty = RawQty(w);
                 }
                 cur = s.order_next;
             } else {
@@ -624,13 +624,14 @@ impl LedgerPool {
             let Some(s) = self.exec_slots.get(cur as usize) else {
                 break;
             };
-            if let Some(e) = &s.entry {
-                if !e.busted && e.qty.get() > 0 {
-                    let px_delta = acct_price_scale.saturating_sub(e.px_scale);
-                    let px_at_acct = e.px.checked_widen(px_delta)?;
-                    let term = e.qty.checked_mul_price(px_at_acct)?;
-                    total = total.checked_add(term)?;
-                }
+            if let Some(e) = &s.entry
+                && !e.busted
+                && e.qty.get() > 0
+            {
+                let px_delta = acct_price_scale.saturating_sub(e.px_scale);
+                let px_at_acct = e.px.checked_widen(px_delta)?;
+                let term = e.qty.checked_mul_price(px_at_acct)?;
+                total = total.checked_add(term)?;
             }
             cur = s.order_next;
         }
@@ -750,10 +751,10 @@ impl LedgerPool {
             }
             None => return,
         };
-        if prev_tail != NONE_IDX {
-            if let Some(p) = self.exec_slots.get_mut(prev_tail as usize) {
-                p.order_next = slot;
-            }
+        if prev_tail != NONE_IDX
+            && let Some(p) = self.exec_slots.get_mut(prev_tail as usize)
+        {
+            p.order_next = slot;
         }
         if let Some(s) = self.exec_slots.get_mut(slot as usize) {
             s.order_prev = prev_tail;
@@ -803,10 +804,10 @@ impl LedgerPool {
             }
             None => return,
         };
-        if prev_tail != NONE_IDX {
-            if let Some(p) = self.seen_slots.get_mut(prev_tail as usize) {
-                p.order_next = slot;
-            }
+        if prev_tail != NONE_IDX
+            && let Some(p) = self.seen_slots.get_mut(prev_tail as usize)
+        {
+            p.order_next = slot;
         }
         if let Some(s) = self.seen_slots.get_mut(slot as usize) {
             s.order_prev = prev_tail;
@@ -854,10 +855,10 @@ impl LedgerPool {
             self.evict_head = slot;
         }
         self.evict_tail = slot;
-        if prev_tail != NONE_IDX {
-            if let Some(p) = self.seen_slots.get_mut(prev_tail as usize) {
-                p.evict_next = slot;
-            }
+        if prev_tail != NONE_IDX
+            && let Some(p) = self.seen_slots.get_mut(prev_tail as usize)
+        {
+            p.evict_next = slot;
         }
         if let Some(s) = self.seen_slots.get_mut(slot as usize) {
             s.evict_prev = prev_tail;
@@ -927,10 +928,11 @@ pub fn check_freshness_barrier(
             return false;
         }
         let mut floor_seq = c.seq();
-        if let Some(le) = order.last_exec_boundary {
-            if le.is_comparable(c) && le.seq() > floor_seq {
-                floor_seq = le.seq();
-            }
+        if let Some(le) = order.last_exec_boundary
+            && le.is_comparable(c)
+            && le.seq() > floor_seq
+        {
+            floor_seq = le.seq();
         }
         b.seq() > floor_seq
     } else if let Some(le) = order.last_exec_boundary {

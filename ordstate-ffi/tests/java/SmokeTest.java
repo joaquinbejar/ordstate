@@ -39,7 +39,7 @@ public final class SmokeTest {
             int minor = (int) abiMinor.invokeExact();
             long caps = (long) abiCaps.invokeExact();
 
-            if (major != 0 || minor != 2 || caps != 0L) {
+            if (major != 1 || minor != 0 || caps != 0L) {
                 throw new AssertionError(
                         "Unexpected ABI version/caps: " + major + "." + minor + " caps=" + caps);
             }

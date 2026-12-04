@@ -469,8 +469,8 @@ static void test_v02_trailing_stop_limit_c11_e2e_and_client_loopback(void) {
 }
 
 int main(void) {
-    assert(ordstate_abi_version_major() == 0u);
-    assert(ordstate_abi_version_minor() == 2u);
+    assert(ordstate_abi_version_major() == 1u);
+    assert(ordstate_abi_version_minor() == 0u);
     assert(ordstate_abi_capabilities() == 0u);
     test_venue_e2e_and_export_replay();
     test_client_e2e();

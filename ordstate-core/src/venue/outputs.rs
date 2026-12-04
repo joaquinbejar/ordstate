@@ -24,6 +24,7 @@ pub enum RequestKind {
 /// Tagged output emitted by [`crate::venue::VenueRegistry::apply`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[allow(clippy::large_enum_variant)]
+#[non_exhaustive]
 pub enum VenueOutput {
     /// Effect: emit an execution report (`35=8`) to the counterparty.
     EmitExecReport {

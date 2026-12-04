@@ -16,7 +16,7 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-  ORDSTATE_ABI_TAG: abi0.2
+  ORDSTATE_ABI_TAG: abi1.0
 
 jobs:
   build-native:
@@ -94,8 +94,8 @@ jobs:
           #include <string.h>
           #include "ordstate.h"
           int main(void) {
-            assert(ordstate_abi_version_major() == 0);
-            assert(ordstate_abi_version_minor() == 2);
+            assert(ordstate_abi_version_major() == 1);
+            assert(ordstate_abi_version_minor() == 0);
             ordstate_config_t cfg;
             memset(&cfg, 0, sizeof(cfg));
             cfg.struct_size = (uint32_t)sizeof(cfg);

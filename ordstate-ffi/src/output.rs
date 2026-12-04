@@ -282,11 +282,13 @@ fn opt_qty_to_c(q: Option<Qty>) -> ordstate_opt_qty_t {
 #[must_use]
 pub fn event_terms_to_c(t: EventTerms) -> ordstate_event_terms_t {
     ordstate_event_terms_t {
+        struct_size: core::mem::size_of::<ordstate_event_terms_t>() as u32,
         ord_type: t.ord_type as u8,
         tif: t.tif as u8,
         is_triggered: u8::from(t.is_triggered),
         has_expire_at: u8::from(t.expire_at.is_some()),
         exec_inst: t.exec_inst.bits(),
+        _pad0: 0,
         order_qty: ordstate_qty_t {
             mantissa: t.order_qty.mantissa(),
             scale: t.order_qty.scale(),
@@ -298,7 +300,6 @@ pub fn event_terms_to_c(t: EventTerms) -> ordstate_event_terms_t {
         min_qty: opt_qty_to_c(t.min_qty),
         price_spec: price_spec_to_c(t.price_spec),
         expire_at: t.expire_at.map_or(0, Timestamp::as_nanos),
-        _reserved: 0,
     }
 }
 
@@ -397,6 +398,8 @@ fn fu_price_spec_to_c(u: FieldUpdate<PriceSpec>) -> ordstate_field_update_price_
 #[must_use]
 pub fn replace_terms_to_c(r: ReplaceTerms) -> ordstate_replace_terms_t {
     ordstate_replace_terms_t {
+        struct_size: core::mem::size_of::<ordstate_replace_terms_t>() as u32,
+        _pad0: 0,
         new_qty: ordstate_qty_t {
             mantissa: r.new_qty.mantissa(),
             scale: r.new_qty.scale(),
@@ -564,6 +567,7 @@ pub fn encode_venue_output(
             rec.sub_kind = 14;
             rec.order_key = order_key.to_raw();
         }
+        _ => return None,
     }
     Some(rec)
 }
@@ -920,6 +924,7 @@ pub fn encode_client_output(
             rec.sub_kind = 10;
             rec.order_key = order_key.to_raw();
         }
+        _ => return None,
     }
     Some(rec)
 }

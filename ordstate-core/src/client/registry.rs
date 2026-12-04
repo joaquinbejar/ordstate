@@ -672,10 +672,10 @@ impl ClientRegistry {
             } => self.on_client_purge(key, confirm_discard_history, ts, out_buf),
         };
 
-        if res.is_ok() {
-            if let Ok(len) = encode_client_input(&input, &mut self.last_record_buf) {
-                self.last_record_len = len;
-            }
+        if res.is_ok()
+            && let Ok(len) = encode_client_input(&input, &mut self.last_record_buf)
+        {
+            self.last_record_len = len;
         }
 
         #[cfg(feature = "strict-invariants")]
@@ -782,27 +782,26 @@ impl ClientRegistry {
         staged: &mut StagedOutputs<ClientOutput>,
     ) -> Result<(), OrdstateError> {
         let mut cap_hit = false;
-        if let Some(vid) = venue_order_id {
-            if order.active_venue_order_id.is_none() || order.active_venue_order_id != Some(vid) {
-                match self.aliases.bind_venue_order_id(key, vid) {
-                    Ok(()) => {
-                        if order.active_venue_order_id.is_none() {
-                            order.active_venue_order_id = Some(vid);
-                        }
+        if let Some(vid) = venue_order_id
+            && (order.active_venue_order_id.is_none() || order.active_venue_order_id != Some(vid))
+        {
+            match self.aliases.bind_venue_order_id(key, vid) {
+                Ok(()) => {
+                    if order.active_venue_order_id.is_none() {
+                        order.active_venue_order_id = Some(vid);
                     }
-                    Err(StorageError::CapacityExceeded { .. }) => {
-                        cap_hit = true;
-                    }
-                    Err(_) => {}
                 }
+                Err(StorageError::CapacityExceeded { .. }) => {
+                    cap_hit = true;
+                }
+                Err(_) => {}
             }
         }
-        if let Some(cl) = cl_ord_id {
-            if let Err(StorageError::CapacityExceeded { .. }) =
+        if let Some(cl) = cl_ord_id
+            && let Err(StorageError::CapacityExceeded { .. }) =
                 self.aliases.bind_extra_cl_ord_id(key, cl)
-            {
-                cap_hit = true;
-            }
+        {
+            cap_hit = true;
         }
         if cap_hit {
             order.needs_reconciliation = true;
@@ -1461,6 +1460,14 @@ impl ClientRegistry {
             next.closure = ClosureState::Open;
             next.closure_source = None;
             staged.push(ClientOutput::LocalClosureReversed { order_key: key })?;
+            if let Some(exp) = next.expire_at {
+                next.deadline_rev = next.deadline_rev.checked_next()?;
+                staged.push(ClientOutput::ScheduleTimer {
+                    order_key: key,
+                    deadline_rev: next.deadline_rev,
+                    expire_at: exp,
+                })?;
+            }
         }
         if needs_ack {
             next.ack = AckState::Acknowledged;
@@ -1716,6 +1723,14 @@ impl ClientRegistry {
             next.closure = ClosureState::Open;
             next.closure_source = None;
             staged.push(ClientOutput::LocalClosureReversed { order_key: key })?;
+            if let Some(exp) = next.expire_at {
+                next.deadline_rev = next.deadline_rev.checked_next()?;
+                staged.push(ClientOutput::ScheduleTimer {
+                    order_key: key,
+                    deadline_rev: next.deadline_rev,
+                    expire_at: exp,
+                })?;
+            }
         }
         next.ack = AckState::Acknowledged;
 
@@ -1724,12 +1739,11 @@ impl ClientRegistry {
         // Gated lifecycle observation updates.
         let wm = compare_watermark(next.last_lifecycle_boundary, obs_boundary);
         if wm == WatermarkOrder::ApplyFull {
-            if let Some(rc) = reported_cum {
-                if let Ok(rc_raw) = rc.widen_to(next.acct_qty_scale) {
-                    if let Ok(total_rc) = next.cum_baseline.checked_add(rc_raw) {
-                        next.cum_reported = total_rc;
-                    }
-                }
+            if let Some(rc) = reported_cum
+                && let Ok(rc_raw) = rc.widen_to(next.acct_qty_scale)
+                && let Ok(total_rc) = next.cum_baseline.checked_add(rc_raw)
+            {
+                next.cum_reported = total_rc;
             }
             if compare_watermark(next.last_terms_boundary, obs_boundary)
                 == WatermarkOrder::ApplyFull
@@ -1742,14 +1756,12 @@ impl ClientRegistry {
             }
             advance_watermark(&mut next.last_lifecycle_boundary, obs_boundary);
         } else if wm == WatermarkOrder::ForwardOnly {
-            if let Some(rc) = reported_cum {
-                if let Ok(rc_raw) = rc.widen_to(next.acct_qty_scale) {
-                    if let Ok(total_rc) = next.cum_baseline.checked_add(rc_raw) {
-                        if total_rc > next.cum_reported {
-                            next.cum_reported = total_rc;
-                        }
-                    }
-                }
+            if let Some(rc) = reported_cum
+                && let Ok(rc_raw) = rc.widen_to(next.acct_qty_scale)
+                && let Ok(total_rc) = next.cum_baseline.checked_add(rc_raw)
+                && total_rc > next.cum_reported
+            {
+                next.cum_reported = total_rc;
             }
             if reported_leaves.is_some() || next.reported_leaves.is_some() {
                 next.needs_reconciliation = true;
@@ -1767,13 +1779,13 @@ impl ClientRegistry {
             px: last_px,
         })?;
 
-        if let Some(rs) = reported_status {
-            if rs.to_ord_status().is_none() {
-                staged.push(ClientOutput::UnsupportedStatus {
-                    order_key: key,
-                    fix_byte: rs.fix_byte(),
-                })?;
-            }
+        if let Some(rs) = reported_status
+            && rs.to_ord_status().is_none()
+        {
+            staged.push(ClientOutput::UnsupportedStatus {
+                order_key: key,
+                fix_byte: rs.fix_byte(),
+            })?;
         }
 
         if next.cum_reported > next.cum_accounted {
@@ -1784,14 +1796,14 @@ impl ClientRegistry {
             })?;
         }
 
-        if let Some(oq_at_acct) = next.order_qty_at_acct_scale() {
-            if next.cum_accounted > oq_at_acct {
-                staged.push(ClientOutput::Overfill {
-                    order_key: key,
-                    cum_qty: Qty::try_new(next.cum_accounted.get(), next.acct_qty_scale)?,
-                    order_qty: Qty::try_new(next.order_qty.get(), next.accepted_qty_scale)?,
-                })?;
-            }
+        if let Some(oq_at_acct) = next.order_qty_at_acct_scale()
+            && next.cum_accounted > oq_at_acct
+        {
+            staged.push(ClientOutput::Overfill {
+                order_key: key,
+                cum_qty: Qty::try_new(next.cum_accounted.get(), next.acct_qty_scale)?,
+                order_qty: Qty::try_new(next.order_qty.get(), next.accepted_qty_scale)?,
+            })?;
         }
 
         if next.closure.is_closed() && next.closure_source == Some(ClosureSource::VenueFact) {
@@ -1824,10 +1836,10 @@ impl ClientRegistry {
             true,
         ) {
             Ok(sr) => {
-                if let Some(ev_key) = sr.evicted_order {
-                    if let Ok(ev_o) = self.slab.get_mut(ev_key) {
-                        ev_o.history_incomplete = true;
-                    }
+                if let Some(ev_key) = sr.evicted_order
+                    && let Ok(ev_o) = self.slab.get_mut(ev_key)
+                {
+                    ev_o.history_incomplete = true;
                 }
                 match self.ledger.alloc_exec_entry(
                     ExecEntry {
@@ -1910,14 +1922,12 @@ impl ClientRegistry {
         }
 
         let prev_cum_rep = next.cum_reported;
-        if let Some(rc) = reported_cum {
-            if let Ok(rc_raw) = rc.widen_to(next.acct_qty_scale) {
-                if let Ok(total_rc) = next.cum_baseline.checked_add(rc_raw) {
-                    if total_rc > next.cum_reported {
-                        next.cum_reported = total_rc;
-                    }
-                }
-            }
+        if let Some(rc) = reported_cum
+            && let Ok(rc_raw) = rc.widen_to(next.acct_qty_scale)
+            && let Ok(total_rc) = next.cum_baseline.checked_add(rc_raw)
+            && total_rc > next.cum_reported
+        {
+            next.cum_reported = total_rc;
         }
 
         if next.closure == ClosureState::Canceled
@@ -1959,10 +1969,10 @@ impl ClientRegistry {
         }
 
         if wm == WatermarkOrder::ApplyFull {
-            if let Some(rl) = reported_leaves {
-                if let Ok(rl_raw) = rl.widen_to(next.acct_qty_scale) {
-                    next.reported_leaves = Some(rl_raw);
-                }
+            if let Some(rl) = reported_leaves
+                && let Ok(rl_raw) = rl.widen_to(next.acct_qty_scale)
+            {
+                next.reported_leaves = Some(rl_raw);
             }
             if reported_avg_px.is_some() {
                 next.reported_avg_px = reported_avg_px;
@@ -1979,14 +1989,15 @@ impl ClientRegistry {
         }
         if next.exec_inst.is_all_or_none() && next.closure.is_closed() {
             let (eff_cum, _) = next.client_effective_quantities();
-            if let Some(oq) = next.order_qty_at_acct_scale() {
-                if eff_cum.get() > 0 && eff_cum < oq {
-                    staged.push(ClientOutput::AllOrNonePartialClosure {
-                        order_key: key,
-                        cum_qty: Qty::try_new(eff_cum.get(), next.acct_qty_scale)?,
-                        order_qty: Qty::try_new(oq.get(), next.acct_qty_scale)?,
-                    })?;
-                }
+            if let Some(oq) = next.order_qty_at_acct_scale()
+                && eff_cum.get() > 0
+                && eff_cum < oq
+            {
+                staged.push(ClientOutput::AllOrNonePartialClosure {
+                    order_key: key,
+                    cum_qty: Qty::try_new(eff_cum.get(), next.acct_qty_scale)?,
+                    order_qty: Qty::try_new(oq.get(), next.acct_qty_scale)?,
+                })?;
             }
         }
 
@@ -2102,9 +2113,11 @@ impl ClientRegistry {
         }
 
         let mut staged = StagedOutputs::new();
+        let mut reopened_local = false;
         if next.closure.is_closed() && next.closure_source == Some(ClosureSource::LocalInference) {
             next.closure = ClosureState::Open;
             next.closure_source = None;
+            reopened_local = true;
             staged.push(ClientOutput::LocalClosureReversed { order_key: key })?;
         }
         next.ack = AckState::Acknowledged;
@@ -2219,7 +2232,7 @@ impl ClientRegistry {
                         let old_rev = next.deadline_rev;
                         next.expire_at = res_expire;
                         next.deadline_rev = old_rev.checked_next()?;
-                        if old_exp.is_some() {
+                        if old_exp.is_some() && !reopened_local {
                             staged.push(ClientOutput::CancelTimer {
                                 order_key: key,
                                 deadline_rev: old_rev,
@@ -2232,6 +2245,13 @@ impl ClientRegistry {
                                 expire_at: exp,
                             })?;
                         }
+                    } else if reopened_local && let Some(exp) = next.expire_at {
+                        next.deadline_rev = next.deadline_rev.checked_next()?;
+                        staged.push(ClientOutput::ScheduleTimer {
+                            order_key: key,
+                            deadline_rev: next.deadline_rev,
+                            expire_at: exp,
+                        })?;
                     }
                     advance_watermark(&mut next.last_terms_boundary, obs_boundary);
                     let conv_l = rl.and_then(|p| Price::try_new(p.get(), new_acc_p).ok());
@@ -2315,14 +2335,12 @@ impl ClientRegistry {
         }
 
         let prev_cum_rep = next.cum_reported;
-        if let Some(rc) = reported_cum {
-            if let Ok(rc_raw) = rc.widen_to(next.acct_qty_scale) {
-                if let Ok(total_rc) = next.cum_baseline.checked_add(rc_raw) {
-                    if total_rc > next.cum_reported {
-                        next.cum_reported = total_rc;
-                    }
-                }
-            }
+        if let Some(rc) = reported_cum
+            && let Ok(rc_raw) = rc.widen_to(next.acct_qty_scale)
+            && let Ok(total_rc) = next.cum_baseline.checked_add(rc_raw)
+            && total_rc > next.cum_reported
+        {
+            next.cum_reported = total_rc;
         }
 
         if next.closure == ClosureState::Expired
@@ -2375,14 +2393,15 @@ impl ClientRegistry {
         }
         if next.exec_inst.is_all_or_none() && next.closure.is_closed() {
             let (eff_cum, _) = next.client_effective_quantities();
-            if let Some(oq) = next.order_qty_at_acct_scale() {
-                if eff_cum.get() > 0 && eff_cum < oq {
-                    staged.push(ClientOutput::AllOrNonePartialClosure {
-                        order_key: key,
-                        cum_qty: Qty::try_new(eff_cum.get(), next.acct_qty_scale)?,
-                        order_qty: Qty::try_new(oq.get(), next.acct_qty_scale)?,
-                    })?;
-                }
+            if let Some(oq) = next.order_qty_at_acct_scale()
+                && eff_cum.get() > 0
+                && eff_cum < oq
+            {
+                staged.push(ClientOutput::AllOrNonePartialClosure {
+                    order_key: key,
+                    cum_qty: Qty::try_new(eff_cum.get(), next.acct_qty_scale)?,
+                    order_qty: Qty::try_new(oq.get(), next.acct_qty_scale)?,
+                })?;
             }
         }
         self.bind_fact_aliases(key, &mut next, cl_ord_id, venue_order_id, &mut staged)?;
@@ -2456,13 +2475,13 @@ impl ClientRegistry {
         }
 
         let mut staged = StagedOutputs::new();
-        if let Some(rs) = reported_status {
-            if rs.to_ord_status().is_none() {
-                staged.push(ClientOutput::UnsupportedStatus {
-                    order_key: key,
-                    fix_byte: rs.fix_byte(),
-                })?;
-            }
+        if let Some(rs) = reported_status
+            && rs.to_ord_status().is_none()
+        {
+            staged.push(ClientOutput::UnsupportedStatus {
+                order_key: key,
+                fix_byte: rs.fix_byte(),
+            })?;
         }
         if reason == CxlRejReason::UnknownOrder
             && next.ack == AckState::Acknowledged
@@ -2556,13 +2575,13 @@ impl ClientRegistry {
         if signals_trigger && next.ord_type.is_stop_like() {
             next.is_triggered = true;
         }
-        if let Some(rs) = reported_status {
-            if rs.to_ord_status().is_none() {
-                staged.push(ClientOutput::UnsupportedStatus {
-                    order_key: key,
-                    fix_byte: rs.fix_byte(),
-                })?;
-            }
+        if let Some(rs) = reported_status
+            && rs.to_ord_status().is_none()
+        {
+            staged.push(ClientOutput::UnsupportedStatus {
+                order_key: key,
+                fix_byte: rs.fix_byte(),
+            })?;
         }
 
         let has_term_updates = new_qty.is_some()
@@ -2905,10 +2924,10 @@ impl ClientRegistry {
             },
             true,
         ) {
-            if let Some(ev_key) = sr.evicted_order {
-                if let Ok(ev_o) = self.slab.get_mut(ev_key) {
-                    ev_o.history_incomplete = true;
-                }
+            if let Some(ev_key) = sr.evicted_order
+                && let Ok(ev_o) = self.slab.get_mut(ev_key)
+            {
+                ev_o.history_incomplete = true;
             }
             self.ledger.update_exec_curr_report(exec_slot, sr.slot);
         } else {
@@ -3155,10 +3174,10 @@ impl ClientRegistry {
                 next.reported_leaves =
                     reported_leaves.and_then(|rl| rl.widen_to(next.acct_qty_scale).ok());
             }
-            if let Some(rc) = reported_cum {
-                if let Ok(rc_raw) = rc.widen_to(next.acct_qty_scale) {
-                    next.cum_reported = next.cum_baseline.checked_add(rc_raw).unwrap_or(rc_raw);
-                }
+            if let Some(rc) = reported_cum
+                && let Ok(rc_raw) = rc.widen_to(next.acct_qty_scale)
+            {
+                next.cum_reported = next.cum_baseline.checked_add(rc_raw).unwrap_or(rc_raw);
             }
             advance_watermark(&mut next.last_lifecycle_boundary, obs_boundary);
         } else if wm == WatermarkOrder::ForwardOnly {
@@ -3206,10 +3225,10 @@ impl ClientRegistry {
             },
             true,
         ) {
-            if let Some(ev_key) = sr.evicted_order {
-                if let Ok(ev_o) = self.slab.get_mut(ev_key) {
-                    ev_o.history_incomplete = true;
-                }
+            if let Some(ev_key) = sr.evicted_order
+                && let Ok(ev_o) = self.slab.get_mut(ev_key)
+            {
+                ev_o.history_incomplete = true;
             }
             self.ledger.update_exec_curr_report(exec_slot, sr.slot);
         } else {
@@ -3271,14 +3290,14 @@ impl ClientRegistry {
             .into_iter()
             .flatten()
             {
-                if let Some(ord) = b.cmp_in_epoch(wm) {
-                    if ord != Ordering::Greater {
-                        return Ok(ApplyResult {
-                            key: Some(key),
-                            outcome: Outcome::Ignored(IgnoreReason::Stale),
-                            outputs_written: 0,
-                        });
-                    }
+                if let Some(ord) = b.cmp_in_epoch(wm)
+                    && ord != Ordering::Greater
+                {
+                    return Ok(ApplyResult {
+                        key: Some(key),
+                        outcome: Outcome::Ignored(IgnoreReason::Stale),
+                        outputs_written: 0,
+                    });
                 }
             }
         }
@@ -3403,6 +3422,19 @@ impl ClientRegistry {
             && !snapshot.closure.is_closed()
         {
             staged.push(ClientOutput::LocalClosureReversed { order_key: key })?;
+            let resolved_exp = if snapshot.expire_at.is_some() || !next.tif.requires_expire_at() {
+                snapshot.expire_at
+            } else {
+                next.expire_at
+            };
+            if let Some(exp) = resolved_exp {
+                next.deadline_rev = next.deadline_rev.checked_next()?;
+                staged.push(ClientOutput::ScheduleTimer {
+                    order_key: key,
+                    deadline_rev: next.deadline_rev,
+                    expire_at: exp,
+                })?;
+            }
         }
         next.ack = snapshot.ack;
         let was_open = !next.closure.is_closed();
@@ -3441,11 +3473,11 @@ impl ClientRegistry {
                 clear_pr_retire = true;
             }
         }
-        if let Some(pc) = next.pending_cancel {
-            if resolved_cancel_req_id == Some(pc.req_cl_ord_id) {
-                next.pending_cancel = None;
-                clear_pc = true;
-            }
+        if let Some(pc) = next.pending_cancel
+            && resolved_cancel_req_id == Some(pc.req_cl_ord_id)
+        {
+            next.pending_cancel = None;
+            clear_pc = true;
         }
 
         let mut preserved_unmatched_pending = false;
@@ -3554,17 +3586,18 @@ impl ClientRegistry {
         if next.exec_inst.is_all_or_none() && next.closure.is_closed() {
             let (eff_cum, _) = next.client_effective_quantities();
             let oq_acct = next.order_qty_at_acct_scale();
-            if eff_cum.get() > 0 && oq_acct.is_some_and(|oq| eff_cum < oq) {
-                if let (Ok(cq), Ok(oq)) = (
+            if eff_cum.get() > 0
+                && oq_acct.is_some_and(|oq| eff_cum < oq)
+                && let (Ok(cq), Ok(oq)) = (
                     Qty::try_new(eff_cum.get(), next.acct_qty_scale),
                     Qty::try_new(next.order_qty.get(), next.accepted_qty_scale),
-                ) {
-                    staged.push(ClientOutput::AllOrNonePartialClosure {
-                        order_key: key,
-                        cum_qty: cq,
-                        order_qty: oq,
-                    })?;
-                }
+                )
+            {
+                staged.push(ClientOutput::AllOrNonePartialClosure {
+                    order_key: key,
+                    cum_qty: cq,
+                    order_qty: oq,
+                })?;
             }
         }
 
@@ -3591,29 +3624,28 @@ impl ClientRegistry {
             })?;
         }
 
-        if let Some(rs) = snapshot.reported_status {
-            if rs.to_ord_status().is_none() {
-                staged.push(ClientOutput::UnsupportedStatus {
-                    order_key: key,
-                    fix_byte: rs.fix_byte(),
-                })?;
-            }
+        if let Some(rs) = snapshot.reported_status
+            && rs.to_ord_status().is_none()
+        {
+            staged.push(ClientOutput::UnsupportedStatus {
+                order_key: key,
+                fix_byte: rs.fix_byte(),
+            })?;
         }
 
         self.bind_fact_aliases(key, &mut next, cl_ord_id, venue_order_id, &mut staged)?;
         if has_proven_inclusion {
-            if let Some(vid) = venue_order_id {
-                if self.aliases.resolve_venue_order_id(&vid) == Some(key) {
-                    next.active_venue_order_id = Some(vid);
-                }
+            if let Some(vid) = venue_order_id
+                && self.aliases.resolve_venue_order_id(&vid) == Some(key)
+            {
+                next.active_venue_order_id = Some(vid);
             }
-            if let Some(cid) = cl_ord_id {
-                if rotate_pr_cl.is_none()
-                    && next.active_cl_ord_id != cid
-                    && self.aliases.rotate_active_cl_ord_id(key, cid).is_ok()
-                {
-                    next.active_cl_ord_id = cid;
-                }
+            if let Some(cid) = cl_ord_id
+                && rotate_pr_cl.is_none()
+                && next.active_cl_ord_id != cid
+                && self.aliases.rotate_active_cl_ord_id(key, cid).is_ok()
+            {
+                next.active_cl_ord_id = cid;
             }
         }
         let written = staged.flush_to(out_buf, ClientOutput::arena_bytes)?;
@@ -3683,15 +3715,15 @@ impl ClientRegistry {
         let raw_min = snapshot.min_qty.and_then(|q| q.widen_to(q_scale).ok());
         let raw_leaves = snapshot.leaves_qty.and_then(|rl| rl.widen_to(q_scale).ok());
 
-        if let Some(cl) = cl_ord_id {
-            if self.aliases.resolve_cl_ord_id(&cl).is_some() {
-                return Err(StorageError::DuplicateClOrdId.into());
-            }
+        if let Some(cl) = cl_ord_id
+            && self.aliases.resolve_cl_ord_id(&cl).is_some()
+        {
+            return Err(StorageError::DuplicateClOrdId.into());
         }
-        if let Some(vid) = venue_order_id {
-            if self.aliases.resolve_venue_order_id(&vid).is_some() {
-                return Err(StorageError::DuplicateVenueOrderId.into());
-            }
+        if let Some(vid) = venue_order_id
+            && self.aliases.resolve_venue_order_id(&vid).is_some()
+        {
+            return Err(StorageError::DuplicateVenueOrderId.into());
         }
         if !self.slab.has_capacity() {
             return Err(StorageError::CapacityExceeded {
@@ -3819,14 +3851,12 @@ impl ClientRegistry {
         if has_invalid_terms {
             staged.push(ClientOutput::InvalidTermsForOrdType { order_key: key })?;
         }
-        if needs_timer {
-            if let Some(exp) = snapshot.expire_at {
-                staged.push(ClientOutput::ScheduleTimer {
-                    order_key: key,
-                    deadline_rev: DeadlineRev::INITIAL,
-                    expire_at: exp,
-                })?;
-            }
+        if needs_timer && let Some(exp) = snapshot.expire_at {
+            staged.push(ClientOutput::ScheduleTimer {
+                order_key: key,
+                deadline_rev: DeadlineRev::INITIAL,
+                expire_at: exp,
+            })?;
         }
         let written = staged.flush_to(out_buf, ClientOutput::arena_bytes)?;
 
@@ -4016,14 +4046,15 @@ fn apply_correction_reported_status(
             })?;
             if next.exec_inst.is_all_or_none() {
                 let (eff_cum, _) = next.client_effective_quantities();
-                if let Some(oq) = next.order_qty_at_acct_scale() {
-                    if eff_cum.get() > 0 && eff_cum < oq {
-                        staged.push(ClientOutput::AllOrNonePartialClosure {
-                            order_key: key,
-                            cum_qty: Qty::try_new(eff_cum.get(), next.acct_qty_scale)?,
-                            order_qty: Qty::try_new(oq.get(), next.acct_qty_scale)?,
-                        })?;
-                    }
+                if let Some(oq) = next.order_qty_at_acct_scale()
+                    && eff_cum.get() > 0
+                    && eff_cum < oq
+                {
+                    staged.push(ClientOutput::AllOrNonePartialClosure {
+                        order_key: key,
+                        cum_qty: Qty::try_new(eff_cum.get(), next.acct_qty_scale)?,
+                        order_qty: Qty::try_new(oq.get(), next.acct_qty_scale)?,
+                    })?;
                 }
             }
         }

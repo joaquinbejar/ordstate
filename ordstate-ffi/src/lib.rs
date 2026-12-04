@@ -19,11 +19,11 @@ pub use output::*;
 pub use status::*;
 pub use venue_ffi::*;
 
-/// Current C ABI major version (`0` during pre-1.0 development).
-pub const ORDSTATE_ABI_VERSION_MAJOR: u32 = 0;
+/// Current C ABI major version (`1` for stable 1.0 layout).
+pub const ORDSTATE_ABI_VERSION_MAJOR: u32 = 1;
 
-/// Current C ABI minor version (`2` for v0.2.0 layout).
-pub const ORDSTATE_ABI_VERSION_MINOR: u32 = 2;
+/// Current C ABI minor version (`0` for 1.0 layout).
+pub const ORDSTATE_ABI_VERSION_MINOR: u32 = 0;
 
 /// Current C ABI capability bitmask (`0` in initial pre-1.0 layout).
 pub const ORDSTATE_ABI_CAPABILITIES: u64 = 0;
@@ -72,9 +72,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_abi_version_is_zero_two() {
-        assert_eq!(ordstate_abi_version_major(), 0);
-        assert_eq!(ordstate_abi_version_minor(), 2);
+    fn test_abi_version_is_one_zero() {
+        assert_eq!(ordstate_abi_version_major(), 1);
+        assert_eq!(ordstate_abi_version_minor(), 0);
         assert_eq!(ordstate_abi_capabilities(), 0);
     }
 

@@ -283,19 +283,17 @@ impl AliasIndex {
         cl_ord_id: Option<&ClOrdId>,
         venue_order_id: Option<&VenueOrderId>,
     ) -> Option<(OrderKey, ExtId)> {
-        if let Some(cl) = cl_ord_id {
-            if let Some(other) = self.cl_table.get(cl.as_ext_id()) {
-                if other != expected_key {
-                    return Some((other, *cl.as_ext_id()));
-                }
-            }
+        if let Some(cl) = cl_ord_id
+            && let Some(other) = self.cl_table.get(cl.as_ext_id())
+            && other != expected_key
+        {
+            return Some((other, *cl.as_ext_id()));
         }
-        if let Some(vid) = venue_order_id {
-            if let Some(other) = self.venue_table.get(vid.as_ext_id()) {
-                if other != expected_key {
-                    return Some((other, *vid.as_ext_id()));
-                }
-            }
+        if let Some(vid) = venue_order_id
+            && let Some(other) = self.venue_table.get(vid.as_ext_id())
+            && other != expected_key
+        {
+            return Some((other, *vid.as_ext_id()));
         }
         None
     }

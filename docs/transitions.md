@@ -664,17 +664,17 @@ Every cell executes the real `VenueRegistry::apply` or `ClientRegistry::apply`, 
 | `Unack/Rejected(Local)/Unfilled/NoPend` | `SendFailed` | `Ignored(Stale)` | `Unack/Rejected/Unfilled/NoPend` (`Rejected`) | - |
 | `Unack/Rejected(Local)/Unfilled/NoPend` | `SendAmbiguous` | `Ignored(Stale)` | `Unack/Rejected/Unfilled/NoPend` (`Rejected`) | - |
 | `Unack/Rejected(Local)/Unfilled/NoPend` | `OrderNotFound` | `Ignored(AlreadyTerminal)` | `Unack/Rejected/Unfilled/NoPend` (`Rejected`) | - |
-| `Unack/Rejected(Local)/Unfilled/NoPend` | `OnAckNew` | `Applied` | `Ack/Open/Unfilled/NoPend` (`New`) | LocalClosureReversed, OrderAcked |
+| `Unack/Rejected(Local)/Unfilled/NoPend` | `OnAckNew` | `Applied` | `Ack/Open/Unfilled/NoPend` (`New`) | LocalClosureReversed, ScheduleTimer, OrderAcked |
 | `Unack/Rejected(Local)/Unfilled/NoPend` | `OnRejectNew` | `Applied` | `Unack/Rejected/Unfilled/NoPend` (`Rejected`) | OrderClosed |
-| `Unack/Rejected(Local)/Unfilled/NoPend` | `OnExecution` | `Applied` | `Ack/Open/Partial/NoPend` (`PartFilled`) | LocalClosureReversed, ExecutionApplied |
+| `Unack/Rejected(Local)/Unfilled/NoPend` | `OnExecution` | `Applied` | `Ack/Open/Partial/NoPend` (`PartFilled`) | LocalClosureReversed, ScheduleTimer, ExecutionApplied |
 | `Unack/Rejected(Local)/Unfilled/NoPend` | `OnCanceled` | `Applied` | `Unack/Canceled/Unfilled/NoPend` (`Canceled`) | OrderClosed |
-| `Unack/Rejected(Local)/Unfilled/NoPend` | `OnReplaced` | `Applied` | `Ack/Open/Unfilled/NoPend` (`New`) | LocalClosureReversed, CancelTimer, ScheduleTimer, TermsConverged |
+| `Unack/Rejected(Local)/Unfilled/NoPend` | `OnReplaced` | `Applied` | `Ack/Open/Unfilled/NoPend` (`New`) | LocalClosureReversed, ScheduleTimer, TermsConverged |
 | `Unack/Rejected(Local)/Unfilled/NoPend` | `OnExpired` | `Applied` | `Unack/Expired/Unfilled/NoPend` (`Expired`) | OrderClosed |
 | `Unack/Rejected(Local)/Unfilled/NoPend` | `OnCancelReject` | `Ignored(Stale)` | `Unack/Rejected/Unfilled/NoPend` (`Rejected`) | - |
 | `Unack/Rejected(Local)/Unfilled/NoPend` | `OnRestated` | `Applied` | `Ack/Rejected/Unfilled/NoPend` (`Rejected`) | TermsConverged |
 | `Unack/Rejected(Local)/Unfilled/NoPend` | `OnTradeCancel` | `Uncertain(UnknownExecRef)` | `Unack/Rejected/Unfilled/NoPend` (`Rejected`) | ReconciliationRequired, QueryOrder |
 | `Unack/Rejected(Local)/Unfilled/NoPend` | `OnTradeCorrect` | `Uncertain(UnknownExecRef)` | `Unack/Rejected/Unfilled/NoPend` (`Rejected`) | ReconciliationRequired, QueryOrder |
-| `Unack/Rejected(Local)/Unfilled/NoPend` | `OnOrderSnapshot` | `Applied` | `Ack/Open/Unfilled/NoPend` (`New`) | LocalClosureReversed |
+| `Unack/Rejected(Local)/Unfilled/NoPend` | `OnOrderSnapshot` | `Applied` | `Ack/Open/Unfilled/NoPend` (`New`) | LocalClosureReversed, ScheduleTimer |
 | `Unack/Rejected(Local)/Unfilled/NoPend` | `AdoptOrder` | `Applied` | `Unack/Rejected/Unfilled/NoPend` (`Rejected`) | OrderAdopted |
 | `Unack/Rejected(Local)/Unfilled/NoPend` | `ClientTimer` | `Ignored(AlreadyTerminal)` | `Unack/Rejected/Unfilled/NoPend` (`Rejected`) | - |
 | `Unack/Rejected(Local)/Unfilled/NoPend` | `ClientPurge` | `Applied` | `Purged` | OrderPurged |

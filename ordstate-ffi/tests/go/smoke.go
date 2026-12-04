@@ -26,11 +26,11 @@ func cBytes(s string) (C.ordstate_bytes_t, func()) {
 // RunVenueSmoke exercises ABI version discovery, venue creation, staging a new
 // order, querying the order view, and freeing the handle over cgo.
 func RunVenueSmoke() error {
-	if got := uint32(C.ordstate_abi_version_major()); got != 0 {
-		return fmt.Errorf("expected ABI major 0, got %d", got)
+	if got := uint32(C.ordstate_abi_version_major()); got != 1 {
+		return fmt.Errorf("expected ABI major 1, got %d", got)
 	}
-	if got := uint32(C.ordstate_abi_version_minor()); got != 2 {
-		return fmt.Errorf("expected ABI minor 1, got %d", got)
+	if got := uint32(C.ordstate_abi_version_minor()); got != 0 {
+		return fmt.Errorf("expected ABI minor 0, got %d", got)
 	}
 	if got := uint64(C.ordstate_abi_capabilities()); got != 0 {
 		return fmt.Errorf("expected ABI capabilities 0, got %d", got)
