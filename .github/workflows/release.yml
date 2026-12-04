@@ -34,7 +34,7 @@ jobs:
             target: aarch64-unknown-linux-gnu
             target_label: linux-aarch64
             archive_ext: tar.gz
-          - os: macos-14
+          - os: macos-latest
             target: aarch64-apple-darwin
             target_label: macos-arm64
             archive_ext: tar.gz
