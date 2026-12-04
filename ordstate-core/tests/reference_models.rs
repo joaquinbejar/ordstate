@@ -1058,4 +1058,245 @@ proptest! {
             reg.check_invariants().expect("client invariants");
         }
     }
+
+    #[test]
+    fn prop_v02_venue_trailing_restate_and_client_extended_inputs(
+        ops in prop::collection::vec((0u8..12, 1u64..8, 1i64..=4, any::<bool>()), 1..40),
+    ) {
+        // 1. Venue v0.2 TrailingStopLimit + ALL_OR_NONE + monotonic EngineRestate + EngineTriggerStop.
+        let mut vreg = VenueRegistry::try_new(RegistryConfig::for_orders(4, [0x41; 16])).expect("vreg");
+        let mut vbuf = [None; MAX_OUTPUTS_PER_CALL];
+        let trail_spec = PriceSpec::Trail(TrailSpec {
+            offset: TrailOffset::Bps(100),
+            limit_offset: Some(px(50)),
+        });
+        let vk = vreg
+            .apply(
+                VenueInput::ClientNewOrder {
+                    cl_ord_id: cid("VTSL-0"),
+                    report_exec_id: eid("VTSL-R0"),
+                    instrument_id: inst("NVDA"),
+                    side: Side::Sell,
+                    ord_type: OrdType::TrailingStopLimit,
+                    tif: TimeInForce::Gtc,
+                    term_price_scale: 2,
+                    term_qty_scale: 0,
+                    qty: q(6),
+                    limit_px: None,
+                    stop_px: None,
+                    expire_at: None,
+                    exec_inst: ExecInstFlags::from_bits(ExecInstFlags::ALL_OR_NONE),
+                    display_qty: None,
+                    min_qty: None,
+                    price_spec: trail_spec,
+                    user_data: UserData(1),
+                    ts: Timestamp(1),
+                },
+                &mut vbuf,
+            )
+            .expect("vnew")
+            .key
+            .expect("vk");
+
+        // 2. Client v0.2 covering remaining inputs: SendAmbiguous, OrderNotFound, OnRestated, AdoptOrder, ClientTimer.
+        let mut creg = ClientRegistry::try_new(RegistryConfig::for_orders(8, [0x42; 16])).expect("creg");
+        let mut cbuf = [None; MAX_OUTPUTS_PER_CALL];
+        let ck = creg
+            .apply(
+                ClientInput::SendNew {
+                    cl_ord_id: cid("CTSL-0"),
+                    instrument_id: inst("NVDA"),
+                    side: Side::Sell,
+                    ord_type: OrdType::TrailingStopLimit,
+                    tif: TimeInForce::Day,
+                    term_price_scale: 2,
+                    term_qty_scale: 0,
+                    qty: nzq(6),
+                    limit_px: None,
+                    stop_px: None,
+                    expire_at: Some(Timestamp(500)),
+                    exec_inst: ExecInstFlags::NONE,
+                    display_qty: None,
+                    min_qty: None,
+                    price_spec: trail_spec,
+                    user_data: UserData(2),
+                    ts: Timestamp(1),
+                },
+                &mut cbuf,
+            )
+            .expect("cnew")
+            .key
+            .expect("ck");
+
+        let mut max_restate_rev = 0u64;
+        for (i, (op, rev, qty_v, flag)) in ops.into_iter().enumerate() {
+            let seq = (i + 2) as u64;
+            let ts = Timestamp(seq * 10);
+            match op {
+                0 => {
+                    let _ = vreg.apply(
+                        VenueInput::EngineAcceptNew {
+                            key: vk,
+                            exec_id: eid(&format!("VA-{seq}")),
+                            venue_order_id: vid(&format!("VV-{seq}")),
+                            ts,
+                        },
+                        &mut vbuf,
+                    );
+                }
+                1 | 2 => {
+                    let prev_view = vreg.get_order(vk).expect("v");
+                    let res = vreg.apply(
+                        VenueInput::EngineRestate {
+                            key: vk,
+                            exec_id: eid(&format!("VRS-{seq}")),
+                            reason: ExecRestatementReason::BrokerOption,
+                            restate_rev: rev,
+                            new_stop_px: px(10_000 + (rev as i64) * 50),
+                            ts,
+                        },
+                        &mut vbuf,
+                    );
+                    if rev <= max_restate_rev && prev_view.ack == AckState::Acknowledged && !prev_view.closure.is_closed() && prev_view.cum_executed.mantissa() < prev_view.order_qty.mantissa() {
+                        if let Ok(ar) = res {
+                            prop_assert_eq!(ar.outcome, Outcome::Ignored(IgnoreReason::Stale));
+                        }
+                    } else if let Ok(ar) = res
+                        && matches!(ar.outcome, Outcome::Applied)
+                    {
+                        max_restate_rev = max_restate_rev.max(rev);
+                    }
+                }
+                3 => {
+                    let _ = vreg.apply(
+                        VenueInput::EngineTriggerStop {
+                            key: vk,
+                            exec_id: Some(eid(&format!("VTRG-{seq}"))),
+                            triggered_stop_px: Some(px(10_200)),
+                            activated_limit_px: Some(px(10_150)),
+                            ts,
+                        },
+                        &mut vbuf,
+                    );
+                }
+                4 => {
+                    let _ = vreg.apply(
+                        VenueInput::EngineFill {
+                            key: vk,
+                            exec_id: eid(&format!("VF-{seq}")),
+                            last_qty: nzq(qty_v),
+                            last_px: px(10_150),
+                            ts,
+                        },
+                        &mut vbuf,
+                    );
+                }
+                5 => {
+                    let _ = vreg.apply(
+                        VenueInput::EngineAcceptCancel {
+                            key: vk,
+                            exec_id: eid(&format!("VCX-{seq}")),
+                            req_cl_ord_id: None,
+                            ts,
+                        },
+                        &mut vbuf,
+                    );
+                }
+                6 => {
+                    let _ = creg.apply(
+                        ClientInput::SendAmbiguous {
+                            req_cl_ord_id: cid("CTSL-0"),
+                            ts,
+                        },
+                        &mut cbuf,
+                    );
+                }
+                7 => {
+                    let _ = creg.apply(
+                        ClientInput::OrderNotFound {
+                            target: OrderRef::Key(ck),
+                            req_cl_ord_id: cid("CTSL-0"),
+                            after_completed_send: flag,
+                            obs_boundary: ObsBoundary::try_new(1, seq).ok(),
+                            ts,
+                        },
+                        &mut cbuf,
+                    );
+                }
+                8 => {
+                    let _ = creg.apply(
+                        ClientInput::OnRestated {
+                            target: OrderRef::Key(ck),
+                            cl_ord_id: None,
+                            venue_order_id: Some(vid("CV-TSL")),
+                            obs_boundary: ObsBoundary::try_new(1, seq).ok(),
+                            restatement_reason: if flag {
+                                ExecRestatementReason::TriggerActivated
+                            } else {
+                                ExecRestatementReason::BrokerOption
+                            },
+                            triggered: flag,
+                            new_qty: Some(nzq(6)),
+                            new_limit_px: flag.then(|| px(10_150)),
+                            new_stop_px: Some(px(10_200)),
+                            new_display_qty: FieldUpdate::Keep,
+                            new_min_qty: FieldUpdate::Keep,
+                            new_price_spec: FieldUpdate::Keep,
+                            reported_status: Some(ReportedStatus::new(b'0')),
+                            ts,
+                        },
+                        &mut cbuf,
+                    );
+                }
+                9 => {
+                    let _ = creg.apply(
+                        ClientInput::ClientTimer {
+                            key: ck,
+                            deadline_rev: DeadlineRev::INITIAL,
+                            now: Timestamp(if flag { 600 } else { 100 }),
+                        },
+                        &mut cbuf,
+                    );
+                }
+                _ => {
+                    let _ = creg.apply(
+                        ClientInput::AdoptOrder {
+                            cl_ord_id: Some(cid(&format!("ADOPT-{seq}"))),
+                            venue_order_id: Some(vid(&format!("VADOPT-{seq}"))),
+                            instrument_id: inst("AAPL"),
+                            snapshot: OrderSnapshot {
+                                side: Side::Buy,
+                                ord_type: OrdType::Pegged,
+                                tif: TimeInForce::Gtc,
+                                ack: AckState::Acknowledged,
+                                closure: ClosureState::Open,
+                                reported_status: Some(ReportedStatus::new(b'0')),
+                                order_qty: nzq(10),
+                                limit_px: Some(px(15_000)),
+                                stop_px: None,
+                                expire_at: None,
+                                is_triggered: false,
+                                exec_inst: ExecInstFlags::NONE,
+                                display_qty: None,
+                                min_qty: None,
+                                price_spec: PriceSpec::Peg(PegSpec {
+                                    ref_price: PegRefPrice::Midpoint,
+                                    offset: None,
+                                }),
+                                cum_qty: q(0),
+                                leaves_qty: Some(q(10)),
+                                avg_px: None,
+                                obs_boundary: ObsBoundary::try_new(1, seq).ok(),
+                            },
+                            user_data: UserData(seq),
+                            ts,
+                        },
+                        &mut cbuf,
+                    );
+                }
+            }
+            vreg.check_invariants().expect("v02 venue invariants");
+            creg.check_invariants().expect("v02 client invariants");
+        }
+    }
 }

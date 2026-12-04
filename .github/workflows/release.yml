@@ -1,0 +1,189 @@
+name: Release Native Artifacts
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version label for dry-run archive names (e.g. v0.2.1-rc)'
+        required: false
+        default: 'dev'
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  ORDSTATE_ABI_TAG: abi0.2
+
+jobs:
+  build-native:
+    name: Build & Smoke (${{ matrix.target_label }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            target_label: linux-x86_64
+            archive_ext: tar.gz
+          - os: ubuntu-22.04-arm
+            target: aarch64-unknown-linux-gnu
+            target_label: linux-aarch64
+            archive_ext: tar.gz
+          - os: macos-14
+            target: aarch64-apple-darwin
+            target_label: macos-arm64
+            archive_ext: tar.gz
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            target_label: windows-x86_64
+            archive_ext: zip
+
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Determine version label
+        id: ver
+        shell: bash
+        run: |
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            echo "label=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+          else
+            echo "label=${{ inputs.version || 'dev' }}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build ordstate-ffi release library
+        shell: bash
+        run: cargo build --release --locked -p ordstate-ffi --target ${{ matrix.target }}
+
+      - name: Package native archive (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          NAME="ordstate-${ORDSTATE_ABI_TAG}-${{ steps.ver.outputs.label }}-${{ matrix.target_label }}"
+          STAGE="dist/${NAME}"
+          mkdir -p "${STAGE}/lib" "${STAGE}/include"
+          cp "target/${{ matrix.target }}/release/libordstate.a" "${STAGE}/lib/"
+          if [[ "${{ runner.os }}" == "macOS" ]]; then
+            cp "target/${{ matrix.target }}/release/libordstate.dylib" "${STAGE}/lib/"
+          else
+            cp "target/${{ matrix.target }}/release/libordstate.so" "${STAGE}/lib/"
+          fi
+          cp ordstate-ffi/include/ordstate.h "${STAGE}/include/"
+          cp LICENSE README.md "${STAGE}/"
+          tar -C dist -czf "dist/${NAME}.tar.gz" "${NAME}"
+
+      - name: Clean-environment C11 link & run smoke test (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          NAME="ordstate-${ORDSTATE_ABI_TAG}-${{ steps.ver.outputs.label }}-${{ matrix.target_label }}"
+          TMPDIR="$(mktemp -d)"
+          tar -C "${TMPDIR}" -xzf "dist/${NAME}.tar.gz"
+          cat > "${TMPDIR}/smoke.c" << 'EOF'
+          #include <assert.h>
+          #include <string.h>
+          #include "ordstate.h"
+          int main(void) {
+            assert(ordstate_abi_version_major() == 0);
+            assert(ordstate_abi_version_minor() == 2);
+            ordstate_config_t cfg;
+            memset(&cfg, 0, sizeof(cfg));
+            cfg.struct_size = (uint32_t)sizeof(cfg);
+            cfg.max_orders = 8;
+            cfg.max_aliases = 32;
+            cfg.max_aliases_per_order = 4;
+            cfg.max_ledger_entries = 32;
+            cfg.max_execs_per_order = 8;
+            cfg.max_seen_reports = 32;
+            ordstate_venue_t *h = NULL;
+            ordstate_diag_t diag;
+            memset(&diag, 0, sizeof(diag));
+            diag.struct_size = (uint32_t)sizeof(diag);
+            assert(ordstate_venue_create(&cfg, &h, &diag) == ORDSTATE_STATUS_OK);
+            assert(h != NULL);
+            ordstate_venue_free(h);
+            return 0;
+          }
+          EOF
+          EXTRA_LIBS=""
+          if [[ "${{ runner.os }}" == "Linux" ]]; then
+            EXTRA_LIBS="-lpthread -ldl -lm"
+          fi
+          cc -std=c11 -Wall -Wextra -Werror \
+            -I"${TMPDIR}/${NAME}/include" \
+            "${TMPDIR}/smoke.c" \
+            "${TMPDIR}/${NAME}/lib/libordstate.a" \
+            ${EXTRA_LIBS} \
+            -o "${TMPDIR}/smoke"
+          "${TMPDIR}/smoke"
+
+      - name: Package native archive & smoke test (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $name = "ordstate-$env:ORDSTATE_ABI_TAG-${{ steps.ver.outputs.label }}-${{ matrix.target_label }}"
+          $stage = "dist\$name"
+          New-Item -ItemType Directory -Force -Path "$stage\lib", "$stage\include" | Out-Null
+          Copy-Item "target\${{ matrix.target }}\release\ordstate.dll" "$stage\lib\"
+          Copy-Item "target\${{ matrix.target }}\release\ordstate.dll.lib" "$stage\lib\"
+          Copy-Item "target\${{ matrix.target }}\release\ordstate.lib" "$stage\lib\"
+          Copy-Item "ordstate-ffi\include\ordstate.h" "$stage\include\"
+          Copy-Item "LICENSE", "README.md" "$stage\"
+          Compress-Archive -Path $stage -DestinationPath "dist\$name.zip" -Force
+
+          $tmp = Join-Path $env:TEMP "ordstate-smoke-$(Get-Random)"
+          Expand-Archive -Path "dist\$name.zip" -DestinationPath $tmp -Force
+          if (-not (Test-Path "$tmp\$name\include\ordstate.h")) { throw "missing ordstate.h" }
+          if (-not (Test-Path "$tmp\$name\lib\ordstate.dll")) { throw "missing ordstate.dll" }
+          if (-not (Test-Path "$tmp\$name\LICENSE")) { throw "missing LICENSE" }
+
+      - name: Upload packaged artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: native-${{ matrix.target_label }}
+          path: |
+            dist/*.tar.gz
+            dist/*.zip
+
+  checksums-and-publish:
+    name: Checksums & Release Upload
+    needs: build-native
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all native archives
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Upload checksum bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-bundle
+          path: dist/*
+
+      - name: Attach assets to GitHub Release (on tag push)
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release upload "${GITHUB_REF_NAME}" dist/* --clobber

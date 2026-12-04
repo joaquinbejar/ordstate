@@ -457,3 +457,168 @@ fn test_exhaustive_bfs_client_qty_le_3_with_replace_bust_snapshot() {
         "client BFS must explore nontrivial state space (checked {states_checked})"
     );
 }
+
+#[test]
+fn test_exhaustive_bfs_v02_trailing_stop_limit_restate_trigger_and_aon() {
+    let mut base = VenueRegistry::try_new(RegistryConfig::for_orders(2, [0x03; 16])).expect("reg");
+    let mut buf = [None; MAX_OUTPUTS_PER_CALL];
+    let trail_spec = PriceSpec::Trail(TrailSpec {
+        offset: TrailOffset::Bps(100),
+        limit_offset: Some(Price::try_new(50, 2).expect("px")),
+    });
+    let r0 = base
+        .apply(
+            VenueInput::ClientNewOrder {
+                cl_ord_id: id_cl("TSL0"),
+                report_exec_id: id_exec("TSLR0"),
+                instrument_id: id_inst("NVDA"),
+                side: Side::Sell,
+                ord_type: OrdType::TrailingStopLimit,
+                tif: TimeInForce::Gtc,
+                term_price_scale: 2,
+                term_qty_scale: 0,
+                qty: Qty::try_new(3, 0).expect("3"),
+                limit_px: None,
+                stop_px: None,
+                expire_at: None,
+                exec_inst: ExecInstFlags::from_bits(ExecInstFlags::ALL_OR_NONE),
+                display_qty: None,
+                min_qty: None,
+                price_spec: trail_spec,
+                user_data: UserData(0),
+                ts: Timestamp(1),
+            },
+            &mut buf,
+        )
+        .expect("new");
+    let k = r0.key.expect("k");
+
+    let mut queue = VecDeque::new();
+    queue.push_back((base, 0usize, 1u64, None::<ClOrdId>));
+    let mut states_checked = 0usize;
+
+    while let Some((reg, depth, seq, pend_rpl)) = queue.pop_front() {
+        states_checked += 1;
+        reg.check_invariants().expect("v02 bfs invariants");
+        let v = reg.get_order(k).expect("view");
+        if depth >= 4 || states_checked >= 250 {
+            continue;
+        }
+        let next_seq = seq + 1;
+        let ts = Timestamp(next_seq);
+
+        let mut actions: Vec<(VenueInput, Option<ClOrdId>)> = vec![
+            (
+                VenueInput::EngineAcceptNew {
+                    key: k,
+                    exec_id: id_exec(&format!("TA-{next_seq}")),
+                    venue_order_id: id_ven(&format!("TV-{next_seq}")),
+                    ts,
+                },
+                pend_rpl,
+            ),
+            (
+                VenueInput::EngineRestate {
+                    key: k,
+                    exec_id: id_exec(&format!("TRS-{next_seq}")),
+                    reason: ExecRestatementReason::BrokerOption,
+                    restate_rev: next_seq,
+                    new_stop_px: Price::try_new(10_000 + (next_seq as i64) * 10, 2).expect("px"),
+                    ts,
+                },
+                pend_rpl,
+            ),
+            (
+                VenueInput::EngineRestate {
+                    key: k,
+                    exec_id: id_exec(&format!("TRSS-{next_seq}")),
+                    reason: ExecRestatementReason::BrokerOption,
+                    restate_rev: 1, // stale rev probe
+                    new_stop_px: Price::try_new(9_900, 2).expect("px"),
+                    ts,
+                },
+                pend_rpl,
+            ),
+            (
+                VenueInput::EngineTriggerStop {
+                    key: k,
+                    exec_id: Some(id_exec(&format!("TTRG-{next_seq}"))),
+                    triggered_stop_px: Some(Price::try_new(10_100, 2).expect("px")),
+                    activated_limit_px: Some(Price::try_new(10_050, 2).expect("px")),
+                    ts,
+                },
+                pend_rpl,
+            ),
+            (
+                VenueInput::EngineFill {
+                    key: k,
+                    exec_id: id_exec(&format!("TF-{next_seq}")),
+                    last_qty: NonZeroQty::try_new(1, 0).expect("1"),
+                    last_px: Price::try_new(10_050, 2).expect("px"),
+                    ts,
+                },
+                pend_rpl,
+            ),
+            (
+                VenueInput::EngineAcceptCancel {
+                    key: k,
+                    exec_id: id_exec(&format!("TCX-{next_seq}")),
+                    req_cl_ord_id: None,
+                    ts,
+                },
+                pend_rpl,
+            ),
+            (
+                VenueInput::ClientReplaceRequest {
+                    cl_ord_id: id_cl(&format!("TRPL-{next_seq}")),
+                    orig_cl_ord_id: reg.get_cl_ord_id(k).expect("cl"),
+                    report_exec_id: id_exec(&format!("TRR-{next_seq}")),
+                    new_qty: Qty::try_new(2, 0).expect("2"),
+                    new_limit_px: FieldUpdate::Keep,
+                    new_stop_px: FieldUpdate::Keep,
+                    new_expire_at: FieldUpdate::Keep,
+                    new_display_qty: FieldUpdate::Keep,
+                    new_min_qty: FieldUpdate::Keep,
+                    new_price_spec: FieldUpdate::Keep,
+                    ts,
+                },
+                Some(id_cl(&format!("TRPL-{next_seq}"))),
+            ),
+        ];
+
+        if let Some(req) = pend_rpl {
+            actions.push((
+                VenueInput::EngineAcceptReplace {
+                    key: k,
+                    exec_id: id_exec(&format!("TAR-{next_seq}")),
+                    req_cl_ord_id: req,
+                    new_venue_order_id: None,
+                    ts,
+                },
+                None,
+            ));
+        }
+
+        for (action, next_rpl) in actions {
+            let mut next = reg.clone();
+            match next.apply(action, &mut buf) {
+                Ok(_) => {
+                    next.check_invariants().expect("v02 bfs next invariants");
+                    queue.push_back((next, depth + 1, next_seq, next_rpl));
+                }
+                Err(OrdstateError::Transition(TransitionError::AllOrNonePartialClosure)) => {
+                    assert!(v.cum_executed.mantissa() > 0);
+                    next.check_invariants().expect("aon err invariants");
+                }
+                Err(_) => {
+                    next.check_invariants().expect("err invariants");
+                }
+            }
+        }
+    }
+
+    assert!(
+        states_checked > 50,
+        "v02 BFS must explore nontrivial state space (checked {states_checked})"
+    );
+}
