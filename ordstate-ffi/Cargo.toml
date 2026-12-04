@@ -18,3 +18,10 @@ crate-type = ["cdylib", "staticlib", "rlib"]
 
 [dependencies]
 ordstate-core = { path = "../ordstate-core", version = "0.2.1" }
+
+[dev-dependencies]
+criterion = { workspace = true }
+
+[[bench]]
+name = "ffi_apply_bench"
+harness = false

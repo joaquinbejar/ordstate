@@ -2058,3 +2058,105 @@ fn test_v02_client_bust_without_status_and_zero_leaves_flags_reconciliation() {
     );
     creg.check_invariants().expect("creg invariants");
 }
+
+#[test]
+fn test_v02_client_snapshot_worst_case_output_bound_and_atomic_retry() {
+    let cfg = RegistryConfig::for_orders(8, [0x5A; 16]);
+    let mut creg = ClientRegistry::try_new(cfg).expect("creg");
+    let mut full_buf = [None; MAX_OUTPUTS_PER_CALL];
+
+    // Open Day + ALL_OR_NONE order with expire_at=50_000.
+    let ck = creg
+        .apply(
+            ClientInput::SendNew {
+                cl_ord_id: cl("BOUND-7"),
+                instrument_id: inst("AAPL"),
+                side: Side::Buy,
+                ord_type: OrdType::Limit,
+                tif: TimeInForce::Day,
+                term_price_scale: 2,
+                term_qty_scale: 0,
+                qty: nz_qty(100),
+                limit_px: Some(px(15000)),
+                stop_px: None,
+                expire_at: Some(Timestamp(50_000)),
+                exec_inst: ExecInstFlags::from_bits(ExecInstFlags::ALL_OR_NONE),
+                display_qty: None,
+                min_qty: None,
+                price_spec: PriceSpec::None,
+                user_data: UserData(2),
+                ts: Timestamp(1),
+            },
+            &mut full_buf,
+        )
+        .expect("primary")
+        .key
+        .expect("ck");
+
+    // Authoritative closing snapshot triggering 7 simultaneous outputs:
+    // 1. CancelTimer (Open with expire_at -> Canceled)
+    // 2. OrderClosed
+    // 3. UnknownExecInst (bit 24)
+    // 4. InvalidTermsForOrdType (display_qty 500 > order_qty 100)
+    // 5. LevelAdjusted (cum_qty 0 -> 40)
+    // 6. AllOrNonePartialClosure (AON closed at 40 < 100)
+    // 7. UnsupportedStatus (FIX byte 'Z')
+    let snap_in = ClientInput::OnOrderSnapshot {
+        target: OrderRef::Key(ck),
+        cl_ord_id: None,
+        venue_order_id: Some(vid("VB7-1")),
+        snapshot: OrderSnapshot {
+            side: Side::Buy,
+            ord_type: OrdType::Limit,
+            tif: TimeInForce::Day,
+            ack: AckState::Acknowledged,
+            closure: ClosureState::Canceled,
+            reported_status: Some(ReportedStatus::new(b'Z')),
+            order_qty: nz_qty(100),
+            limit_px: Some(px(15000)),
+            stop_px: None,
+            expire_at: Some(Timestamp(50_000)),
+            is_triggered: false,
+            exec_inst: ExecInstFlags::from_bits(1 << 24),
+            display_qty: Some(nz_qty(500)),
+            min_qty: None,
+            price_spec: PriceSpec::None,
+            cum_qty: qty(40),
+            leaves_qty: Some(qty(0)),
+            avg_px: Some(px(15000)),
+            obs_boundary: ObsBoundary::try_new(1, 5).ok(),
+        },
+        authoritative: true,
+        cutover_proven: true,
+        resolved_cancel_req_id: None,
+        resolved_replace_req_id: None,
+        ts: Timestamp(2),
+    };
+
+    // 6-slot buffer must fail atomically with BufferTooSmall { outputs_required: 7 } leaving order Open.
+    let mut small_buf = [None; 6];
+    let err = creg
+        .apply(snap_in, &mut small_buf)
+        .expect_err("6 slots must fail atomically when 7 outputs are staged");
+    assert!(matches!(
+        err,
+        OrdstateError::Storage(StorageError::BufferTooSmall {
+            outputs_required: 7,
+            ..
+        })
+    ));
+    assert_eq!(
+        creg.get_order(ck).expect("unchanged").closure,
+        ClosureState::Open
+    );
+
+    // Retrying with MAX_OUTPUTS_PER_CALL (8) succeeds with 7 outputs (within 8-output cap).
+    let ok = creg.apply(snap_in, &mut full_buf).expect("8 slots succeed");
+    assert_eq!(ok.outputs_written, 7);
+    assert!(ok.outputs_written <= MAX_OUTPUTS_PER_CALL);
+    assert_eq!(
+        creg.get_order(ck).expect("closed").closure,
+        ClosureState::Canceled
+    );
+    creg.check_invariants().expect("creg invariants");
+}
