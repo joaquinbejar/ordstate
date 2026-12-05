@@ -37,6 +37,7 @@ pub struct VenueRegistry {
     ledger: LedgerPool,
     last_record_buf: [u8; MAX_RECORD_BYTES],
     last_record_len: usize,
+    replay_recording: bool,
 }
 
 // Compile-time `Send` assertion (no OS thread affinity; safe to move across threads).
@@ -71,6 +72,7 @@ impl VenueRegistry {
             ),
             last_record_buf: [0u8; MAX_RECORD_BYTES],
             last_record_len: 0,
+            replay_recording: true,
             config,
         })
     }
@@ -90,12 +92,34 @@ impl VenueRegistry {
     }
 
     /// Returns the canonical binary replay record cached by the most recent non-error `apply()`.
+    ///
+    /// Returns an empty slice when replay recording is disabled or after [`Self::apply_no_record`].
     #[inline]
     #[must_use]
     pub fn last_record(&self) -> &[u8] {
         self.last_record_buf
             .get(..self.last_record_len)
             .unwrap_or(&[])
+    }
+
+    /// Enables or disables automatic canonical replay record encoding on [`Self::apply`]
+    /// and [`Self::apply_ref`]. Enabled (`true`) by default.
+    ///
+    /// Disabling replay recording skips per-transition binary encoding on the hot path
+    /// and clears any cached `last_record()`.
+    #[inline]
+    pub fn set_replay_recording(&mut self, enabled: bool) {
+        self.replay_recording = enabled;
+        if !enabled {
+            self.last_record_len = 0;
+        }
+    }
+
+    /// Returns `true` if automatic replay record encoding is currently enabled.
+    #[inline]
+    #[must_use]
+    pub const fn replay_recording(&self) -> bool {
+        self.replay_recording
     }
 
     /// Decodes and replays a canonical binary input record while suppressing all side-effect outputs.
@@ -260,13 +284,55 @@ impl VenueRegistry {
     /// # Errors
     /// Returns [`OrdstateError`] on host/engine contract violations, capacity exhaustion,
     /// or insufficient `out_buf` length.
+    #[inline]
     #[must_use = "ignoring venue apply results and outputs is always a bug"]
     pub fn apply(
         &mut self,
         input: VenueInput,
         out_buf: &mut [Option<VenueOutput>],
     ) -> Result<ApplyResult, OrdstateError> {
-        let res = match input {
+        self.apply_inner(&input, out_buf, self.replay_recording)
+    }
+
+    /// Applies one [`VenueInput`] by reference, avoiding copying the full enum across the
+    /// call boundary. Respects [`Self::replay_recording`].
+    ///
+    /// # Errors
+    /// Returns [`OrdstateError`] on host/engine contract violations, capacity exhaustion,
+    /// or insufficient `out_buf` length.
+    #[inline]
+    #[must_use = "ignoring venue apply results and outputs is always a bug"]
+    pub fn apply_ref(
+        &mut self,
+        input: &VenueInput,
+        out_buf: &mut [Option<VenueOutput>],
+    ) -> Result<ApplyResult, OrdstateError> {
+        self.apply_inner(input, out_buf, self.replay_recording)
+    }
+
+    /// Applies one [`VenueInput`] by reference without encoding a canonical replay record
+    /// into `last_record()`. Clears `last_record()` on success.
+    ///
+    /// # Errors
+    /// Returns [`OrdstateError`] on host/engine contract violations, capacity exhaustion,
+    /// or insufficient `out_buf` length.
+    #[inline]
+    #[must_use = "ignoring venue apply results and outputs is always a bug"]
+    pub fn apply_no_record(
+        &mut self,
+        input: &VenueInput,
+        out_buf: &mut [Option<VenueOutput>],
+    ) -> Result<ApplyResult, OrdstateError> {
+        self.apply_inner(input, out_buf, false)
+    }
+
+    fn apply_inner(
+        &mut self,
+        input: &VenueInput,
+        out_buf: &mut [Option<VenueOutput>],
+        record: bool,
+    ) -> Result<ApplyResult, OrdstateError> {
+        let res = match *input {
             VenueInput::ClientNewOrder {
                 cl_ord_id,
                 report_exec_id,
@@ -463,10 +529,14 @@ impl VenueRegistry {
             } => self.on_venue_purge(key, confirm_discard_history, ts, out_buf),
         };
 
-        if res.is_ok()
-            && let Ok(len) = encode_venue_input(&input, &mut self.last_record_buf)
-        {
-            self.last_record_len = len;
+        if res.is_ok() {
+            if record {
+                if let Ok(len) = encode_venue_input(input, &mut self.last_record_buf) {
+                    self.last_record_len = len;
+                }
+            } else {
+                self.last_record_len = 0;
+            }
         }
 
         #[cfg(feature = "strict-invariants")]
@@ -675,9 +745,11 @@ impl VenueRegistry {
         let key = self.slab.alloc(order)?;
         self.aliases.bind_initial_cl_ord_id(key, cl_ord_id)?;
 
-        let mut staged = StagedOutputs::new();
-        staged.push(VenueOutput::OrderStaged { order_key: key })?;
-        let written = staged.flush_to(out_buf, VenueOutput::arena_bytes)?;
+        let written = StagedOutputs::flush_one(
+            VenueOutput::OrderStaged { order_key: key },
+            out_buf,
+            VenueOutput::arena_bytes,
+        )?;
 
         Ok(ApplyResult {
             key: Some(key),
@@ -1020,8 +1092,7 @@ impl VenueRegistry {
         next.ack = AckState::Acknowledged;
         next.active_venue_order_id = Some(venue_order_id);
 
-        let mut staged = StagedOutputs::new();
-        staged.push(build_exec_report(
+        let report = build_exec_report(
             key,
             &next,
             ExecType::New,
@@ -1033,15 +1104,19 @@ impl VenueRegistry {
             None,
             next.active_cl_ord_id,
             None,
-        )?)?;
-        if let Some(exp) = next.expire_at {
+        )?;
+        let written = if let Some(exp) = next.expire_at {
+            let mut staged = StagedOutputs::new();
+            staged.push(report)?;
             staged.push(VenueOutput::ScheduleTimer {
                 order_key: key,
                 deadline_rev: next.deadline_rev,
                 expire_at: exp,
             })?;
-        }
-        let written = staged.flush_to(out_buf, VenueOutput::arena_bytes)?;
+            staged.flush_to(out_buf, VenueOutput::arena_bytes)?
+        } else {
+            StagedOutputs::flush_one(report, out_buf, VenueOutput::arena_bytes)?
+        };
 
         // Commit.
         self.aliases.bind_venue_order_id(key, venue_order_id)?;
@@ -2424,9 +2499,11 @@ impl VenueRegistry {
             return Err(TransitionError::PurgeUnconfirmed.into());
         }
 
-        let mut staged = StagedOutputs::new();
-        staged.push(VenueOutput::OrderPurged { order_key: key })?;
-        let written = staged.flush_to(out_buf, VenueOutput::arena_bytes)?;
+        let written = StagedOutputs::flush_one(
+            VenueOutput::OrderPurged { order_key: key },
+            out_buf,
+            VenueOutput::arena_bytes,
+        )?;
 
         self.slab.remove(key)?;
         self.aliases.purge_order(key);

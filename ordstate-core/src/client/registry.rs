@@ -46,6 +46,7 @@ pub struct ClientRegistry {
     ledger: LedgerPool,
     last_record_buf: [u8; MAX_RECORD_BYTES],
     last_record_len: usize,
+    replay_recording: bool,
 }
 
 // Compile-time `Send` assertion.
@@ -80,6 +81,7 @@ impl ClientRegistry {
             ),
             last_record_buf: [0u8; MAX_RECORD_BYTES],
             last_record_len: 0,
+            replay_recording: true,
             config,
         })
     }
@@ -99,12 +101,34 @@ impl ClientRegistry {
     }
 
     /// Returns the canonical binary replay record cached by the most recent non-error `apply()`.
+    ///
+    /// Returns an empty slice when replay recording is disabled or after [`Self::apply_no_record`].
     #[inline]
     #[must_use]
     pub fn last_record(&self) -> &[u8] {
         self.last_record_buf
             .get(..self.last_record_len)
             .unwrap_or(&[])
+    }
+
+    /// Enables or disables automatic canonical replay record encoding on [`Self::apply`]
+    /// and [`Self::apply_ref`]. Enabled (`true`) by default.
+    ///
+    /// Disabling replay recording skips per-transition binary encoding on the hot path
+    /// and clears any cached `last_record()`.
+    #[inline]
+    pub fn set_replay_recording(&mut self, enabled: bool) {
+        self.replay_recording = enabled;
+        if !enabled {
+            self.last_record_len = 0;
+        }
+    }
+
+    /// Returns `true` if automatic replay record encoding is currently enabled.
+    #[inline]
+    #[must_use]
+    pub const fn replay_recording(&self) -> bool {
+        self.replay_recording
     }
 
     /// Decodes and replays a canonical binary input record while suppressing all side-effect outputs.
@@ -277,13 +301,55 @@ impl ClientRegistry {
     /// # Errors
     /// Returns [`OrdstateError`] on invalid local commands, stale `OrderKey`,
     /// capacity exhaustion on commands, or insufficient `out_buf` length.
+    #[inline]
     #[must_use = "ignoring client apply results and outputs is always a bug"]
     pub fn apply(
         &mut self,
         input: ClientInput,
         out_buf: &mut [Option<ClientOutput>],
     ) -> Result<ApplyResult, OrdstateError> {
-        let res = match input {
+        self.apply_inner(&input, out_buf, self.replay_recording)
+    }
+
+    /// Applies one [`ClientInput`] by reference, avoiding copying the full enum across the
+    /// call boundary. Respects [`Self::replay_recording`].
+    ///
+    /// # Errors
+    /// Returns [`OrdstateError`] on invalid local commands, stale `OrderKey`,
+    /// capacity exhaustion on commands, or insufficient `out_buf` length.
+    #[inline]
+    #[must_use = "ignoring client apply results and outputs is always a bug"]
+    pub fn apply_ref(
+        &mut self,
+        input: &ClientInput,
+        out_buf: &mut [Option<ClientOutput>],
+    ) -> Result<ApplyResult, OrdstateError> {
+        self.apply_inner(input, out_buf, self.replay_recording)
+    }
+
+    /// Applies one [`ClientInput`] by reference without encoding a canonical replay record
+    /// into `last_record()`. Clears `last_record()` on success.
+    ///
+    /// # Errors
+    /// Returns [`OrdstateError`] on invalid local commands, stale `OrderKey`,
+    /// capacity exhaustion on commands, or insufficient `out_buf` length.
+    #[inline]
+    #[must_use = "ignoring client apply results and outputs is always a bug"]
+    pub fn apply_no_record(
+        &mut self,
+        input: &ClientInput,
+        out_buf: &mut [Option<ClientOutput>],
+    ) -> Result<ApplyResult, OrdstateError> {
+        self.apply_inner(input, out_buf, false)
+    }
+
+    fn apply_inner(
+        &mut self,
+        input: &ClientInput,
+        out_buf: &mut [Option<ClientOutput>],
+        record: bool,
+    ) -> Result<ApplyResult, OrdstateError> {
+        let res = match *input {
             ClientInput::SendNew {
                 cl_ord_id,
                 instrument_id,
@@ -672,10 +738,14 @@ impl ClientRegistry {
             } => self.on_client_purge(key, confirm_discard_history, ts, out_buf),
         };
 
-        if res.is_ok()
-            && let Ok(len) = encode_client_input(&input, &mut self.last_record_buf)
-        {
-            self.last_record_len = len;
+        if res.is_ok() {
+            if record {
+                if let Ok(len) = encode_client_input(input, &mut self.last_record_buf) {
+                    self.last_record_len = len;
+                }
+            } else {
+                self.last_record_len = 0;
+            }
         }
 
         #[cfg(feature = "strict-invariants")]

@@ -101,6 +101,27 @@ impl<T: Copy> StagedOutputs<T> {
     pub fn iter(&self) -> impl Iterator<Item = &T> {
         self.items.iter().take(self.len).flatten()
     }
+
+    /// Writes a single output directly into `dst[0]` without constructing an
+    /// 8-slot stack staging array.
+    ///
+    /// # Errors
+    /// Returns [`StorageError::BufferTooSmall`] if `dst.is_empty()`.
+    #[inline]
+    pub fn flush_one(
+        item: T,
+        dst: &mut [Option<T>],
+        arena_bytes_fn: impl Fn(&T) -> usize,
+    ) -> Result<usize, StorageError> {
+        let Some(slot) = dst.first_mut() else {
+            return Err(StorageError::BufferTooSmall {
+                outputs_required: 1,
+                arena_required: arena_bytes_fn(&item),
+            });
+        };
+        *slot = Some(item);
+        Ok(1)
+    }
 }
 
 #[cfg(test)]

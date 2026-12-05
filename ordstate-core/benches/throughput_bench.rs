@@ -609,10 +609,160 @@ fn bench_hot_read_lookup() -> BenchStats {
     })
 }
 
+fn bench_venue_4apply_no_record() -> BenchStats {
+    let mut reg =
+        VenueRegistry::try_new(RegistryConfig::for_orders(1024, [0x12; 16])).expect("reg");
+    let mut buf = [None; MAX_OUTPUTS_PER_CALL];
+    let inst = InstrumentId::try_new(b"AAPL").expect("inst");
+    let px = Price::try_new(15_000, 2).expect("px");
+    let qty = Qty::try_new(100, 0).expect("qty");
+    let nz_qty = NonZeroQty::try_new(100, 0).expect("nz");
+    let mut seq = 0u64;
+
+    measure("venue_4apply_no_record (apply_no_record)", 4, || {
+        seq += 1;
+        let id_bytes = seq.to_le_bytes();
+        let cl = ClOrdId::try_new(&id_bytes).expect("cl");
+        let eid = ExecId::try_new(&id_bytes).expect("eid");
+        let vid = VenueOrderId::try_new(&id_bytes).expect("vid");
+
+        let new_in = VenueInput::ClientNewOrder {
+            cl_ord_id: cl,
+            report_exec_id: eid,
+            instrument_id: inst,
+            side: Side::Buy,
+            ord_type: OrdType::Limit,
+            tif: TimeInForce::Gtc,
+            exec_inst: ExecInstFlags::NONE,
+            term_price_scale: 2,
+            term_qty_scale: 0,
+            qty,
+            limit_px: Some(px),
+            stop_px: None,
+            display_qty: None,
+            min_qty: None,
+            price_spec: PriceSpec::None,
+            expire_at: None,
+            user_data: UserData(seq),
+            ts: Timestamp(seq),
+        };
+        let key = reg
+            .apply_no_record(&new_in, &mut buf)
+            .expect("new")
+            .key
+            .expect("key");
+
+        let ack_in = VenueInput::EngineAcceptNew {
+            key,
+            exec_id: eid,
+            venue_order_id: vid,
+            ts: Timestamp(seq),
+        };
+        let _ = reg.apply_no_record(&ack_in, &mut buf).expect("ack");
+
+        let fill_in = VenueInput::EngineFill {
+            key,
+            exec_id: eid,
+            last_qty: nz_qty,
+            last_px: px,
+            ts: Timestamp(seq),
+        };
+        let _ = reg.apply_no_record(&fill_in, &mut buf).expect("fill");
+
+        let purge_in = VenueInput::VenuePurge {
+            key,
+            confirm_discard_history: true,
+            ts: Timestamp(seq),
+        };
+        let res = reg.apply_no_record(&purge_in, &mut buf).expect("purge");
+        let _ = black_box(res);
+    })
+}
+
+fn bench_client_4apply_no_record() -> BenchStats {
+    let mut reg =
+        ClientRegistry::try_new(RegistryConfig::for_orders(1024, [0x23; 16])).expect("reg");
+    let mut buf = [None; MAX_OUTPUTS_PER_CALL];
+    let inst = InstrumentId::try_new(b"MSFT").expect("inst");
+    let px = Price::try_new(35_000, 2).expect("px");
+    let nz_qty = NonZeroQty::try_new(100, 0).expect("nz");
+    let mut seq = 0u64;
+
+    measure("client_4apply_no_record (apply_no_record)", 4, || {
+        seq += 1;
+        let id_bytes = seq.to_le_bytes();
+        let cl = ClOrdId::try_new(&id_bytes).expect("cl");
+        let eid = ExecId::try_new(&id_bytes).expect("eid");
+        let vid = VenueOrderId::try_new(&id_bytes).expect("vid");
+
+        let send_in = ClientInput::SendNew {
+            cl_ord_id: cl,
+            instrument_id: inst,
+            side: Side::Buy,
+            ord_type: OrdType::Limit,
+            tif: TimeInForce::Gtc,
+            exec_inst: ExecInstFlags::NONE,
+            term_price_scale: 2,
+            term_qty_scale: 0,
+            qty: nz_qty,
+            limit_px: Some(px),
+            stop_px: None,
+            display_qty: None,
+            min_qty: None,
+            price_spec: PriceSpec::None,
+            expire_at: None,
+            user_data: UserData(seq),
+            ts: Timestamp(seq),
+        };
+        let key = reg
+            .apply_no_record(&send_in, &mut buf)
+            .expect("send")
+            .key
+            .expect("key");
+
+        let ack_in = ClientInput::OnAckNew {
+            target: OrderRef::Key(key),
+            cl_ord_id: Some(cl),
+            venue_order_id: Some(vid),
+            obs_boundary: None,
+            ts: Timestamp(seq),
+        };
+        let _ = reg.apply_no_record(&ack_in, &mut buf).expect("ack");
+
+        let exec_in = ClientInput::OnExecution {
+            target: OrderRef::Key(key),
+            cl_ord_id: Some(cl),
+            venue_order_id: Some(vid),
+            obs_boundary: None,
+            exec_id: eid,
+            last_qty: nz_qty,
+            last_px: px,
+            reported_cum: Some(Qty::try_new(100, 0).expect("q")),
+            reported_leaves: Some(Qty::ZERO),
+            reported_avg_px: Some(px),
+            reported_status: None,
+            alias_segment: None,
+            freshness_proven: false,
+            ts: Timestamp(seq),
+        };
+        let _ = reg.apply_no_record(&exec_in, &mut buf).expect("exec");
+
+        let purge_in = ClientInput::ClientPurge {
+            key,
+            confirm_discard_history: true,
+            ts: Timestamp(seq),
+        };
+        let res = reg.apply_no_record(&purge_in, &mut buf).expect("purge");
+        let _ = black_box(res);
+    })
+}
+
 fn main() {
     let results = [
         bench_venue_4apply_lifecycle(),
+        bench_venue_4apply_no_record(),
         bench_client_4apply_lifecycle(),
+        bench_client_4apply_no_record(),
         bench_venue_replace_churn(),
         bench_venue_10_partial_fills_vwap(),
         bench_replay_v3_replace_cycle(),

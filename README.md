@@ -256,7 +256,7 @@ ordstate-core = { version = "1.0", default-features = false, features = ["client
 
 ## Status
 
-`ordstate` is currently at **`v1.0.0`** (**C ABI `1.0`**, **Replay Schema `v3`**, MSRV **Rust `1.90.0`**). All verification gates—unit/property suites, zero-allocation coverage across all 38 inputs, generated transition tables (701 transitions), synthetic multi-broker profile simulations (tastytrade, IBKR, IG, Hyperliquid; validated via synthetic simulation rather than live broker captures), C11/C++20 ASan+UBSan tests, Miri FFI tests, Go `cgo -race` tests, Java 22 Panama FFM tests, Windows LLP64 layout canaries, MSRV 1.90.0, feature-matrix builds, and fuzz targets—pass.
+`ordstate` is currently at **`v1.1.0`** (**C ABI `1.0`**, **Replay Schema `v3`**, MSRV **Rust `1.90.0`**). All verification gates—unit/property suites, zero-allocation coverage across all 38 inputs, generated transition tables (701 transitions), synthetic multi-broker profile simulations (tastytrade, IBKR, IG, Hyperliquid; validated via synthetic simulation rather than live broker captures), C11/C++20 ASan+UBSan tests, Miri FFI tests, Go `cgo -race` tests, Java 22 Panama FFM tests, Windows LLP64 layout canaries, MSRV 1.90.0, feature-matrix builds, and fuzz targets—pass.
 
 ## Quick Start
 
@@ -471,10 +471,10 @@ Representative single-threaded numbers on Apple Silicon (M5 Max, release profile
 
 | Binding & Workload | Ops / Cycle | p50 / Mean (cycle) | Per-Transition | Sustained Throughput |
 |---|---:|---:|---:|---:|
-| **Rust** `venue_4apply_lifecycle` (`New → Ack → Fill → Purge`) | 4 | 329.4 ns (p50) | **82.4 ns/op** | **11.66 M ops/s** |
-| **Rust** `client_4apply_lifecycle` (`SendNew → Ack → Exec → Purge`) | 4 | 391.9 ns (p50) | **98.0 ns/op** | **9.91 M ops/s** |
-| **Rust** `venue_replace_churn` (`ReqReplace → AcceptReplace`) | 2 | 179.7 ns (p50) | **89.8 ns/op** | **10.86 M ops/s** |
-| **Rust** `venue_lookup_and_view` (4,096 live orders) | 1 | 28.7 ns (p50) | **28.7 ns/op** | **30.37 M ops/s** |
+| **Rust** `venue_4apply_no_record` (`apply_no_record`) | 4 | 253.9 ns (p50) | **63.5 ns/op** | **15.70 M ops/s** |
+| **Rust** `venue_4apply_lifecycle` (`New → Ack → Fill → Purge`) | 4 | 279.9 ns (p50) | **70.0 ns/op** | **13.69 M ops/s** |
+| **Rust** `client_4apply_no_record` (`apply_no_record`) | 4 | 329.4 ns (p50) | **82.4 ns/op** | **11.65 M ops/s** |
+| **Rust** `venue_lookup_and_view` (4,096 live orders) | 1 | 27.3 ns (p50) | **27.3 ns/op** | **33.88 M ops/s** |
 | **C11 FFI** `ffi_venue_4apply` (full C ABI `1.0` + 144 B arena) | 4 | 466.9 ns (mean) | **116.7 ns/op** | **8.57 M ops/s** |
 | **Go (`cgo`)** `BenchmarkVenueLifecycle4Apply` | 4 | 733.3 ns (mean) | **183.3 ns/op** | **5.45 M ops/s** |
 | **Python (`PyO3`)** `python_venue_4apply` | 4 | 4,833.0 ns (p50) | **1,208.2 ns/op** | **0.79 M ops/s** |
