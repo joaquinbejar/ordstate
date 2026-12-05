@@ -465,15 +465,19 @@ An end-to-end Java 22 Panama FFM smoke test is included at [`ordstate-ffi/tests/
 
 ## Performance Analysis
 
-Benchmarks are implemented with Criterion in [`ordstate-core/benches/apply_bench.rs`](ordstate-core/benches/apply_bench.rs) covering three workloads: a 4-apply venue lifecycle cycle, a 4-apply client lifecycle cycle, and `ClOrdId` alias-replace churn.
+Full latency percentiles (`p50`, `p95`, `p99`, `p99.9`), sustained throughput (`ops/sec`), methodology, and reproduction commands across **Rust**, **C11 FFI**, **Go**, and **Python** live in [**`BENCHMARKS.md`**](BENCHMARKS.md).
 
-Representative single-threaded latencies measured on Apple Silicon (release profile, `lto = "thin"`, `codegen-units = 1`, 10,000 samples per workload; absolute numbers are hardware- and workload-dependent):
+Representative single-threaded numbers on Apple Silicon (M5 Max, release profile, `lto = "thin"`, `codegen-units = 1`; absolute numbers are hardware- and workload-dependent):
 
-| Workload | Operations / Cycle | p50 (cycle) | p50 (per `apply`) | p99 (cycle) | p99 (per `apply`) |
-|----------|--------------------|-------------|-------------------|-------------|-------------------|
-| `venue_4apply_cycle` | 4 (`New` → `Accept` → `Fill` → `Cancel`) | 291 ns | ~72 ns | 417 ns | ~104 ns |
-| `client_4apply_cycle` | 4 (`Submit` → `Ack` → `Fill` → `Cancel`) | 333 ns | ~83 ns | 500 ns | ~125 ns |
-| `alias_replace_churn` | 2 (`CancelReplace` → `Replaced`) | 167 ns | ~83 ns | 209 ns | ~104 ns |
+| Binding & Workload | Ops / Cycle | p50 / Mean (cycle) | Per-Transition | Sustained Throughput |
+|---|---:|---:|---:|---:|
+| **Rust** `venue_4apply_lifecycle` (`New → Ack → Fill → Purge`) | 4 | 329.4 ns (p50) | **82.4 ns/op** | **11.66 M ops/s** |
+| **Rust** `client_4apply_lifecycle` (`SendNew → Ack → Exec → Purge`) | 4 | 391.9 ns (p50) | **98.0 ns/op** | **9.91 M ops/s** |
+| **Rust** `venue_replace_churn` (`ReqReplace → AcceptReplace`) | 2 | 179.7 ns (p50) | **89.8 ns/op** | **10.86 M ops/s** |
+| **Rust** `venue_lookup_and_view` (4,096 live orders) | 1 | 28.7 ns (p50) | **28.7 ns/op** | **30.37 M ops/s** |
+| **C11 FFI** `ffi_venue_4apply` (full C ABI `1.0` + 144 B arena) | 4 | 466.9 ns (mean) | **116.7 ns/op** | **8.57 M ops/s** |
+| **Go (`cgo`)** `BenchmarkVenueLifecycle4Apply` | 4 | 733.3 ns (mean) | **183.3 ns/op** | **5.45 M ops/s** |
+| **Python (`PyO3`)** `python_venue_4apply` | 4 | 4,833.0 ns (p50) | **1,208.2 ns/op** | **0.79 M ops/s** |
 
 ### Memory & Allocation Guarantees
 

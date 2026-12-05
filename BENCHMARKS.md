@@ -1,0 +1,81 @@
+# Benchmark Results (`ordstate` v1.0.0)
+
+Single-threaded latency percentiles (`p50`, `p95`, `p99`, `p99.9`) and sustained throughput (`ops/sec`) for `ordstate` across **Rust core (`ordstate-core`)**, **C11 FFI (`ordstate-ffi`)**, **Go (`ordstate-go`)**, and **Python (`ordstate-py`)**.
+
+All measurements below were captured in one session on the same host with zero synthetic skipping.
+
+## System
+
+| Item | Value |
+|---|---|
+| Host | Apple M5 Max, 18 cores, 128 GiB RAM |
+| OS | macOS (`arm64`), no CPU pinning |
+| Rust Toolchain | `rustc 1.100.1 (20ddd0171 2026-11-25)` |
+| Go Toolchain | `go1.27.4 darwin/arm64` |
+| Python Runtime | CPython `3.11.18` (`abi3` release wheel) |
+| Cargo Profile | `--release` (`lto = "thin"`, `codegen-units = 1`), system allocator |
+| Date | 2026-12-05 |
+
+## Methodology
+
+- **Rust core (`ordstate-core/benches/throughput_bench.rs`)**: 5,000 warmup iterations followed by 20,000 batched samples (`32` iterations per `Instant::now()` pair so sub-tick ops stay well above the Apple timer tick of 41.67 ns). Every `apply(...)` performs **0 heap allocations** (independently verified across all 38 inputs by `ordstate-ffi/tests/zero_alloc.rs`).
+- **C11 FFI (`ordstate-ffi/benches/ffi_apply_bench.rs`)**: Criterion release benchmark timing a full 4-call C ABI `1.0` lifecycle (`ClientNewOrder` → `EngineAcceptNew` → `EngineFill` with 144 B `event_terms` arena → `VenuePurge`).
+- **Go (`ordstate-go/bench_test.go`)**: Standard `go test -bench=. -benchmem -benchtime=2s` linking statically against `libordstate.a`.
+- **Python (`ordstate-py/benches/bench_ordstate.py`)**: 2,000 warmup iterations followed by 50,000 timed 4-apply lifecycle cycles (`time.perf_counter_ns()`).
+
+---
+
+## 1. Rust Core (`ordstate-core`)
+
+| Workload | Ops / Iter | p50 (ns) | p95 (ns) | p99 (ns) | p99.9 (ns) | p50 / op (ns) | Throughput |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `venue_4apply_lifecycle` (`New → Ack → Fill → Purge`) | 4 | 329.4 | 449.2 | 522.1 | 1,032.5 | **82.4 ns** | **11.66 M ops/s** |
+| `client_4apply_lifecycle` (`SendNew → Ack → Exec → Purge`) | 4 | 391.9 | 470.1 | 657.6 | 1,152.3 | **98.0 ns** | **9.91 M ops/s** |
+| `venue_replace_churn` (`ReqReplace → AcceptReplace`) | 2 | 179.7 | 200.5 | 235.7 | 322.9 | **89.8 ns** | **10.86 M ops/s** |
+| `venue_10_partial_fills_vwap` (`New + Ack + 10×Fill + Purge`) | 13 | 1,338.5 | 1,466.2 | 1,631.5 | 2,096.4 | **103.0 ns** | **9.75 M ops/s** |
+| `venue_replay_v3_replace_pair` (`2× v3 decode + apply`) | 2 | 298.1 | 316.8 | 367.0 | 545.0 | **149.1 ns** | **6.67 M ops/s** |
+| `venue_lookup_and_view` (`resolve_cl_ord_id + get_order`, 4,096 live orders) | 1 | 28.7 | 48.2 | 99.0 | 144.5 | **28.7 ns** | **30.37 M ops/s** |
+
+---
+
+## 2. Cross-Language Comparison (4-Apply Full Order Lifecycle)
+
+Full order lifecycle (`New → Ack → Fill → Purge`, 4 transitions per cycle):
+
+| Binding | Perspective | Cycle Latency (4 ops) | Per-Transition Latency | Sustained Throughput | Notes |
+|---|---|---:|---:|---:|---|
+| **Rust (`ordstate-core`)** | Venue | **329.4 ns** (p50) | **82.4 ns/op** | **11.66 M ops/s** | 0 heap allocations |
+| **Rust (`ordstate-core`)** | Client | **391.9 ns** (p50) | **98.0 ns/op** | **9.91 M ops/s** | 0 heap allocations |
+| **C11 FFI (`ordstate-ffi`)** | Venue | **466.9 ns** (mean) | **116.7 ns/op** | **8.57 M ops/s** | Full C ABI `1.0` + 144 B `event_terms` arena (~34 ns FFI overhead/call) |
+| **Go (`ordstate-go`, cgo)** | Venue | **733.3 ns** (mean) | **183.3 ns/op** | **5.45 M ops/s** | Reusable CGo scratch buffers (`424 B/op`, `6 allocs/op`) |
+| **Go (`ordstate-go`, cgo)** | Client | **813.0 ns** (mean) | **203.3 ns/op** | **4.92 M ops/s** | Reusable CGo scratch buffers (`600 B/op`, `6 allocs/op`) |
+| **Python (`ordstate-py`, PyO3)** | Venue | **4,833.0 ns** (p50) | **1,208.2 ns/op** | **0.79 M ops/s** | Includes Python `dict`/`list` output construction |
+| **Python (`ordstate-py`, PyO3)** | Client | **4,709.0 ns** (p50) | **1,177.2 ns/op** | **0.79 M ops/s** | Includes Python `dict`/`list` output construction |
+
+### Bottleneck Optimization Note (`ordstate-go`)
+
+Initial profiling of `ordstate-go` showed `2,143 ns/cycle` (`9,423 B/op`, `28 allocs/op`) caused by per-call Go heap escapes for `outBuf`/`arena` and `C.CBytes` (`malloc`/`free`) for every external ID string. Moving `outBuf`, `arena`, and a single 192-byte C-allocated ID scratch block (`3 × 64 B`) into each registry handle reduced allocations by **95.5%** (`9,423 B → 424 B`) and improved throughput **2.92×** (`1.87 M → 5.45 M ops/s`).
+
+---
+
+## Reproducing These Benchmarks
+
+```bash
+# 1. Rust core latency percentiles & throughput
+cargo bench --bench throughput_bench -p ordstate-core
+
+# 2. C11 FFI Criterion benchmark
+cargo bench --bench ffi_apply_bench -p ordstate-ffi
+
+# 3. Go (cgo) benchmark
+cargo build --release -p ordstate-ffi
+ROOT="$(pwd)"
+sed -e "s|@PREFIX@|$ROOT|g" \
+    -e "s|@INCLUDEDIR@|$ROOT/ordstate-ffi/include|g" \
+    -e "s|@LIBDIR@|$ROOT/target/release|g" \
+    ordstate-go/ordstate.pc.in > ordstate-go/ordstate.pc
+(cd ordstate-go && PKG_CONFIG_PATH="$(pwd)" go test -bench=. -benchmem -benchtime=2s)
+
+# 4. Python (PyO3) benchmark
+(cd ordstate-py && uv venv .venv && uv pip install --python .venv/bin/python maturin && .venv/bin/maturin develop --release && .venv/bin/python benches/bench_ordstate.py)
+```
