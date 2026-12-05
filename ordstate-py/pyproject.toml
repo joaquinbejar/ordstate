@@ -1,0 +1,35 @@
+[build-system]
+requires = ["maturin>=1.7,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "ordstate"
+version = "1.0.0"
+description = "Deterministic, fixed-point order state machine for Python (backed by ordstate-core)"
+readme = "README.md"
+license = { text = "MIT" }
+authors = [{ name = "Joaquin Bejar" }]
+requires-python = ">=3.9"
+keywords = ["trading", "fix", "order", "state-machine", "oms", "finance"]
+classifiers = [
+    "Development Status :: 5 - Production/Stable",
+    "Intended Audience :: Financial and Insurance Industry",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Rust",
+    "Programming Language :: Python :: Implementation :: CPython",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Office/Business :: Financial :: Investment",
+]
+
+[project.urls]
+Repository = "https://github.com/joaquinbejar/ordstate"
+
+[tool.maturin]
+python-source = "python"
+module-name = "ordstate._ordstate"
+features = ["pyo3/extension-module"]
