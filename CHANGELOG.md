@@ -2,6 +2,13 @@
 
 All notable changes to `ordstate` are documented in this file.
 
+## [1.0.0] - 2026-12-05
+
+First stable release of `ordstate-core` and `ordstate-ffi`, freezing the Rust `1.x` API, **C ABI `1.0`**, and **Replay Schema `v3`** (MSRV **Rust `1.90.0`**).
+
+- Validated by a 5-target libFuzzer campaign (98.8M+ executions across `fuzz_venue_apply`, `fuzz_client_apply`, `fuzz_ffi_venue`, `fuzz_ffi_client`, and `fuzz_replay_codec`, 0 crashes), 20k/200k-case property suites, exhaustive BFS, Miri, C11/C++20 ASan+UBSan, Go `cgo -race`, Java 22 Panama FFM, Windows LLP64 canaries, and multi-broker synthetic profile simulations.
+- Includes all changes from `1.0.0-rc.1` below.
+
 ## [1.0.0-rc.1] - 2026-12-04
 
 Release candidate for the stable `1.0` Rust API and **C ABI `1.0`**.

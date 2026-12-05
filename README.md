@@ -247,12 +247,12 @@ You can build a minimal single-perspective core by disabling default features:
 
 ```toml
 [dependencies]
-ordstate-core = { version = "0.2", default-features = false, features = ["client"] }
+ordstate-core = { version = "1.0", default-features = false, features = ["client"] }
 ```
 
 ## Status
 
-`ordstate` is currently at **`v1.0.0-rc.1`** (**C ABI `1.0`**, **Replay Schema `v3`**, MSRV **Rust `1.90.0`**). All verification gates—unit/property suites, zero-allocation coverage across all 38 inputs, generated transition tables (701 transitions), synthetic multi-broker profile simulations (tastytrade, IBKR, IG, Hyperliquid; validated via synthetic simulation rather than live broker captures), C11/C++20 ASan+UBSan tests, Miri FFI tests, Go `cgo -race` tests, Java 22 Panama FFM tests, Windows LLP64 layout canaries, MSRV 1.90.0, feature-matrix builds, and fuzz targets—pass.
+`ordstate` is currently at **`v1.0.0`** (**C ABI `1.0`**, **Replay Schema `v3`**, MSRV **Rust `1.90.0`**). All verification gates—unit/property suites, zero-allocation coverage across all 38 inputs, generated transition tables (701 transitions), synthetic multi-broker profile simulations (tastytrade, IBKR, IG, Hyperliquid; validated via synthetic simulation rather than live broker captures), C11/C++20 ASan+UBSan tests, Miri FFI tests, Go `cgo -race` tests, Java 22 Panama FFM tests, Windows LLP64 layout canaries, MSRV 1.90.0, feature-matrix builds, and fuzz targets—pass.
 
 ## Quick Start
 
@@ -262,7 +262,7 @@ Add `ordstate-core` to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-ordstate-core = "0.2"
+ordstate-core = "1.0"
 ```
 
 #### Venue Perspective (`VenueRegistry`)
