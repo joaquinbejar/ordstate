@@ -1,0 +1,969 @@
+// Package ordstate provides idiomatic Go bindings for the ordstate C ABI 1.0
+// deterministic fixed-point order state machine.
+package ordstate
+
+/*
+#cgo pkg-config: ordstate
+#include <stdlib.h>
+#include "ordstate.h"
+*/
+import "C"
+
+import (
+	"errors"
+	"fmt"
+	"unsafe"
+)
+
+// Sentinel errors returned by ordstate registries.
+var (
+	ErrABIMismatch = errors.New("ordstate: incompatible C ABI major version")
+	ErrClosed      = errors.New("ordstate: registry handle is closed")
+)
+
+// StatusError represents a non-OK status code returned by libordstate.
+type StatusError struct {
+	Op     string
+	Status uint32
+}
+
+func (e *StatusError) Error() string {
+	return fmt.Sprintf("ordstate: %s failed with status=%d", e.Op, e.Status)
+}
+
+func checkStatus(op string, st C.ordstate_status_t) error {
+	if st == C.ORDSTATE_STATUS_OK {
+		return nil
+	}
+	return &StatusError{Op: op, Status: uint32(st)}
+}
+
+// ABIVersion returns the (major, minor) version of the linked libordstate shared/static library.
+func ABIVersion() (major, minor uint32) {
+	return uint32(C.ordstate_abi_version_major()), uint32(C.ordstate_abi_version_minor())
+}
+
+// ABICapabilities returns the 64-bit capability bitmask advertised by libordstate.
+func ABICapabilities() uint64 {
+	return uint64(C.ordstate_abi_capabilities())
+}
+
+func checkABIVersion() error {
+	major, _ := ABIVersion()
+	if major != 1 {
+		return fmt.Errorf("%w: expected major 1, got %d", ErrABIMismatch, major)
+	}
+	return nil
+}
+
+// Side is the order side (FIX tag 54).
+type Side uint8
+
+const (
+	SideBuy  Side = 0
+	SideSell Side = 1
+)
+
+// OrdType is the order type (FIX tag 40).
+type OrdType uint8
+
+const (
+	OrdTypeMarket            OrdType = 0
+	OrdTypeLimit             OrdType = 1
+	OrdTypeStop              OrdType = 2
+	OrdTypeStopLimit         OrdType = 3
+	OrdTypeTrailingStop      OrdType = 4
+	OrdTypeTrailingStopLimit OrdType = 5
+	OrdTypePegged            OrdType = 6
+)
+
+// TimeInForce is the order time-in-force (FIX tag 59).
+type TimeInForce uint8
+
+const (
+	TIFDay        TimeInForce = 0
+	TIFGtc        TimeInForce = 1
+	TIFGtd        TimeInForce = 2
+	TIFIoc        TimeInForce = 3
+	TIFFok        TimeInForce = 4
+	TIFAtTheOpen  TimeInForce = 5
+	TIFAtTheClose TimeInForce = 6
+)
+
+// OrdStatus is the projected 9-value FIX tag 39 status.
+type OrdStatus uint8
+
+const (
+	OrdStatusPendingNew      OrdStatus = 0
+	OrdStatusNew             OrdStatus = 1
+	OrdStatusPartiallyFilled OrdStatus = 2
+	OrdStatusFilled          OrdStatus = 3
+	OrdStatusPendingCancel   OrdStatus = 4
+	OrdStatusCanceled        OrdStatus = 5
+	OrdStatusPendingReplace  OrdStatus = 6
+	OrdStatusRejected        OrdStatus = 7
+	OrdStatusExpired         OrdStatus = 8
+)
+
+// Price is a signed fixed-point price (Mantissa * 10^-Scale, Scale <= 12).
+type Price struct {
+	Mantissa int64
+	Scale    uint8
+}
+
+// Qty is a non-negative fixed-point quantity (Mantissa * 10^-Scale, Scale <= 12).
+type Qty struct {
+	Mantissa int64
+	Scale    uint8
+}
+
+// Config configures a VenueRegistry or ClientRegistry.
+type Config struct {
+	MaxOrders                uint32
+	MaxAliases               uint32
+	MaxAliasesPerOrder       uint32
+	MaxLedgerEntries         uint32
+	MaxExecsPerOrder         uint32
+	MaxSeenReports           uint32
+	AllowVenueLedgerEviction bool
+	EmitPendingCancelReport  bool
+	HashSeed                 [16]byte
+}
+
+// DefaultConfig returns a valid configuration sized for maxOrders concurrent orders.
+func DefaultConfig(maxOrders uint32) Config {
+	aliases := maxOrders * 4
+	ledger := maxOrders * 4
+	return Config{
+		MaxOrders:          maxOrders,
+		MaxAliases:         aliases,
+		MaxAliasesPerOrder: 4,
+		MaxLedgerEntries:   ledger,
+		MaxExecsPerOrder:   16,
+		MaxSeenReports:     ledger,
+	}
+}
+
+func (c Config) toC() C.ordstate_config_t {
+	var out C.ordstate_config_t
+	out.struct_size = C.uint32_t(unsafe.Sizeof(out))
+	out.max_orders = C.uint32_t(c.MaxOrders)
+	out.max_aliases = C.uint32_t(c.MaxAliases)
+	out.max_aliases_per_order = C.uint32_t(c.MaxAliasesPerOrder)
+	out.max_ledger_entries = C.uint32_t(c.MaxLedgerEntries)
+	out.max_execs_per_order = C.uint32_t(c.MaxExecsPerOrder)
+	out.max_seen_reports = C.uint32_t(c.MaxSeenReports)
+	if c.AllowVenueLedgerEviction {
+		out.allow_venue_ledger_eviction = 1
+	}
+	if c.EmitPendingCancelReport {
+		out.emit_pending_cancel_report = 1
+	}
+	for i := 0; i < 16; i++ {
+		out.hash_seed[i] = C.uint8_t(c.HashSeed[i])
+	}
+	return out
+}
+
+// ApplyOutcome summarizes the result of a transition call.
+type ApplyOutcome struct {
+	Kind           uint8
+	Reason         uint8
+	OutputsWritten uint32
+	OrderKey       uint64
+}
+
+func outcomeFromC(o C.ordstate_outcome_t) ApplyOutcome {
+	return ApplyOutcome{
+		Kind:           uint8(o.kind),
+		Reason:         uint8(o.reason),
+		OutputsWritten: uint32(o.outputs_written),
+		OrderKey:       uint64(o.order_key),
+	}
+}
+
+// OrderView is a read-only snapshot of an order's state.
+type OrderView struct {
+	OrdStatus    OrdStatus
+	Side         Side
+	OrdType      OrdType
+	TIF          TimeInForce
+	IsTriggered  bool
+	OrderQty     Qty
+	LimitPx      *Price
+	StopPx       *Price
+	CumExecuted  Qty
+	CumAccounted Qty
+	CumReported  Qty
+	LeavesQty    Qty
+	AvgPx        *Price
+	UserData     uint64
+}
+
+func viewFromC(v C.ordstate_order_view_t) OrderView {
+	ov := OrderView{
+		OrdStatus:    OrdStatus(v.ord_status),
+		Side:         Side(v.side),
+		OrdType:      OrdType(v.ord_type),
+		TIF:          TimeInForce(v.tif),
+		IsTriggered:  v.is_triggered != 0,
+		OrderQty:     Qty{Mantissa: int64(v.order_qty.mantissa), Scale: uint8(v.order_qty.scale)},
+		CumExecuted:  Qty{Mantissa: int64(v.cum_executed.mantissa), Scale: uint8(v.cum_executed.scale)},
+		CumAccounted: Qty{Mantissa: int64(v.cum_accounted.mantissa), Scale: uint8(v.cum_accounted.scale)},
+		CumReported:  Qty{Mantissa: int64(v.cum_reported.mantissa), Scale: uint8(v.cum_reported.scale)},
+		LeavesQty:    Qty{Mantissa: int64(v.leaves_qty.mantissa), Scale: uint8(v.leaves_qty.scale)},
+		UserData:     uint64(v.user_data),
+	}
+	if v.limit_px.is_some != 0 {
+		ov.LimitPx = &Price{Mantissa: int64(v.limit_px.mantissa), Scale: uint8(v.limit_px.scale)}
+	}
+	if v.stop_px.is_some != 0 {
+		ov.StopPx = &Price{Mantissa: int64(v.stop_px.mantissa), Scale: uint8(v.stop_px.scale)}
+	}
+	if v.avg_px.is_some != 0 {
+		ov.AvgPx = &Price{Mantissa: int64(v.avg_px.mantissa), Scale: uint8(v.avg_px.scale)}
+	}
+	return ov
+}
+
+func cBytes(s string) (C.ordstate_bytes_t, func()) {
+	if len(s) == 0 {
+		return C.ordstate_bytes_t{}, func() {}
+	}
+	cs := C.CBytes([]byte(s))
+	return C.ordstate_bytes_t{
+		ptr: (*C.uint8_t)(cs),
+		len: C.uintptr_t(len(s)),
+	}, func() { C.free(cs) }
+}
+
+// VenueNewOrder describes a ClientNewOrder input for VenueRegistry.
+type VenueNewOrder struct {
+	ClOrdID        string
+	ReportExecID   string
+	InstrumentID   string
+	Side           Side
+	OrdType        OrdType
+	TIF            TimeInForce
+	ExecInst       uint32
+	TermPriceScale uint8
+	TermQtyScale   uint8
+	Qty            Qty
+	LimitPx        *Price
+	StopPx         *Price
+	ExpireAt       uint64
+	UserData       uint64
+	TS             uint64
+}
+
+// VenueRegistry wraps an authoritative libordstate venue handle.
+// Call Close when finished to release native memory.
+type VenueRegistry struct {
+	handle *C.ordstate_venue_t
+}
+
+// NewVenueRegistry creates a new VenueRegistry after verifying C ABI 1.x compatibility.
+func NewVenueRegistry(cfg Config) (*VenueRegistry, error) {
+	if err := checkABIVersion(); err != nil {
+		return nil, err
+	}
+	ccfg := cfg.toC()
+	var diag C.ordstate_diag_t
+	diag.struct_size = C.uint32_t(unsafe.Sizeof(diag))
+	var handle *C.ordstate_venue_t
+	if err := checkStatus("ordstate_venue_create", C.ordstate_venue_create(&ccfg, &handle, &diag)); err != nil {
+		return nil, err
+	}
+	return &VenueRegistry{handle: handle}, nil
+}
+
+// Close frees the underlying native handle. Calling Close more than once is a no-op.
+func (r *VenueRegistry) Close() error {
+	if r.handle != nil {
+		C.ordstate_venue_free(r.handle)
+		r.handle = nil
+	}
+	return nil
+}
+
+// ConfigDigest returns the canonical 32-byte SHA-256 config digest.
+func (r *VenueRegistry) ConfigDigest() ([32]byte, error) {
+	var out [32]byte
+	if r.handle == nil {
+		return out, ErrClosed
+	}
+	var cdig [32]C.uint8_t
+	var diag C.ordstate_diag_t
+	diag.struct_size = C.uint32_t(unsafe.Sizeof(diag))
+	if err := checkStatus("ordstate_venue_config_digest", C.ordstate_venue_config_digest(r.handle, &cdig, &diag)); err != nil {
+		return out, err
+	}
+	for i := 0; i < 32; i++ {
+		out[i] = byte(cdig[i])
+	}
+	return out, nil
+}
+
+// LastRecord returns a copy of the canonical binary replay record cached by the last non-error apply.
+func (r *VenueRegistry) LastRecord() ([]byte, error) {
+	if r.handle == nil {
+		return nil, ErrClosed
+	}
+	var buf [2048]C.uint8_t
+	var written C.uintptr_t
+	var diag C.ordstate_diag_t
+	diag.struct_size = C.uint32_t(unsafe.Sizeof(diag))
+	if err := checkStatus("ordstate_venue_last_record", C.ordstate_venue_last_record(r.handle, &buf[0], C.uintptr_t(len(buf)), &written, &diag)); err != nil {
+		return nil, err
+	}
+	out := make([]byte, int(written))
+	for i := 0; i < int(written); i++ {
+		out[i] = byte(buf[i])
+	}
+	return out, nil
+}
+
+// ReplayRecord replays a canonical binary venue record while suppressing side effects.
+func (r *VenueRegistry) ReplayRecord(record []byte) (ApplyOutcome, error) {
+	if r.handle == nil {
+		return ApplyOutcome{}, ErrClosed
+	}
+	if len(record) == 0 {
+		return ApplyOutcome{}, &StatusError{Op: "ordstate_venue_replay_record", Status: uint32(C.ORDSTATE_STATUS_VALIDATION_FAILED)}
+	}
+	cs := C.CBytes(record)
+	defer C.free(cs)
+
+	var outBuf [C.ORDSTATE_MAX_OUTPUTS_PER_CALL]C.ordstate_output_t
+	var arena [C.ORDSTATE_MAX_ARENA_BYTES_PER_CALL]C.uint8_t
+	var outcome C.ordstate_outcome_t
+	outcome.struct_size = C.uint32_t(unsafe.Sizeof(outcome))
+	var diag C.ordstate_diag_t
+	diag.struct_size = C.uint32_t(unsafe.Sizeof(diag))
+
+	st := C.ordstate_venue_replay_record(
+		r.handle,
+		(*C.uint8_t)(cs),
+		C.uintptr_t(len(record)),
+		&outBuf[0],
+		C.uintptr_t(len(outBuf)),
+		C.uintptr_t(unsafe.Sizeof(outBuf[0])),
+		&arena[0],
+		C.uintptr_t(len(arena)),
+		&outcome,
+		&diag,
+	)
+	if err := checkStatus("ordstate_venue_replay_record", st); err != nil {
+		return ApplyOutcome{}, err
+	}
+	return outcomeFromC(outcome), nil
+}
+
+// GetOrder returns a read-only view of the live order identified by orderKey.
+func (r *VenueRegistry) GetOrder(orderKey uint64) (OrderView, error) {
+	if r.handle == nil {
+		return OrderView{}, ErrClosed
+	}
+	var view C.ordstate_order_view_t
+	view.struct_size = C.uint32_t(unsafe.Sizeof(view))
+	var diag C.ordstate_diag_t
+	diag.struct_size = C.uint32_t(unsafe.Sizeof(diag))
+	if err := checkStatus("ordstate_venue_get_order", C.ordstate_venue_get_order(r.handle, C.uint64_t(orderKey), &view, &diag)); err != nil {
+		return OrderView{}, err
+	}
+	return viewFromC(view), nil
+}
+
+// ClientNewOrder submits a new client order to the venue registry.
+func (r *VenueRegistry) ClientNewOrder(req VenueNewOrder) (ApplyOutcome, error) {
+	if r.handle == nil {
+		return ApplyOutcome{}, ErrClosed
+	}
+	cl, freeCl := cBytes(req.ClOrdID)
+	defer freeCl()
+	rep, freeRep := cBytes(req.ReportExecID)
+	defer freeRep()
+	inst, freeInst := cBytes(req.InstrumentID)
+	defer freeInst()
+
+	var creq C.ordstate_venue_client_new_t
+	creq.struct_size = C.uint32_t(unsafe.Sizeof(creq))
+	creq.cl_ord_id = cl
+	creq.report_exec_id = rep
+	creq.instrument_id = inst
+	creq.side = C.uint8_t(req.Side)
+	creq.ord_type = C.uint8_t(req.OrdType)
+	creq.tif = C.uint8_t(req.TIF)
+	creq.exec_inst = C.uint32_t(req.ExecInst)
+	creq.term_price_scale = C.uint8_t(req.TermPriceScale)
+	creq.term_qty_scale = C.uint8_t(req.TermQtyScale)
+	creq.qty.mantissa = C.int64_t(req.Qty.Mantissa)
+	creq.qty.scale = C.uint8_t(req.Qty.Scale)
+	if req.LimitPx != nil {
+		creq.limit_px.mantissa = C.int64_t(req.LimitPx.Mantissa)
+		creq.limit_px.scale = C.uint8_t(req.LimitPx.Scale)
+		creq.limit_px.is_some = 1
+	}
+	if req.StopPx != nil {
+		creq.stop_px.mantissa = C.int64_t(req.StopPx.Mantissa)
+		creq.stop_px.scale = C.uint8_t(req.StopPx.Scale)
+		creq.stop_px.is_some = 1
+	}
+	creq.expire_at = C.uint64_t(req.ExpireAt)
+	creq.user_data = C.uint64_t(req.UserData)
+	creq.ts = C.uint64_t(req.TS)
+
+	var outBuf [C.ORDSTATE_MAX_OUTPUTS_PER_CALL]C.ordstate_output_t
+	var arena [C.ORDSTATE_MAX_ARENA_BYTES_PER_CALL]C.uint8_t
+	var outcome C.ordstate_outcome_t
+	outcome.struct_size = C.uint32_t(unsafe.Sizeof(outcome))
+	var diag C.ordstate_diag_t
+	diag.struct_size = C.uint32_t(unsafe.Sizeof(diag))
+
+	st := C.ordstate_venue_on_client_new(
+		r.handle, &creq, &outBuf[0], C.uintptr_t(len(outBuf)),
+		C.uintptr_t(unsafe.Sizeof(outBuf[0])), &arena[0], C.uintptr_t(len(arena)),
+		&outcome, &diag,
+	)
+	if err := checkStatus("ordstate_venue_on_client_new", st); err != nil {
+		return ApplyOutcome{}, err
+	}
+	return outcomeFromC(outcome), nil
+}
+
+// EngineAcceptNew acknowledges a staged new order.
+func (r *VenueRegistry) EngineAcceptNew(orderKey uint64, execID, venueOrderID string, ts uint64) (ApplyOutcome, error) {
+	if r.handle == nil {
+		return ApplyOutcome{}, ErrClosed
+	}
+	eid, freeEid := cBytes(execID)
+	defer freeEid()
+	vid, freeVid := cBytes(venueOrderID)
+	defer freeVid()
+
+	var creq C.ordstate_venue_accept_new_t
+	creq.struct_size = C.uint32_t(unsafe.Sizeof(creq))
+	creq.key = C.uint64_t(orderKey)
+	creq.exec_id = eid
+	creq.venue_order_id = vid
+	creq.ts = C.uint64_t(ts)
+
+	var outBuf [C.ORDSTATE_MAX_OUTPUTS_PER_CALL]C.ordstate_output_t
+	var arena [C.ORDSTATE_MAX_ARENA_BYTES_PER_CALL]C.uint8_t
+	var outcome C.ordstate_outcome_t
+	outcome.struct_size = C.uint32_t(unsafe.Sizeof(outcome))
+	var diag C.ordstate_diag_t
+	diag.struct_size = C.uint32_t(unsafe.Sizeof(diag))
+
+	st := C.ordstate_venue_on_engine_accept_new(
+		r.handle, &creq, &outBuf[0], C.uintptr_t(len(outBuf)),
+		C.uintptr_t(unsafe.Sizeof(outBuf[0])), &arena[0], C.uintptr_t(len(arena)),
+		&outcome, &diag,
+	)
+	if err := checkStatus("ordstate_venue_on_engine_accept_new", st); err != nil {
+		return ApplyOutcome{}, err
+	}
+	return outcomeFromC(outcome), nil
+}
+
+// EngineFill records an authoritative execution fill print.
+func (r *VenueRegistry) EngineFill(orderKey uint64, execID string, lastQty Qty, lastPx Price, ts uint64) (ApplyOutcome, error) {
+	if r.handle == nil {
+		return ApplyOutcome{}, ErrClosed
+	}
+	eid, freeEid := cBytes(execID)
+	defer freeEid()
+
+	var creq C.ordstate_venue_fill_t
+	creq.struct_size = C.uint32_t(unsafe.Sizeof(creq))
+	creq.key = C.uint64_t(orderKey)
+	creq.exec_id = eid
+	creq.last_qty.mantissa = C.int64_t(lastQty.Mantissa)
+	creq.last_qty.scale = C.uint8_t(lastQty.Scale)
+	creq.last_px.mantissa = C.int64_t(lastPx.Mantissa)
+	creq.last_px.scale = C.uint8_t(lastPx.Scale)
+	creq.ts = C.uint64_t(ts)
+
+	var outBuf [C.ORDSTATE_MAX_OUTPUTS_PER_CALL]C.ordstate_output_t
+	var arena [C.ORDSTATE_MAX_ARENA_BYTES_PER_CALL]C.uint8_t
+	var outcome C.ordstate_outcome_t
+	outcome.struct_size = C.uint32_t(unsafe.Sizeof(outcome))
+	var diag C.ordstate_diag_t
+	diag.struct_size = C.uint32_t(unsafe.Sizeof(diag))
+
+	st := C.ordstate_venue_on_engine_fill(
+		r.handle, &creq, &outBuf[0], C.uintptr_t(len(outBuf)),
+		C.uintptr_t(unsafe.Sizeof(outBuf[0])), &arena[0], C.uintptr_t(len(arena)),
+		&outcome, &diag,
+	)
+	if err := checkStatus("ordstate_venue_on_engine_fill", st); err != nil {
+		return ApplyOutcome{}, err
+	}
+	return outcomeFromC(outcome), nil
+}
+
+// ClientCancelRequest stages a client cancel request.
+func (r *VenueRegistry) ClientCancelRequest(clOrdID, origClOrdID, reportExecID string, ts uint64) (ApplyOutcome, error) {
+	if r.handle == nil {
+		return ApplyOutcome{}, ErrClosed
+	}
+	cl, freeCl := cBytes(clOrdID)
+	defer freeCl()
+	orig, freeOrig := cBytes(origClOrdID)
+	defer freeOrig()
+	rep, freeRep := cBytes(reportExecID)
+	defer freeRep()
+
+	var creq C.ordstate_venue_client_cancel_t
+	creq.struct_size = C.uint32_t(unsafe.Sizeof(creq))
+	creq.cl_ord_id = cl
+	creq.orig_cl_ord_id = orig
+	creq.report_exec_id = rep
+	creq.ts = C.uint64_t(ts)
+
+	var outBuf [C.ORDSTATE_MAX_OUTPUTS_PER_CALL]C.ordstate_output_t
+	var arena [C.ORDSTATE_MAX_ARENA_BYTES_PER_CALL]C.uint8_t
+	var outcome C.ordstate_outcome_t
+	outcome.struct_size = C.uint32_t(unsafe.Sizeof(outcome))
+	var diag C.ordstate_diag_t
+	diag.struct_size = C.uint32_t(unsafe.Sizeof(diag))
+
+	st := C.ordstate_venue_on_client_cancel(
+		r.handle, &creq, &outBuf[0], C.uintptr_t(len(outBuf)),
+		C.uintptr_t(unsafe.Sizeof(outBuf[0])), &arena[0], C.uintptr_t(len(arena)),
+		&outcome, &diag,
+	)
+	if err := checkStatus("ordstate_venue_on_client_cancel", st); err != nil {
+		return ApplyOutcome{}, err
+	}
+	return outcomeFromC(outcome), nil
+}
+
+// EngineAcceptCancel accepts a pending cancel (or unsolicited cancel when reqClOrdID == "").
+func (r *VenueRegistry) EngineAcceptCancel(orderKey uint64, execID, reqClOrdID string, ts uint64) (ApplyOutcome, error) {
+	if r.handle == nil {
+		return ApplyOutcome{}, ErrClosed
+	}
+	eid, freeEid := cBytes(execID)
+	defer freeEid()
+	req, freeReq := cBytes(reqClOrdID)
+	defer freeReq()
+
+	var creq C.ordstate_venue_accept_cancel_t
+	creq.struct_size = C.uint32_t(unsafe.Sizeof(creq))
+	creq.key = C.uint64_t(orderKey)
+	creq.exec_id = eid
+	creq.req_cl_ord_id = req
+	creq.ts = C.uint64_t(ts)
+
+	var outBuf [C.ORDSTATE_MAX_OUTPUTS_PER_CALL]C.ordstate_output_t
+	var arena [C.ORDSTATE_MAX_ARENA_BYTES_PER_CALL]C.uint8_t
+	var outcome C.ordstate_outcome_t
+	outcome.struct_size = C.uint32_t(unsafe.Sizeof(outcome))
+	var diag C.ordstate_diag_t
+	diag.struct_size = C.uint32_t(unsafe.Sizeof(diag))
+
+	st := C.ordstate_venue_on_engine_accept_cancel(
+		r.handle, &creq, &outBuf[0], C.uintptr_t(len(outBuf)),
+		C.uintptr_t(unsafe.Sizeof(outBuf[0])), &arena[0], C.uintptr_t(len(arena)),
+		&outcome, &diag,
+	)
+	if err := checkStatus("ordstate_venue_on_engine_accept_cancel", st); err != nil {
+		return ApplyOutcome{}, err
+	}
+	return outcomeFromC(outcome), nil
+}
+
+// PurgeOrder purges a terminal order and releases its slot and history.
+func (r *VenueRegistry) PurgeOrder(orderKey, ts uint64) (ApplyOutcome, error) {
+	if r.handle == nil {
+		return ApplyOutcome{}, ErrClosed
+	}
+	var creq C.ordstate_purge_t
+	creq.struct_size = C.uint32_t(unsafe.Sizeof(creq))
+	creq.key = C.uint64_t(orderKey)
+	creq.confirm_discard_history = 1
+	creq.ts = C.uint64_t(ts)
+
+	var outBuf [C.ORDSTATE_MAX_OUTPUTS_PER_CALL]C.ordstate_output_t
+	var arena [C.ORDSTATE_MAX_ARENA_BYTES_PER_CALL]C.uint8_t
+	var outcome C.ordstate_outcome_t
+	outcome.struct_size = C.uint32_t(unsafe.Sizeof(outcome))
+	var diag C.ordstate_diag_t
+	diag.struct_size = C.uint32_t(unsafe.Sizeof(diag))
+
+	st := C.ordstate_venue_purge(
+		r.handle, &creq, &outBuf[0], C.uintptr_t(len(outBuf)),
+		C.uintptr_t(unsafe.Sizeof(outBuf[0])), &arena[0], C.uintptr_t(len(arena)),
+		&outcome, &diag,
+	)
+	if err := checkStatus("ordstate_venue_purge", st); err != nil {
+		return ApplyOutcome{}, err
+	}
+	return outcomeFromC(outcome), nil
+}
+
+// ClientNewOrder describes a SendNew input for ClientRegistry.
+type ClientNewOrder struct {
+	ClOrdID        string
+	InstrumentID   string
+	Side           Side
+	OrdType        OrdType
+	TIF            TimeInForce
+	ExecInst       uint32
+	TermPriceScale uint8
+	TermQtyScale   uint8
+	Qty            Qty
+	LimitPx        *Price
+	StopPx         *Price
+	ExpireAt       uint64
+	UserData       uint64
+	TS             uint64
+}
+
+// ClientRegistry wraps a convergent libordstate client handle.
+// Call Close when finished to release native memory.
+type ClientRegistry struct {
+	handle *C.ordstate_client_t
+}
+
+// NewClientRegistry creates a new ClientRegistry after verifying C ABI 1.x compatibility.
+func NewClientRegistry(cfg Config) (*ClientRegistry, error) {
+	if err := checkABIVersion(); err != nil {
+		return nil, err
+	}
+	ccfg := cfg.toC()
+	var diag C.ordstate_diag_t
+	diag.struct_size = C.uint32_t(unsafe.Sizeof(diag))
+	var handle *C.ordstate_client_t
+	if err := checkStatus("ordstate_client_create", C.ordstate_client_create(&ccfg, &handle, &diag)); err != nil {
+		return nil, err
+	}
+	return &ClientRegistry{handle: handle}, nil
+}
+
+// Close frees the underlying native handle. Calling Close more than once is a no-op.
+func (r *ClientRegistry) Close() error {
+	if r.handle != nil {
+		C.ordstate_client_free(r.handle)
+		r.handle = nil
+	}
+	return nil
+}
+
+// ConfigDigest returns the canonical 32-byte SHA-256 config digest.
+func (r *ClientRegistry) ConfigDigest() ([32]byte, error) {
+	var out [32]byte
+	if r.handle == nil {
+		return out, ErrClosed
+	}
+	var cdig [32]C.uint8_t
+	var diag C.ordstate_diag_t
+	diag.struct_size = C.uint32_t(unsafe.Sizeof(diag))
+	if err := checkStatus("ordstate_client_config_digest", C.ordstate_client_config_digest(r.handle, &cdig, &diag)); err != nil {
+		return out, err
+	}
+	for i := 0; i < 32; i++ {
+		out[i] = byte(cdig[i])
+	}
+	return out, nil
+}
+
+// LastRecord returns a copy of the canonical binary replay record cached by the last non-error apply.
+func (r *ClientRegistry) LastRecord() ([]byte, error) {
+	if r.handle == nil {
+		return nil, ErrClosed
+	}
+	var buf [2048]C.uint8_t
+	var written C.uintptr_t
+	var diag C.ordstate_diag_t
+	diag.struct_size = C.uint32_t(unsafe.Sizeof(diag))
+	if err := checkStatus("ordstate_client_last_record", C.ordstate_client_last_record(r.handle, &buf[0], C.uintptr_t(len(buf)), &written, &diag)); err != nil {
+		return nil, err
+	}
+	out := make([]byte, int(written))
+	for i := 0; i < int(written); i++ {
+		out[i] = byte(buf[i])
+	}
+	return out, nil
+}
+
+// ReplayRecord replays a canonical binary client record while suppressing side effects.
+func (r *ClientRegistry) ReplayRecord(record []byte) (ApplyOutcome, error) {
+	if r.handle == nil {
+		return ApplyOutcome{}, ErrClosed
+	}
+	if len(record) == 0 {
+		return ApplyOutcome{}, &StatusError{Op: "ordstate_client_replay_record", Status: uint32(C.ORDSTATE_STATUS_VALIDATION_FAILED)}
+	}
+	cs := C.CBytes(record)
+	defer C.free(cs)
+
+	var outBuf [C.ORDSTATE_MAX_OUTPUTS_PER_CALL]C.ordstate_output_t
+	var arena [C.ORDSTATE_MAX_ARENA_BYTES_PER_CALL]C.uint8_t
+	var outcome C.ordstate_outcome_t
+	outcome.struct_size = C.uint32_t(unsafe.Sizeof(outcome))
+	var diag C.ordstate_diag_t
+	diag.struct_size = C.uint32_t(unsafe.Sizeof(diag))
+
+	st := C.ordstate_client_replay_record(
+		r.handle,
+		(*C.uint8_t)(cs),
+		C.uintptr_t(len(record)),
+		&outBuf[0],
+		C.uintptr_t(len(outBuf)),
+		C.uintptr_t(unsafe.Sizeof(outBuf[0])),
+		&arena[0],
+		C.uintptr_t(len(arena)),
+		&outcome,
+		&diag,
+	)
+	if err := checkStatus("ordstate_client_replay_record", st); err != nil {
+		return ApplyOutcome{}, err
+	}
+	return outcomeFromC(outcome), nil
+}
+
+// GetOrder returns a read-only view of the live order identified by orderKey.
+func (r *ClientRegistry) GetOrder(orderKey uint64) (OrderView, error) {
+	if r.handle == nil {
+		return OrderView{}, ErrClosed
+	}
+	var view C.ordstate_order_view_t
+	view.struct_size = C.uint32_t(unsafe.Sizeof(view))
+	var diag C.ordstate_diag_t
+	diag.struct_size = C.uint32_t(unsafe.Sizeof(diag))
+	if err := checkStatus("ordstate_client_get_order", C.ordstate_client_get_order(r.handle, C.uint64_t(orderKey), &view, &diag)); err != nil {
+		return OrderView{}, err
+	}
+	return viewFromC(view), nil
+}
+
+// SendNew registers local intent to send a new order.
+func (r *ClientRegistry) SendNew(req ClientNewOrder) (ApplyOutcome, error) {
+	if r.handle == nil {
+		return ApplyOutcome{}, ErrClosed
+	}
+	cl, freeCl := cBytes(req.ClOrdID)
+	defer freeCl()
+	inst, freeInst := cBytes(req.InstrumentID)
+	defer freeInst()
+
+	var creq C.ordstate_client_send_new_t
+	creq.struct_size = C.uint32_t(unsafe.Sizeof(creq))
+	creq.cl_ord_id = cl
+	creq.instrument_id = inst
+	creq.side = C.uint8_t(req.Side)
+	creq.ord_type = C.uint8_t(req.OrdType)
+	creq.tif = C.uint8_t(req.TIF)
+	creq.exec_inst = C.uint32_t(req.ExecInst)
+	creq.term_price_scale = C.uint8_t(req.TermPriceScale)
+	creq.term_qty_scale = C.uint8_t(req.TermQtyScale)
+	creq.qty.mantissa = C.int64_t(req.Qty.Mantissa)
+	creq.qty.scale = C.uint8_t(req.Qty.Scale)
+	if req.LimitPx != nil {
+		creq.limit_px.mantissa = C.int64_t(req.LimitPx.Mantissa)
+		creq.limit_px.scale = C.uint8_t(req.LimitPx.Scale)
+		creq.limit_px.is_some = 1
+	}
+	if req.StopPx != nil {
+		creq.stop_px.mantissa = C.int64_t(req.StopPx.Mantissa)
+		creq.stop_px.scale = C.uint8_t(req.StopPx.Scale)
+		creq.stop_px.is_some = 1
+	}
+	creq.expire_at = C.uint64_t(req.ExpireAt)
+	creq.user_data = C.uint64_t(req.UserData)
+	creq.ts = C.uint64_t(req.TS)
+
+	var outBuf [C.ORDSTATE_MAX_OUTPUTS_PER_CALL]C.ordstate_output_t
+	var arena [C.ORDSTATE_MAX_ARENA_BYTES_PER_CALL]C.uint8_t
+	var outcome C.ordstate_outcome_t
+	outcome.struct_size = C.uint32_t(unsafe.Sizeof(outcome))
+	var diag C.ordstate_diag_t
+	diag.struct_size = C.uint32_t(unsafe.Sizeof(diag))
+
+	st := C.ordstate_client_send_new(
+		r.handle, &creq, &outBuf[0], C.uintptr_t(len(outBuf)),
+		C.uintptr_t(unsafe.Sizeof(outBuf[0])), &arena[0], C.uintptr_t(len(arena)),
+		&outcome, &diag,
+	)
+	if err := checkStatus("ordstate_client_send_new", st); err != nil {
+		return ApplyOutcome{}, err
+	}
+	return outcomeFromC(outcome), nil
+}
+
+func keyTarget(orderKey uint64) C.ordstate_order_ref_t {
+	var t C.ordstate_order_ref_t
+	t.struct_size = C.uint32_t(unsafe.Sizeof(t))
+	t.kind = 0
+	t.order_key = C.uint64_t(orderKey)
+	return t
+}
+
+// OnAckNew applies an authoritative venue acknowledgement.
+func (r *ClientRegistry) OnAckNew(orderKey uint64, clOrdID, venueOrderID string, ts uint64) (ApplyOutcome, error) {
+	if r.handle == nil {
+		return ApplyOutcome{}, ErrClosed
+	}
+	cl, freeCl := cBytes(clOrdID)
+	defer freeCl()
+	vid, freeVid := cBytes(venueOrderID)
+	defer freeVid()
+
+	var creq C.ordstate_client_ack_new_t
+	creq.struct_size = C.uint32_t(unsafe.Sizeof(creq))
+	creq.target = keyTarget(orderKey)
+	creq.cl_ord_id = cl
+	creq.venue_order_id = vid
+	creq.ts = C.uint64_t(ts)
+
+	var outBuf [C.ORDSTATE_MAX_OUTPUTS_PER_CALL]C.ordstate_output_t
+	var arena [C.ORDSTATE_MAX_ARENA_BYTES_PER_CALL]C.uint8_t
+	var outcome C.ordstate_outcome_t
+	outcome.struct_size = C.uint32_t(unsafe.Sizeof(outcome))
+	var diag C.ordstate_diag_t
+	diag.struct_size = C.uint32_t(unsafe.Sizeof(diag))
+
+	st := C.ordstate_client_on_ack_new(
+		r.handle, &creq, &outBuf[0], C.uintptr_t(len(outBuf)),
+		C.uintptr_t(unsafe.Sizeof(outBuf[0])), &arena[0], C.uintptr_t(len(arena)),
+		&outcome, &diag,
+	)
+	if err := checkStatus("ordstate_client_on_ack_new", st); err != nil {
+		return ApplyOutcome{}, err
+	}
+	return outcomeFromC(outcome), nil
+}
+
+// OnExecution applies a counterparty fill report.
+func (r *ClientRegistry) OnExecution(orderKey uint64, execID string, lastQty Qty, lastPx Price, ts uint64) (ApplyOutcome, error) {
+	if r.handle == nil {
+		return ApplyOutcome{}, ErrClosed
+	}
+	eid, freeEid := cBytes(execID)
+	defer freeEid()
+
+	var creq C.ordstate_client_exec_t
+	creq.struct_size = C.uint32_t(unsafe.Sizeof(creq))
+	creq.target = keyTarget(orderKey)
+	creq.exec_id = eid
+	creq.last_qty.mantissa = C.int64_t(lastQty.Mantissa)
+	creq.last_qty.scale = C.uint8_t(lastQty.Scale)
+	creq.last_px.mantissa = C.int64_t(lastPx.Mantissa)
+	creq.last_px.scale = C.uint8_t(lastPx.Scale)
+	creq.ts = C.uint64_t(ts)
+
+	var outBuf [C.ORDSTATE_MAX_OUTPUTS_PER_CALL]C.ordstate_output_t
+	var arena [C.ORDSTATE_MAX_ARENA_BYTES_PER_CALL]C.uint8_t
+	var outcome C.ordstate_outcome_t
+	outcome.struct_size = C.uint32_t(unsafe.Sizeof(outcome))
+	var diag C.ordstate_diag_t
+	diag.struct_size = C.uint32_t(unsafe.Sizeof(diag))
+
+	st := C.ordstate_client_on_execution(
+		r.handle, &creq, &outBuf[0], C.uintptr_t(len(outBuf)),
+		C.uintptr_t(unsafe.Sizeof(outBuf[0])), &arena[0], C.uintptr_t(len(arena)),
+		&outcome, &diag,
+	)
+	if err := checkStatus("ordstate_client_on_execution", st); err != nil {
+		return ApplyOutcome{}, err
+	}
+	return outcomeFromC(outcome), nil
+}
+
+// SendCancel registers local intent to cancel an order.
+func (r *ClientRegistry) SendCancel(reqClOrdID string, orderKey, ts uint64) (ApplyOutcome, error) {
+	if r.handle == nil {
+		return ApplyOutcome{}, ErrClosed
+	}
+	req, freeReq := cBytes(reqClOrdID)
+	defer freeReq()
+
+	var creq C.ordstate_client_send_cancel_t
+	creq.struct_size = C.uint32_t(unsafe.Sizeof(creq))
+	creq.req_cl_ord_id = req
+	creq.target = keyTarget(orderKey)
+	creq.ts = C.uint64_t(ts)
+
+	var outBuf [C.ORDSTATE_MAX_OUTPUTS_PER_CALL]C.ordstate_output_t
+	var arena [C.ORDSTATE_MAX_ARENA_BYTES_PER_CALL]C.uint8_t
+	var outcome C.ordstate_outcome_t
+	outcome.struct_size = C.uint32_t(unsafe.Sizeof(outcome))
+	var diag C.ordstate_diag_t
+	diag.struct_size = C.uint32_t(unsafe.Sizeof(diag))
+
+	st := C.ordstate_client_send_cancel(
+		r.handle, &creq, &outBuf[0], C.uintptr_t(len(outBuf)),
+		C.uintptr_t(unsafe.Sizeof(outBuf[0])), &arena[0], C.uintptr_t(len(arena)),
+		&outcome, &diag,
+	)
+	if err := checkStatus("ordstate_client_send_cancel", st); err != nil {
+		return ApplyOutcome{}, err
+	}
+	return outcomeFromC(outcome), nil
+}
+
+// OnCanceled applies a counterparty cancellation report.
+func (r *ClientRegistry) OnCanceled(orderKey uint64, clOrdID, venueOrderID string, ts uint64) (ApplyOutcome, error) {
+	if r.handle == nil {
+		return ApplyOutcome{}, ErrClosed
+	}
+	cl, freeCl := cBytes(clOrdID)
+	defer freeCl()
+	vid, freeVid := cBytes(venueOrderID)
+	defer freeVid()
+
+	var creq C.ordstate_client_canceled_t
+	creq.struct_size = C.uint32_t(unsafe.Sizeof(creq))
+	creq.target = keyTarget(orderKey)
+	creq.cl_ord_id = cl
+	creq.venue_order_id = vid
+	creq.ts = C.uint64_t(ts)
+
+	var outBuf [C.ORDSTATE_MAX_OUTPUTS_PER_CALL]C.ordstate_output_t
+	var arena [C.ORDSTATE_MAX_ARENA_BYTES_PER_CALL]C.uint8_t
+	var outcome C.ordstate_outcome_t
+	outcome.struct_size = C.uint32_t(unsafe.Sizeof(outcome))
+	var diag C.ordstate_diag_t
+	diag.struct_size = C.uint32_t(unsafe.Sizeof(diag))
+
+	st := C.ordstate_client_on_canceled(
+		r.handle, &creq, &outBuf[0], C.uintptr_t(len(outBuf)),
+		C.uintptr_t(unsafe.Sizeof(outBuf[0])), &arena[0], C.uintptr_t(len(arena)),
+		&outcome, &diag,
+	)
+	if err := checkStatus("ordstate_client_on_canceled", st); err != nil {
+		return ApplyOutcome{}, err
+	}
+	return outcomeFromC(outcome), nil
+}
+
+// PurgeOrder purges a terminal order and releases its slot and history.
+func (r *ClientRegistry) PurgeOrder(orderKey, ts uint64) (ApplyOutcome, error) {
+	if r.handle == nil {
+		return ApplyOutcome{}, ErrClosed
+	}
+	var creq C.ordstate_purge_t
+	creq.struct_size = C.uint32_t(unsafe.Sizeof(creq))
+	creq.key = C.uint64_t(orderKey)
+	creq.confirm_discard_history = 1
+	creq.ts = C.uint64_t(ts)
+
+	var outBuf [C.ORDSTATE_MAX_OUTPUTS_PER_CALL]C.ordstate_output_t
+	var arena [C.ORDSTATE_MAX_ARENA_BYTES_PER_CALL]C.uint8_t
+	var outcome C.ordstate_outcome_t
+	outcome.struct_size = C.uint32_t(unsafe.Sizeof(outcome))
+	var diag C.ordstate_diag_t
+	diag.struct_size = C.uint32_t(unsafe.Sizeof(diag))
+
+	st := C.ordstate_client_purge(
+		r.handle, &creq, &outBuf[0], C.uintptr_t(len(outBuf)),
+		C.uintptr_t(unsafe.Sizeof(outBuf[0])), &arena[0], C.uintptr_t(len(arena)),
+		&outcome, &diag,
+	)
+	if err := checkStatus("ordstate_client_purge", st); err != nil {
+		return ApplyOutcome{}, err
+	}
+	return outcomeFromC(outcome), nil
+}

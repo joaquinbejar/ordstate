@@ -231,6 +231,8 @@ ordstate/
 │   ├── include/ordstate.h  # cbindgen-generated C11 header
 │   └── tests/              # C11 (ASan/UBSan + layout canaries), Go (cgo -race), Java 22 (FFM), zero-alloc
 ├── ordstate-cpp/           # Header-only C++20 RAII wrapper (include/ordstate.hpp)
+├── ordstate-py/            # Python bindings via PyO3 + maturin (abi3, Python 3.9+)
+├── ordstate-go/            # Idiomatic Go module via cgo + pkg-config over C ABI 1.0
 ├── fuzz/                   # 5 libFuzzer targets (venue, client, ABI, replay codec, differential)
 └── docs/                   # Generated transition tables, ABI spec, FIX 4.4 deviations, diagrams
 ```

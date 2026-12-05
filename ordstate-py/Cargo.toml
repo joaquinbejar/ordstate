@@ -1,0 +1,17 @@
+[package]
+name = "ordstate-py"
+version = "1.0.0"
+edition = "2024"
+rust-version = "1.90"
+license = "MIT"
+authors = ["Joaquin Bejar"]
+repository = "https://github.com/joaquinbejar/ordstate"
+description = "Python bindings for ordstate — deterministic fixed-point order state machine"
+
+[lib]
+name = "_ordstate"
+crate-type = ["cdylib"]
+
+[dependencies]
+ordstate-core = { path = "../ordstate-core" }
+pyo3 = { version = "0.23", features = ["extension-module", "abi3-py39"] }

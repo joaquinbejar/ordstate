@@ -5,6 +5,10 @@ members = [
     "ordstate-ffi",
     "examples",
 ]
+exclude = [
+    "fuzz",
+    "ordstate-py",
+]
 
 [workspace.package]
 version = "1.0.0"
