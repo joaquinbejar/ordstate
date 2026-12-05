@@ -1,4 +1,4 @@
-# Benchmark Results (`ordstate` v1.0.0)
+# Benchmark Results (`ordstate` v1.1.0)
 
 Single-threaded latency percentiles (`p50`, `p95`, `p99`, `p99.9`) and sustained throughput (`ops/sec`) for `ordstate` across **Rust core (`ordstate-core`)**, **C11 FFI (`ordstate-ffi`)**, **Go (`ordstate-go`)**, and **Python (`ordstate-py`)**.
 
@@ -29,12 +29,14 @@ All measurements below were captured in one session on the same host with zero s
 
 | Workload | Ops / Iter | p50 (ns) | p95 (ns) | p99 (ns) | p99.9 (ns) | p50 / op (ns) | Throughput |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| `venue_4apply_lifecycle` (`New → Ack → Fill → Purge`) | 4 | 329.4 | 449.2 | 522.1 | 1,032.5 | **82.4 ns** | **11.66 M ops/s** |
-| `client_4apply_lifecycle` (`SendNew → Ack → Exec → Purge`) | 4 | 391.9 | 470.1 | 657.6 | 1,152.3 | **98.0 ns** | **9.91 M ops/s** |
-| `venue_replace_churn` (`ReqReplace → AcceptReplace`) | 2 | 179.7 | 200.5 | 235.7 | 322.9 | **89.8 ns** | **10.86 M ops/s** |
-| `venue_10_partial_fills_vwap` (`New + Ack + 10×Fill + Purge`) | 13 | 1,338.5 | 1,466.2 | 1,631.5 | 2,096.4 | **103.0 ns** | **9.75 M ops/s** |
-| `venue_replay_v3_replace_pair` (`2× v3 decode + apply`) | 2 | 298.1 | 316.8 | 367.0 | 545.0 | **149.1 ns** | **6.67 M ops/s** |
-| `venue_lookup_and_view` (`resolve_cl_ord_id + get_order`, 4,096 live orders) | 1 | 28.7 | 48.2 | 99.0 | 144.5 | **28.7 ns** | **30.37 M ops/s** |
+| `venue_4apply_lifecycle` (`New → Ack → Fill → Purge`) | 4 | 279.9 | 354.2 | 453.1 | 946.6 | **70.0 ns** | **13.69 M ops/s** |
+| `venue_4apply_no_record` (`apply_no_record`) | 4 | 253.9 | 268.2 | 319.0 | 583.3 | **63.5 ns** | **15.70 M ops/s** |
+| `client_4apply_lifecycle` (`SendNew → Ack → Exec → Purge`) | 4 | 393.2 | 420.6 | 480.5 | 954.4 | **98.3 ns** | **10.07 M ops/s** |
+| `client_4apply_no_record` (`apply_no_record`) | 4 | 329.4 | 397.1 | 540.4 | 1,229.2 | **82.4 ns** | **11.65 M ops/s** |
+| `venue_replace_churn` (`ReqReplace → AcceptReplace`) | 2 | 192.7 | 227.8 | 368.5 | 847.7 | **96.4 ns** | **9.91 M ops/s** |
+| `venue_10_partial_fills_vwap` (`New + Ack + 10×Fill + Purge`) | 13 | 1,325.5 | 1,394.5 | 1,684.9 | 3,234.4 | **102.0 ns** | **9.70 M ops/s** |
+| `venue_replay_v3_replace_pair` (`2× v3 decode + apply`) | 2 | 301.2 | 313.8 | 324.6 | 329.3 | **150.6 ns** | **6.61 M ops/s** |
+| `venue_lookup_and_view` (`resolve_cl_ord_id + get_order`, 4,096 live orders) | 1 | 27.3 | 32.5 | 41.7 | 148.4 | **27.3 ns** | **33.88 M ops/s** |
 
 ---
 
@@ -44,8 +46,10 @@ Full order lifecycle (`New → Ack → Fill → Purge`, 4 transitions per cycle)
 
 | Binding | Perspective | Cycle Latency (4 ops) | Per-Transition Latency | Sustained Throughput | Notes |
 |---|---|---:|---:|---:|---|
-| **Rust (`ordstate-core`)** | Venue | **329.4 ns** (p50) | **82.4 ns/op** | **11.66 M ops/s** | 0 heap allocations |
-| **Rust (`ordstate-core`)** | Client | **391.9 ns** (p50) | **98.0 ns/op** | **9.91 M ops/s** | 0 heap allocations |
+| **Rust (`ordstate-core`)** | Venue (`apply_no_record`) | **253.9 ns** (p50) | **63.5 ns/op** | **15.70 M ops/s** | 0 heap allocations, replay skipped |
+| **Rust (`ordstate-core`)** | Venue (`apply`) | **279.9 ns** (p50) | **70.0 ns/op** | **13.69 M ops/s** | 0 heap allocations, with v3 replay |
+| **Rust (`ordstate-core`)** | Client (`apply_no_record`) | **329.4 ns** (p50) | **82.4 ns/op** | **11.65 M ops/s** | 0 heap allocations, replay skipped |
+| **Rust (`ordstate-core`)** | Client (`apply`) | **393.2 ns** (p50) | **98.3 ns/op** | **10.07 M ops/s** | 0 heap allocations, with v3 replay |
 | **C11 FFI (`ordstate-ffi`)** | Venue | **466.9 ns** (mean) | **116.7 ns/op** | **8.57 M ops/s** | Full C ABI `1.0` + 144 B `event_terms` arena (~34 ns FFI overhead/call) |
 | **Go (`ordstate-go`, cgo)** | Venue | **733.3 ns** (mean) | **183.3 ns/op** | **5.45 M ops/s** | Reusable CGo scratch buffers (`424 B/op`, `6 allocs/op`) |
 | **Go (`ordstate-go`, cgo)** | Client | **813.0 ns** (mean) | **203.3 ns/op** | **4.92 M ops/s** | Reusable CGo scratch buffers (`600 B/op`, `6 allocs/op`) |

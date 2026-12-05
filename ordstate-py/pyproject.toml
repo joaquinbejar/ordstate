@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "ordstate"
-version = "1.0.0"
+version = "1.1.0"
 description = "Deterministic, fixed-point order state machine for Python (backed by ordstate-core)"
 readme = "README.md"
 license = { text = "MIT" }

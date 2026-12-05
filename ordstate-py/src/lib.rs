@@ -942,6 +942,14 @@ impl VenueRegistry {
         PyBytes::new(py, self.inner.last_record())
     }
 
+    fn set_replay_recording(&mut self, enabled: bool) {
+        self.inner.set_replay_recording(enabled);
+    }
+
+    fn replay_recording(&self) -> bool {
+        self.inner.replay_recording()
+    }
+
     fn replay_record<'py>(
         &mut self,
         py: Python<'py>,
@@ -1364,6 +1372,14 @@ impl ClientRegistry {
 
     fn last_record<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
         PyBytes::new(py, self.inner.last_record())
+    }
+
+    fn set_replay_recording(&mut self, enabled: bool) {
+        self.inner.set_replay_recording(enabled);
+    }
+
+    fn replay_recording(&self) -> bool {
+        self.inner.replay_recording()
     }
 
     fn replay_record<'py>(

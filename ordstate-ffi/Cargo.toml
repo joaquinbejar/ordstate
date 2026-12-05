@@ -17,7 +17,7 @@ name = "ordstate"
 crate-type = ["cdylib", "staticlib", "rlib"]
 
 [dependencies]
-ordstate-core = { path = "../ordstate-core", version = "1.0.0" }
+ordstate-core = { path = "../ordstate-core", version = "1.1.0" }
 
 [dev-dependencies]
 criterion = { workspace = true }

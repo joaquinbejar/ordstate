@@ -2,6 +2,19 @@
 
 All notable changes to `ordstate` are documented in this file.
 
+## [1.1.0] - 2026-12-05
+
+Additive performance release on **C ABI `1.0`** and **Replay Schema `v3`** (100% backwards-compatible with `1.0.0`).
+
+### Added
+- **Zero-copy input dispatch (`apply_ref`) and opt-out replay recording (`apply_no_record`, `set_replay_recording`, `replay_recording`)** on `VenueRegistry` and `ClientRegistry` (and exposed in `ordstate-py`). Replay recording stays enabled (`true`) by default.
+- **`StagedOutputs::flush_one`** fast path avoiding 4 KB stack staging array initialization on single-output hot-path transitions (`ClientNewOrder`, `EngineAcceptNew` without timer, `VenuePurge`).
+- Cross-language benchmark suite (`ordstate-core/benches/throughput_bench.rs`, `ordstate-go/bench_test.go`, `ordstate-py/benches/bench_ordstate.py`) and `BENCHMARKS.md`.
+
+### Performance
+- **Rust core (`ordstate-core`)**: `venue_4apply_lifecycle` improved from `82.4 ns/op` (`11.66 M ops/s`) to **`70.0 ns/op` (`13.69 M ops/s`)** with replay enabled, and **`63.5 ns/op` (`15.70 M ops/s`, +34.6%)** via `apply_no_record`. `client_4apply_no_record` reaches **`82.4 ns/op` (`11.65 M ops/s`)**, and `venue_lookup_and_view` reaches **`27.3 ns/op` (`33.88 M ops/s`)**.
+- **Go (`ordstate-go`)**: reusable CGo scratch buffers reduce allocations by **95.5%** and improve throughput **2.92×** (`1.87 M → 5.45 M ops/s`).
+
 ## [1.0.0] - 2026-12-05
 
 First stable release of `ordstate-core` and `ordstate-ffi`, freezing the Rust `1.x` API, **C ABI `1.0`**, and **Replay Schema `v3`** (MSRV **Rust `1.90.0`**).
