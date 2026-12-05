@@ -1,5 +1,7 @@
 [![License](https://img.shields.io/badge/license-MIT-blue)](./LICENSE)
 [![Crates.io](https://img.shields.io/crates/v/ordstate-core.svg)](https://crates.io/crates/ordstate-core)
+[![PyPI](https://img.shields.io/pypi/v/ordstate.svg)](https://pypi.org/project/ordstate/)
+[![Go Reference](https://pkg.go.dev/badge/github.com/joaquinbejar/ordstate/ordstate-go.svg)](https://pkg.go.dev/github.com/joaquinbejar/ordstate/ordstate-go)
 [![Downloads](https://img.shields.io/crates/d/ordstate-core.svg)](https://crates.io/crates/ordstate-core)
 [![Stars](https://img.shields.io/github/stars/joaquinbejar/ordstate.svg)](https://github.com/joaquinbejar/ordstate/stargazers)
 [![Issues](https://img.shields.io/github/issues/joaquinbejar/ordstate.svg)](https://github.com/joaquinbejar/ordstate/issues)
@@ -10,7 +12,7 @@
 
 # ordstate
 
-A deterministic, zero-allocation, embeddable order state machine written in Rust with first-class C11, C++20, Go (`cgo`), and Java 22 (Panama FFM) bindings. `ordstate` models both the **authoritative venue** perspective and the **convergent client** perspective under FIX 4.4 lifecycle semantics without performing I/O, reading wall clocks, or allocating on the hot path.
+A deterministic, zero-allocation, embeddable order state machine written in Rust with first-class Python (`PyO3` / `abi3`), Go (`cgo`), C11, C++20, and Java 22 (Panama FFM) bindings. `ordstate` models both the **authoritative venue** perspective and the **convergent client** perspective under FIX 4.4 lifecycle semantics without performing I/O, reading wall clocks, or allocating on the hot path.
 
 ## Key Features
 
@@ -21,7 +23,7 @@ A deterministic, zero-allocation, embeddable order state machine written in Rust
 - **Zero-Allocation Hot Path**: All slabs, open-addressing hash tables, alias indices, execution ledgers, and seen-report caches are pre-allocated once at registry creation (`try_new`). Every `apply(...)` call executes with **0 heap allocations** (verified across all 38 inputs by an automated allocation-counting test suite).
 - **Exact Fixed-Point Financial Arithmetic**: Pure integer fixed-point quantities (`Qty`, `NonZeroQty`, `i64` with explicit scale `0..=12`), prices (`Price`), and `i128` accumulated notional (`RawNotional`) with checked arithmetic—zero floating-point rounding and zero silent saturation.
 - **Pure & Deterministic Core**: `ordstate-core` enforces `#![forbid(unsafe_code)]` and `#![deny(missing_docs)]`, performs no I/O, holds no global mutable state, reads no wall clocks, and ships a canonical input-log replay codec (`REPLAY_SCHEMA_VERSION = 3`) with a deterministic SHA-256 `config_digest`.
-- **Polyglot Native ABI (`v0.2`)**: `ordstate-ffi` exports 65 `extern "C"` symbols with an auto-generated C11 header (`ordstate.h`), a zero-overhead C++20 RAII wrapper (`ordstate.hpp`), Go `cgo` integration, and Java 22 Panama Foreign Function & Memory (FFM) support.
+- **Polyglot Native ABI (`1.0`) & Language Packages**: `ordstate-ffi` exports 65 `extern "C"` symbols with an auto-generated C11 header (`ordstate.h`), a zero-overhead C++20 RAII wrapper (`ordstate.hpp`), native Python `abi3` wheels (`ordstate` on PyPI), an idiomatic Go module (`github.com/joaquinbejar/ordstate/ordstate-go`), and Java 22 Panama Foreign Function & Memory (FFM) support.
 - **Machine-Checked Specifications**: Exhaustive transition tables (`docs/transitions.md`, 701 generated transitions), C11 `_Static_assert` layout canaries across all 60 concrete ABI structs (plus 2 opaque handles), Miri verification, AddressSanitizer/UBSan test suites, and 5 `cargo-fuzz` targets.
 
 ## Design Goals
@@ -51,7 +53,7 @@ A deterministic, zero-allocation, embeddable order state machine written in Rust
 
 ## Supported Orders
 
-An order in v0.2 combines **7 order types × 7 times in force** with orthogonal execution modifiers (`POST_ONLY`, `ALL_OR_NONE`, iceberg `display_qty`, `min_qty`) and trailing/pegged `PriceSpec` terms, on either side (`Buy` / `Sell`), for either a single instrument or a package combo (vertical spreads, iron condors, combo bags modeled as one order with signed or zero net price).
+An order combines **7 order types × 7 times in force** with orthogonal execution modifiers (`POST_ONLY`, `ALL_OR_NONE`, iceberg `display_qty`, `min_qty`) and trailing/pegged `PriceSpec` terms, on either side (`Buy` / `Sell`), for either a single instrument or a package combo (vertical spreads, iron condors, combo bags modeled as one order with signed or zero net price).
 
 ![Supported Orders in ordstate](docs/images/order-types-and-states-1.png)
 
@@ -363,7 +365,7 @@ int main(void) {
 
     assert(ordstate_venue_create(&cfg, &venue, &diag) == ORDSTATE_STATUS_OK);
     // ... submit inputs via ordstate_venue_on_client_new(...), etc.
-    ordstate_venue_destroy(venue);
+    ordstate_venue_free(venue);
     return 0;
 }
 ```
@@ -394,12 +396,72 @@ int main() {
 }
 ```
 
-### Go (`cgo`) & Java 22 (Panama FFM)
+### Python (`ordstate`)
 
-Complete end-to-end smoke tests demonstrating registry creation, order submission, fills, and teardown are included in the repository:
+Install prebuilt `abi3` wheels from PyPI (Python 3.9+, no Rust compiler required):
 
-- **Go (`cgo`)**: [`ordstate-ffi/tests/go/smoke_test.go`](ordstate-ffi/tests/go/smoke_test.go) (`make go-test`)
-- **Java 22 (Panama FFM)**: [`ordstate-ffi/tests/java/SmokeTest.java`](ordstate-ffi/tests/java/SmokeTest.java)
+```bash
+pip install ordstate
+```
+
+```python
+from ordstate import Price, Qty, RegistryConfig, VenueRegistry
+
+reg = VenueRegistry(RegistryConfig(max_orders=64))
+res = reg.client_new_order(
+    cl_ord_id="ORD-1",
+    report_exec_id="R-0",
+    instrument_id="AAPL",
+    side="buy",
+    ord_type="limit",
+    tif="gtc",
+    qty=Qty.from_str("100"),
+    limit_px=Price.from_str("101.25"),
+    ts=1_000,
+)
+key = res["outputs"][0]["order_key"]
+reg.engine_accept_new(key, "E-1", "VID-1", ts=2_000)
+reg.engine_fill(key, "F-1", Qty.from_str("40"), Price.from_str("101.20"), ts=3_000)
+
+view = reg.get_order(key)
+assert view.ord_status == "partially_filled"
+assert view.leaves_qty == Qty.from_str("60")
+```
+
+See [`ordstate-py/README.md`](ordstate-py/README.md) for full documentation.
+
+### Go (`ordstate-go`)
+
+Install the Go module (links against `libordstate` ABI `1.0` via `pkg-config`; prebuilt archives are attached to every [GitHub Release](https://github.com/joaquinbejar/ordstate/releases)):
+
+```bash
+go get github.com/joaquinbejar/ordstate/ordstate-go@v1.0.0
+```
+
+```go
+cfg := ordstate.DefaultConfig(64)
+reg, err := ordstate.NewVenueRegistry(cfg)
+if err != nil {
+    panic(err)
+}
+defer reg.Close()
+
+out, _ := reg.ClientNewOrder(ordstate.VenueNewOrder{
+    ClOrdID: "ORD-1", ReportExecID: "R-0", InstrumentID: "AAPL",
+    Side: ordstate.SideBuy, OrdType: ordstate.OrdTypeLimit, TIF: ordstate.TIFGtc,
+    TermPriceScale: 2, TermQtyScale: 0,
+    Qty: ordstate.Qty{Mantissa: 100, Scale: 0},
+    LimitPx: &ordstate.Price{Mantissa: 10125, Scale: 2},
+    TS: 1_000,
+})
+_, _ = reg.EngineAcceptNew(out.OrderKey, "E-1", "VID-1", 2_000)
+```
+
+See [`ordstate-go/README.md`](ordstate-go/README.md) for `ordstate.pc` setup and full examples.
+
+### Java 22 (Panama FFM)
+
+An end-to-end Java 22 Panama FFM smoke test is included at [`ordstate-ffi/tests/java/SmokeTest.java`](ordstate-ffi/tests/java/SmokeTest.java).
 
 ## Performance Analysis
 
