@@ -157,6 +157,13 @@ impl<K: TableKey, V: Copy> OpenAddrTable<K, V> {
         self.len.saturating_add(additional) <= self.max_entries
     }
 
+    /// Computes the keyed SipHash-1-3 of `key` for reuse across lookup/insert/remove calls.
+    #[inline]
+    #[must_use]
+    pub fn hash_key(&self, key: &K) -> u64 {
+        key.keyed_hash(self.k0, self.k1)
+    }
+
     /// Looks up `key` in expected `O(1)` time.
     #[inline]
     #[must_use]
@@ -165,6 +172,16 @@ impl<K: TableKey, V: Copy> OpenAddrTable<K, V> {
             return None;
         }
         let hash = key.keyed_hash(self.k0, self.k1);
+        self.get_hashed(key, hash)
+    }
+
+    /// Looks up `key` using a precomputed `hash` from [`Self::hash_key`].
+    #[inline]
+    #[must_use]
+    pub fn get_hashed(&self, key: &K, hash: u64) -> Option<V> {
+        if self.buckets.is_empty() {
+            return None;
+        }
         let mut idx = (hash as usize) & self.mask;
         for _ in 0..self.buckets.len() {
             match self.buckets.get(idx).and_then(|b| b.as_ref()) {
@@ -188,6 +205,25 @@ impl<K: TableKey, V: Copy> OpenAddrTable<K, V> {
             });
         }
         let hash = key.keyed_hash(self.k0, self.k1);
+        self.insert_hashed(key, value, hash)
+    }
+
+    /// Inserts `(key, value)` or updates an existing entry using a precomputed `hash`.
+    ///
+    /// # Errors
+    /// Returns [`StorageError::CapacityExceeded`] if inserting a new key would exceed `max_entries`.
+    #[inline]
+    pub fn insert_hashed(
+        &mut self,
+        key: K,
+        value: V,
+        hash: u64,
+    ) -> Result<Option<V>, StorageError> {
+        if self.buckets.is_empty() {
+            return Err(StorageError::CapacityExceeded {
+                resource: self.resource_name,
+            });
+        }
         let mut idx = (hash as usize) & self.mask;
         for _ in 0..self.buckets.len() {
             let Some(slot) = self.buckets.get_mut(idx) else {
@@ -219,6 +255,52 @@ impl<K: TableKey, V: Copy> OpenAddrTable<K, V> {
         })
     }
 
+    /// Single-probe entry insert: if `key` is already present, returns `Ok(Some(existing))`
+    /// without modifying the table; otherwise inserts `(key, value)` and returns `Ok(None)`.
+    ///
+    /// # Errors
+    /// Returns [`StorageError::CapacityExceeded`] if `key` is absent and the table is at capacity.
+    #[inline]
+    pub fn insert_if_absent_hashed(
+        &mut self,
+        key: K,
+        value: V,
+        hash: u64,
+    ) -> Result<Option<V>, StorageError> {
+        if self.buckets.is_empty() {
+            return Err(StorageError::CapacityExceeded {
+                resource: self.resource_name,
+            });
+        }
+        let mut idx = (hash as usize) & self.mask;
+        for _ in 0..self.buckets.len() {
+            let Some(slot) = self.buckets.get_mut(idx) else {
+                break;
+            };
+            match slot {
+                None => {
+                    if self.len >= self.max_entries {
+                        return Err(StorageError::CapacityExceeded {
+                            resource: self.resource_name,
+                        });
+                    }
+                    *slot = Some(Bucket { key, value, hash });
+                    self.len += 1;
+                    return Ok(None);
+                }
+                Some(b) if b.hash == hash && b.key == key => {
+                    return Ok(Some(b.value));
+                }
+                Some(_) => {
+                    idx = (idx + 1) & self.mask;
+                }
+            }
+        }
+        Err(StorageError::CapacityExceeded {
+            resource: self.resource_name,
+        })
+    }
+
     /// Removes `key` using backward-shift deletion (no tombstones), returning its value if present.
     #[inline]
     pub fn remove(&mut self, key: &K) -> Option<V> {
@@ -226,6 +308,15 @@ impl<K: TableKey, V: Copy> OpenAddrTable<K, V> {
             return None;
         }
         let hash = key.keyed_hash(self.k0, self.k1);
+        self.remove_hashed(key, hash)
+    }
+
+    /// Removes `key` using a precomputed `hash` and backward-shift deletion.
+    #[inline]
+    pub fn remove_hashed(&mut self, key: &K, hash: u64) -> Option<V> {
+        if self.buckets.is_empty() {
+            return None;
+        }
         let mut idx = (hash as usize) & self.mask;
         let mut found = None;
         for _ in 0..self.buckets.len() {

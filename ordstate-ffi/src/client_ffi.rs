@@ -24,8 +24,8 @@ use crate::guard::{
 };
 use crate::output::{encode_client_output, ordstate_output_t};
 use crate::status::{
-    ORDSTATE_STATUS_INVALID_ENUM, ORDSTATE_STATUS_NULL_POINTER, ORDSTATE_STATUS_OK,
-    ORDSTATE_STATUS_POISONED, map_error, ordstate_status_t, write_diag,
+    ORDSTATE_STATUS_BUFFER_TOO_SMALL, ORDSTATE_STATUS_INVALID_ENUM, ORDSTATE_STATUS_NULL_POINTER,
+    ORDSTATE_STATUS_OK, ORDSTATE_STATUS_POISONED, map_error, ordstate_status_t, write_diag,
 };
 
 /// Creates a new `ordstate_client_t` handle.
@@ -383,10 +383,7 @@ pub unsafe extern "C" fn ordstate_client_iter_orders(
     } else {
         unsafe { core::slice::from_raw_parts_mut(out_keys, cap) }
     };
-    for key in h.inner.iter_orders() {
-        if key.slot_index() < start {
-            continue;
-        }
+    for key in h.inner.iter_orders_from(start) {
         if written >= cap {
             break;
         }
@@ -467,40 +464,36 @@ pub unsafe extern "C" fn ordstate_client_replay_record(
                 core::slice::from_raw_parts(record, record_len)
             };
             let mut staged = [None; MAX_OUTPUTS_PER_CALL];
-            let fast = buf_slice.len() >= MAX_OUTPUTS_PER_CALL
-                && arena_slice.len() >= MAX_ARENA_BYTES_PER_CALL;
-            if fast {
-                let res = h
-                    .inner
-                    .replay_record(rec_bytes, &mut staged)
-                    .map_err(|e| (map_error(&e), "client replay failed"))?;
-                write_ffi_outputs(
-                    res,
-                    &staged,
-                    ClientOutput::arena_bytes,
-                    encode_client_output,
-                    buf_slice,
-                    arena_slice,
-                    outcome_ref,
-                )
-                .map_err(|c| (c, "output buffer too small"))?;
-            } else {
-                let mut probe = h.inner.clone();
-                let res = probe
-                    .replay_record(rec_bytes, &mut staged)
-                    .map_err(|e| (map_error(&e), "client replay failed"))?;
-                write_ffi_outputs(
-                    res,
-                    &staged,
-                    ClientOutput::arena_bytes,
-                    encode_client_output,
-                    buf_slice,
-                    arena_slice,
-                    outcome_ref,
-                )
-                .map_err(|c| (c, "output buffer too small"))?;
-                h.inner = probe;
-            }
+            let cap_len = buf_slice.len().min(MAX_OUTPUTS_PER_CALL);
+            let res = match h.inner.replay_record_with_arena_cap(
+                rec_bytes,
+                &mut staged[..cap_len],
+                arena_slice.len(),
+            ) {
+                Ok(r) => r,
+                Err(OrdstateError::Storage(StorageError::BufferTooSmall {
+                    outputs_required,
+                    arena_required,
+                })) => {
+                    #[allow(clippy::cast_possible_truncation)]
+                    {
+                        outcome_ref.outputs_required = outputs_required as u32;
+                        outcome_ref.arena_required = arena_required as u32;
+                    }
+                    return Err((ORDSTATE_STATUS_BUFFER_TOO_SMALL, "output buffer too small"));
+                }
+                Err(e) => return Err((map_error(&e), "client replay failed")),
+            };
+            write_ffi_outputs(
+                res,
+                &staged,
+                ClientOutput::arena_bytes,
+                encode_client_output,
+                buf_slice,
+                arena_slice,
+                outcome_ref,
+            )
+            .map_err(|c| (c, "output buffer too small"))?;
             Ok(())
         })
     }
@@ -541,40 +534,36 @@ where
             .map_err(|c| (c, "invalid output arguments"))?;
             let input = decode_fn(&*input_ptr).map_err(|c| (c, "invalid input struct"))?;
             let mut staged = [None; MAX_OUTPUTS_PER_CALL];
-            let fast = buf_slice.len() >= MAX_OUTPUTS_PER_CALL
-                && arena_slice.len() >= MAX_ARENA_BYTES_PER_CALL;
-            if fast {
-                let res = h
-                    .inner
-                    .apply(input, &mut staged)
-                    .map_err(|e| (map_error(&e), "client apply failed"))?;
-                write_ffi_outputs(
-                    res,
-                    &staged,
-                    ClientOutput::arena_bytes,
-                    encode_client_output,
-                    buf_slice,
-                    arena_slice,
-                    outcome_ref,
-                )
-                .map_err(|c| (c, "output buffer too small"))?;
-            } else {
-                let mut probe = h.inner.clone();
-                let res = probe
-                    .apply(input, &mut staged)
-                    .map_err(|e| (map_error(&e), "client apply failed"))?;
-                write_ffi_outputs(
-                    res,
-                    &staged,
-                    ClientOutput::arena_bytes,
-                    encode_client_output,
-                    buf_slice,
-                    arena_slice,
-                    outcome_ref,
-                )
-                .map_err(|c| (c, "output buffer too small"))?;
-                h.inner = probe;
-            }
+            let cap_len = buf_slice.len().min(MAX_OUTPUTS_PER_CALL);
+            let res = match h.inner.apply_ref_with_arena_cap(
+                &input,
+                &mut staged[..cap_len],
+                arena_slice.len(),
+            ) {
+                Ok(r) => r,
+                Err(OrdstateError::Storage(StorageError::BufferTooSmall {
+                    outputs_required,
+                    arena_required,
+                })) => {
+                    #[allow(clippy::cast_possible_truncation)]
+                    {
+                        outcome_ref.outputs_required = outputs_required as u32;
+                        outcome_ref.arena_required = arena_required as u32;
+                    }
+                    return Err((ORDSTATE_STATUS_BUFFER_TOO_SMALL, "output buffer too small"));
+                }
+                Err(e) => return Err((map_error(&e), "client apply failed")),
+            };
+            write_ffi_outputs(
+                res,
+                &staged,
+                ClientOutput::arena_bytes,
+                encode_client_output,
+                buf_slice,
+                arena_slice,
+                outcome_ref,
+            )
+            .map_err(|c| (c, "output buffer too small"))?;
             Ok(())
         })
     }

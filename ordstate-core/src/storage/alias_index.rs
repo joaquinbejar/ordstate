@@ -82,11 +82,39 @@ impl AliasIndex {
         }
     }
 
+    /// Computes the keyed hash for `ClOrdId` for reuse across resolve/bind calls.
+    #[inline]
+    #[must_use]
+    pub fn hash_cl_ord_id(&self, id: &ClOrdId) -> u64 {
+        self.cl_table.hash_key(id.as_ext_id())
+    }
+
+    /// Resolves a `ClOrdId` using a precomputed `hash` from [`Self::hash_cl_ord_id`].
+    #[inline]
+    #[must_use]
+    pub fn resolve_cl_ord_id_hashed(&self, id: &ClOrdId, hash: u64) -> Option<OrderKey> {
+        self.cl_table.get_hashed(id.as_ext_id(), hash)
+    }
+
     /// Resolves a `ClOrdId` to its live [`OrderKey`].
     #[inline]
     #[must_use]
     pub fn resolve_cl_ord_id(&self, id: &ClOrdId) -> Option<OrderKey> {
         self.cl_table.get(id.as_ext_id())
+    }
+
+    /// Computes the keyed hash for `VenueOrderId` for reuse across resolve/bind calls.
+    #[inline]
+    #[must_use]
+    pub fn hash_venue_order_id(&self, id: &VenueOrderId) -> u64 {
+        self.venue_table.hash_key(id.as_ext_id())
+    }
+
+    /// Resolves a `VenueOrderId` using a precomputed `hash` from [`Self::hash_venue_order_id`].
+    #[inline]
+    #[must_use]
+    pub fn resolve_venue_order_id_hashed(&self, id: &VenueOrderId, hash: u64) -> Option<OrderKey> {
+        self.venue_table.get_hashed(id.as_ext_id(), hash)
     }
 
     /// Resolves a `VenueOrderId` to its live [`OrderKey`].
@@ -134,10 +162,29 @@ impl AliasIndex {
         key: OrderKey,
         id: ClOrdId,
     ) -> Result<(), StorageError> {
-        if self.cl_table.get(id.as_ext_id()).is_some() {
+        let hash = self.hash_cl_ord_id(&id);
+        self.bind_initial_cl_ord_id_hashed(key, id, hash)
+    }
+
+    /// Binds and pins the initial active `ClOrdId` using a precomputed `hash`.
+    ///
+    /// # Errors
+    /// Returns [`StorageError::DuplicateClOrdId`] if already bound to any order,
+    /// or [`StorageError::CapacityExceeded`] if the `ClOrdId` table is full.
+    pub fn bind_initial_cl_ord_id_hashed(
+        &mut self,
+        key: OrderKey,
+        id: ClOrdId,
+        hash: u64,
+    ) -> Result<(), StorageError> {
+        let ext = *id.as_ext_id();
+        if self
+            .cl_table
+            .insert_if_absent_hashed(ext, key, hash)?
+            .is_some()
+        {
             return Err(StorageError::DuplicateClOrdId);
         }
-        self.cl_table.insert(*id.as_ext_id(), key)?;
         if let Some(meta) = self.per_order.get_mut(key.slot_index() as usize) {
             *meta = OrderAliasMeta {
                 active_cl: Some(id),
@@ -152,13 +199,15 @@ impl AliasIndex {
     /// # Errors
     /// Returns [`StorageError::DuplicateClOrdId`] if already bound, or [`StorageError::CapacityExceeded`].
     pub fn pin_pending_cancel(&mut self, key: OrderKey, id: ClOrdId) -> Result<(), StorageError> {
-        if let Some(existing) = self.cl_table.get(id.as_ext_id()) {
-            if existing != key {
-                return Err(StorageError::DuplicateClOrdId);
-            }
+        let ext = *id.as_ext_id();
+        let hash = self.cl_table.hash_key(&ext);
+        if self
+            .cl_table
+            .insert_if_absent_hashed(ext, key, hash)?
+            .is_some()
+        {
             return Err(StorageError::DuplicateClOrdId);
         }
-        self.cl_table.insert(*id.as_ext_id(), key)?;
         if let Some(meta) = self.per_order.get_mut(key.slot_index() as usize) {
             meta.pending_cancel = Some(id);
         }
@@ -182,10 +231,15 @@ impl AliasIndex {
     /// # Errors
     /// Returns [`StorageError::DuplicateClOrdId`] if already bound, or [`StorageError::CapacityExceeded`].
     pub fn pin_pending_replace(&mut self, key: OrderKey, id: ClOrdId) -> Result<(), StorageError> {
-        if self.cl_table.get(id.as_ext_id()).is_some() {
+        let ext = *id.as_ext_id();
+        let hash = self.cl_table.hash_key(&ext);
+        if self
+            .cl_table
+            .insert_if_absent_hashed(ext, key, hash)?
+            .is_some()
+        {
             return Err(StorageError::DuplicateClOrdId);
         }
-        self.cl_table.insert(*id.as_ext_id(), key)?;
         if let Some(meta) = self.per_order.get_mut(key.slot_index() as usize) {
             meta.pending_replace = Some(id);
         }
@@ -217,12 +271,12 @@ impl AliasIndex {
         key: OrderKey,
         new_active: ClOrdId,
     ) -> Result<(), StorageError> {
-        match self.cl_table.get(new_active.as_ext_id()) {
-            Some(existing) if existing != key => return Err(StorageError::DuplicateClOrdId),
-            Some(_) => {}
-            None => {
-                self.cl_table.insert(*new_active.as_ext_id(), key)?;
-            }
+        let ext = *new_active.as_ext_id();
+        let hash = self.cl_table.hash_key(&ext);
+        if let Some(existing) = self.cl_table.insert_if_absent_hashed(ext, key, hash)?
+            && existing != key
+        {
+            return Err(StorageError::DuplicateClOrdId);
         }
         let prev_active = if let Some(meta) = self.per_order.get_mut(key.slot_index() as usize) {
             if meta.pending_replace == Some(new_active) {
@@ -249,12 +303,26 @@ impl AliasIndex {
         key: OrderKey,
         id: VenueOrderId,
     ) -> Result<(), StorageError> {
-        match self.venue_table.get(id.as_ext_id()) {
-            Some(existing) if existing != key => return Err(StorageError::DuplicateVenueOrderId),
-            Some(_) => {}
-            None => {
-                self.venue_table.insert(*id.as_ext_id(), key)?;
-            }
+        let hash = self.hash_venue_order_id(&id);
+        self.bind_venue_order_id_hashed(key, id, hash)
+    }
+
+    /// Binds or rotates `active_venue_order_id` using a precomputed `hash`.
+    ///
+    /// # Errors
+    /// Returns [`StorageError::DuplicateVenueOrderId`] if bound to a different order,
+    /// or [`StorageError::CapacityExceeded`] if the table is full.
+    pub fn bind_venue_order_id_hashed(
+        &mut self,
+        key: OrderKey,
+        id: VenueOrderId,
+        hash: u64,
+    ) -> Result<(), StorageError> {
+        let ext = *id.as_ext_id();
+        if let Some(existing) = self.venue_table.insert_if_absent_hashed(ext, key, hash)?
+            && existing != key
+        {
+            return Err(StorageError::DuplicateVenueOrderId);
         }
         let prev_venue = if let Some(meta) = self.per_order.get_mut(key.slot_index() as usize) {
             let prev = meta.active_venue.replace(id);
@@ -304,12 +372,13 @@ impl AliasIndex {
     /// Returns [`StorageError::DuplicateClOrdId`] if bound to a different order, or
     /// [`StorageError::CapacityExceeded`] if the table is full.
     pub fn bind_extra_cl_ord_id(&mut self, key: OrderKey, id: ClOrdId) -> Result<(), StorageError> {
-        match self.cl_table.get(id.as_ext_id()) {
+        let ext = *id.as_ext_id();
+        let hash = self.cl_table.hash_key(&ext);
+        match self.cl_table.insert_if_absent_hashed(ext, key, hash)? {
             Some(existing) if existing != key => Err(StorageError::DuplicateClOrdId),
             Some(_) => Ok(()),
             None => {
-                self.cl_table.insert(*id.as_ext_id(), key)?;
-                self.push_retired(key.slot_index(), AliasNamespace::ClOrdId, *id.as_ext_id());
+                self.push_retired(key.slot_index(), AliasNamespace::ClOrdId, ext);
                 Ok(())
             }
         }

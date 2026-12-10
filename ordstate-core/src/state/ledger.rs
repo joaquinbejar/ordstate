@@ -5,7 +5,7 @@ use core::cmp::Ordering;
 
 use crate::error::{MathError, StorageError};
 use crate::state::order::OrderState;
-use crate::storage::table::{OpenAddrTable, TableKey, siphash_1_3};
+use crate::storage::table::siphash_1_3;
 use crate::types::fixed::{RawNotional, RawPrice, RawQty, pow10_i64, scaled_eq_i64};
 use crate::types::ids::{ExecId, ObsBoundary, OrderKey};
 
@@ -33,36 +33,220 @@ pub enum ExecIdScope {
     PerOrder,
 }
 
-/// Key stored in the `ExecId` hash table (`order_key == 0` for `RegistryWide`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-struct ExecIdKey {
-    scope_order_raw: u64,
-    exec_id: ExecId,
+/// Compact 16-byte open-addressing bucket for the `ExecId` seen-report index.
+///
+/// Stores only the 64-bit keyed hash and the 32-bit `SeenSlot` index (`NONE_IDX` = empty);
+/// key equality is verified against `seen_slots[slot].entry`, cutting index memory by ~5.5x.
+#[derive(Debug, Clone, Copy)]
+struct SeenIndexBucket {
+    hash: u64,
+    slot: u32,
 }
 
-impl ExecIdKey {
+impl SeenIndexBucket {
+    const EMPTY: Self = Self {
+        hash: 0,
+        slot: NONE_IDX,
+    };
+
     #[inline]
-    const fn new(scope: ExecIdScope, order_key: OrderKey, exec_id: ExecId) -> Self {
-        let scope_order_raw = match scope {
-            ExecIdScope::RegistryWide => 0,
-            ExecIdScope::PerOrder => order_key.to_raw(),
-        };
-        Self {
-            scope_order_raw,
-            exec_id,
-        }
+    const fn is_empty(self) -> bool {
+        self.slot == NONE_IDX
     }
 }
 
-impl TableKey for ExecIdKey {
-    #[inline]
-    fn keyed_hash(&self, k0: u64, k1: u64) -> u64 {
-        let h_id = siphash_1_3(k0, k1, self.exec_id.as_bytes());
-        if self.scope_order_raw == 0 {
-            h_id
+#[derive(Debug, Clone)]
+struct SeenIndex {
+    buckets: Vec<SeenIndexBucket>,
+    mask: usize,
+    len: usize,
+    max_entries: usize,
+    k0: u64,
+    k1: u64,
+}
+
+impl SeenIndex {
+    fn new(max_entries: usize, hash_seed: [u8; 16]) -> Self {
+        let mut lo = [0u8; 8];
+        let mut hi = [0u8; 8];
+        lo.copy_from_slice(&hash_seed[0..8]);
+        hi.copy_from_slice(&hash_seed[8..16]);
+        let k0 = u64::from_le_bytes(lo);
+        let k1 = u64::from_le_bytes(hi);
+
+        let table_cap = if max_entries == 0 {
+            0
         } else {
-            siphash_1_3(k0 ^ h_id, k1, &self.scope_order_raw.to_le_bytes())
+            max_entries
+                .saturating_mul(2)
+                .max(4)
+                .checked_next_power_of_two()
+                .unwrap_or(1 << 30)
+        };
+
+        Self {
+            buckets: vec![SeenIndexBucket::EMPTY; table_cap],
+            mask: table_cap.saturating_sub(1),
+            len: 0,
+            max_entries,
+            k0,
+            k1,
         }
+    }
+
+    #[inline]
+    fn hash_key(&self, scope: ExecIdScope, order_key: OrderKey, exec_id: ExecId) -> u64 {
+        let h_id = siphash_1_3(self.k0, self.k1, exec_id.as_bytes());
+        match scope {
+            ExecIdScope::RegistryWide => h_id,
+            ExecIdScope::PerOrder => {
+                siphash_1_3(self.k0 ^ h_id, self.k1, &order_key.to_raw().to_le_bytes())
+            }
+        }
+    }
+
+    #[inline]
+    fn entry_matches(
+        slots: &[SeenSlot],
+        slot: u32,
+        scope: ExecIdScope,
+        order_key: OrderKey,
+        exec_id: ExecId,
+    ) -> bool {
+        let Some(entry) = slots.get(slot as usize).and_then(|s| s.entry.as_ref()) else {
+            return false;
+        };
+        if entry.exec_id != exec_id {
+            return false;
+        }
+        match scope {
+            ExecIdScope::RegistryWide => true,
+            ExecIdScope::PerOrder => entry.order_key == order_key,
+        }
+    }
+
+    #[inline]
+    fn get_hashed(
+        &self,
+        slots: &[SeenSlot],
+        scope: ExecIdScope,
+        order_key: OrderKey,
+        exec_id: ExecId,
+        hash: u64,
+    ) -> Option<u32> {
+        if self.buckets.is_empty() {
+            return None;
+        }
+        let mut idx = (hash as usize) & self.mask;
+        for _ in 0..self.buckets.len() {
+            let &b = self.buckets.get(idx)?;
+            if b.is_empty() {
+                return None;
+            }
+            if b.hash == hash && Self::entry_matches(slots, b.slot, scope, order_key, exec_id) {
+                return Some(b.slot);
+            }
+            idx = (idx + 1) & self.mask;
+        }
+        None
+    }
+
+    #[inline]
+    fn insert_if_absent_hashed(
+        &mut self,
+        slots: &[SeenSlot],
+        scope: ExecIdScope,
+        order_key: OrderKey,
+        exec_id: ExecId,
+        new_slot: u32,
+        hash: u64,
+    ) -> Result<Option<u32>, StorageError> {
+        if self.buckets.is_empty() {
+            return Err(StorageError::CapacityExceeded {
+                resource: "seen_report_exec_id_index",
+            });
+        }
+        let mut idx = (hash as usize) & self.mask;
+        for _ in 0..self.buckets.len() {
+            let Some(&b) = self.buckets.get(idx) else {
+                break;
+            };
+            if b.is_empty() {
+                if self.len >= self.max_entries {
+                    return Err(StorageError::CapacityExceeded {
+                        resource: "seen_report_exec_id_index",
+                    });
+                }
+                if let Some(cell) = self.buckets.get_mut(idx) {
+                    *cell = SeenIndexBucket {
+                        hash,
+                        slot: new_slot,
+                    };
+                }
+                self.len += 1;
+                return Ok(None);
+            }
+            if b.hash == hash && Self::entry_matches(slots, b.slot, scope, order_key, exec_id) {
+                return Ok(Some(b.slot));
+            }
+            idx = (idx + 1) & self.mask;
+        }
+        Err(StorageError::CapacityExceeded {
+            resource: "seen_report_exec_id_index",
+        })
+    }
+
+    #[inline]
+    fn remove_slot_hashed(&mut self, slot: u32, hash: u64) -> bool {
+        if self.buckets.is_empty() {
+            return false;
+        }
+        let mut idx = (hash as usize) & self.mask;
+        let mut found = None;
+        for _ in 0..self.buckets.len() {
+            let Some(&b) = self.buckets.get(idx) else {
+                return false;
+            };
+            if b.is_empty() {
+                return false;
+            }
+            if b.hash == hash && b.slot == slot {
+                found = Some(idx);
+                break;
+            }
+            idx = (idx + 1) & self.mask;
+        }
+        let Some(mut hole) = found else {
+            return false;
+        };
+        if let Some(cell) = self.buckets.get_mut(hole) {
+            *cell = SeenIndexBucket::EMPTY;
+        }
+        self.len -= 1;
+
+        let mut cur = (hole + 1) & self.mask;
+        for _ in 0..self.buckets.len() {
+            let Some(&next_b) = self.buckets.get(cur) else {
+                break;
+            };
+            if next_b.is_empty() {
+                break;
+            }
+            let ideal = (next_b.hash as usize) & self.mask;
+            let dist_cur = cur.wrapping_sub(ideal) & self.mask;
+            let dist_hole = hole.wrapping_sub(ideal) & self.mask;
+            if dist_hole < dist_cur {
+                if let Some(dst) = self.buckets.get_mut(hole) {
+                    *dst = next_b;
+                }
+                if let Some(src) = self.buckets.get_mut(cur) {
+                    *src = SeenIndexBucket::EMPTY;
+                }
+                hole = cur;
+            }
+            cur = (cur + 1) & self.mask;
+        }
+        true
     }
 }
 
@@ -139,6 +323,8 @@ pub struct ExecEntry {
 #[derive(Debug, Clone, Copy)]
 struct SeenSlot {
     entry: Option<SeenReportEntry>,
+    hash: u64,
+    exec_slot: u32,
     order_prev: u32,
     order_next: u32,
     evict_prev: u32,
@@ -150,6 +336,8 @@ impl Default for SeenSlot {
     fn default() -> Self {
         Self {
             entry: None,
+            hash: 0,
+            exec_slot: NONE_IDX,
             order_prev: NONE_IDX,
             order_next: NONE_IDX,
             evict_prev: NONE_IDX,
@@ -162,6 +350,7 @@ impl Default for SeenSlot {
 #[derive(Debug, Clone, Copy)]
 struct ExecSlot {
     entry: Option<ExecEntry>,
+    anchor_epoch: u64,
     order_prev: u32,
     order_next: u32,
 }
@@ -170,6 +359,7 @@ impl Default for ExecSlot {
     fn default() -> Self {
         Self {
             entry: None,
+            anchor_epoch: 0,
             order_prev: NONE_IDX,
             order_next: NONE_IDX,
         }
@@ -183,6 +373,7 @@ struct OrderLedgerHead {
     exec_count: u32,
     seen_head: u32,
     seen_tail: u32,
+    anchor_epoch: u64,
 }
 
 impl Default for OrderLedgerHead {
@@ -193,6 +384,7 @@ impl Default for OrderLedgerHead {
             exec_count: 0,
             seen_head: NONE_IDX,
             seen_tail: NONE_IDX,
+            anchor_epoch: 0,
         }
     }
 }
@@ -222,7 +414,7 @@ pub struct LedgerPool {
     max_execs_per_order: u32,
     seen_slots: Vec<SeenSlot>,
     seen_free: Vec<u32>,
-    seen_index: OpenAddrTable<ExecIdKey, u32>,
+    seen_index: SeenIndex,
     evict_head: u32,
     evict_tail: u32,
     exec_slots: Vec<ExecSlot>,
@@ -263,7 +455,7 @@ impl LedgerPool {
             max_execs_per_order,
             seen_slots: vec![SeenSlot::default(); seen_cap],
             seen_free,
-            seen_index: OpenAddrTable::new(seen_cap, idx_seed, "seen_report_exec_id_index"),
+            seen_index: SeenIndex::new(seen_cap, idx_seed),
             evict_head: NONE_IDX,
             evict_tail: NONE_IDX,
             exec_slots: vec![ExecSlot::default(); exec_cap],
@@ -309,6 +501,14 @@ impl LedgerPool {
         }
     }
 
+    /// Computes the keyed hash for `(order_key, exec_id)` for reuse across
+    /// [`Self::lookup_seen_hashed`] and [`Self::alloc_seen_report_hashed`].
+    #[inline]
+    #[must_use]
+    pub fn hash_seen_key(&self, order_key: OrderKey, exec_id: ExecId) -> u64 {
+        self.seen_index.hash_key(self.scope, order_key, exec_id)
+    }
+
     /// Looks up a seen report by `exec_id` in `O(1)` time.
     #[inline]
     #[must_use]
@@ -317,10 +517,45 @@ impl LedgerPool {
         order_key: OrderKey,
         exec_id: ExecId,
     ) -> Option<(u32, &SeenReportEntry)> {
-        let key = ExecIdKey::new(self.scope, order_key, exec_id);
-        let slot = self.seen_index.get(&key)?;
+        let hash = self.hash_seen_key(order_key, exec_id);
+        self.lookup_seen_hashed(order_key, exec_id, hash)
+    }
+
+    /// Looks up a seen report by `exec_id` in `O(1)` time using a precomputed `hash`.
+    #[inline]
+    #[must_use]
+    pub fn lookup_seen_hashed(
+        &self,
+        order_key: OrderKey,
+        exec_id: ExecId,
+        hash: u64,
+    ) -> Option<(u32, &SeenReportEntry)> {
+        let slot =
+            self.seen_index
+                .get_hashed(&self.seen_slots, self.scope, order_key, exec_id, hash)?;
         let entry = self.seen_slots.get(slot as usize)?.entry.as_ref()?;
         Some((slot, entry))
+    }
+
+    /// Returns `true` if the active [`ExecEntry`] at `exec_slot` predates an
+    /// authoritative snapshot anchor on its owning order.
+    #[inline]
+    #[must_use]
+    pub fn is_exec_pre_anchor_untrusted(&self, exec_slot: u32) -> bool {
+        let Some(slot) = self.exec_slots.get(exec_slot as usize) else {
+            return false;
+        };
+        let Some(entry) = slot.entry.as_ref() else {
+            return false;
+        };
+        if entry.pre_anchor_untrusted {
+            return true;
+        }
+        let cur_epoch = self
+            .per_order
+            .get(entry.order_key.slot_index() as usize)
+            .map_or(0, |h| h.anchor_epoch);
+        slot.anchor_epoch < cur_epoch
     }
 
     /// Returns a shared reference to a seen report by slot index.
@@ -345,10 +580,11 @@ impl LedgerPool {
     }
 
     /// Finds an active [`ExecEntry`] for `order_key` whose `orig_report_slot` or
-    /// `curr_report_slot` matches `exec_ref_id`.
+    /// `curr_report_slot` matches `exec_ref_id` in `O(1)` time.
     ///
     /// Returns `Some((exec_slot, matched_orig_only))` where `matched_orig_only` is `true`
     /// if `exec_ref_id` matched `orig_report_slot` (and not `curr_report_slot` when revised).
+    #[inline]
     #[must_use]
     pub fn find_exec_by_ref(
         &self,
@@ -356,19 +592,19 @@ impl LedgerPool {
         exec_ref_id: ExecId,
     ) -> Option<(u32, bool)> {
         let (target_seen_slot, _) = self.lookup_seen(order_key, exec_ref_id)?;
-        let head = self.per_order.get(order_key.slot_index() as usize)?;
-        let mut cur = head.exec_head;
-        while cur != NONE_IDX {
-            let slot = self.exec_slots.get(cur as usize)?;
-            if let Some(entry) = &slot.entry {
-                if entry.curr_report_slot == target_seen_slot {
-                    return Some((cur, false));
-                }
-                if entry.orig_report_slot == target_seen_slot {
-                    return Some((cur, true));
-                }
-            }
-            cur = slot.order_next;
+        let exec_slot = self.seen_slots.get(target_seen_slot as usize)?.exec_slot;
+        if exec_slot == NONE_IDX {
+            return None;
+        }
+        let entry = self.exec_slots.get(exec_slot as usize)?.entry.as_ref()?;
+        if entry.order_key != order_key {
+            return None;
+        }
+        if entry.curr_report_slot == target_seen_slot {
+            return Some((exec_slot, false));
+        }
+        if entry.orig_report_slot == target_seen_slot {
+            return Some((exec_slot, true));
         }
         None
     }
@@ -386,41 +622,83 @@ impl LedgerPool {
         entry: SeenReportEntry,
         allow_eviction: bool,
     ) -> Result<SeenAllocOutcome, StorageError> {
-        let idx_key = ExecIdKey::new(self.scope, entry.order_key, entry.exec_id);
-        if self.seen_index.get(&idx_key).is_some() {
-            return Err(StorageError::DuplicateExecId);
-        }
+        let hash = self.hash_seen_key(entry.order_key, entry.exec_id);
+        self.alloc_seen_report_hashed(entry, allow_eviction, hash)
+    }
 
+    /// Allocates and indexes a [`SeenReportEntry`] using a precomputed `hash` from
+    /// [`Self::hash_seen_key`], avoiding redundant SipHash computation.
+    ///
+    /// # Errors
+    /// Returns [`StorageError::DuplicateExecId`] if already present, or
+    /// [`StorageError::LedgerCapacityExceeded`] if no free or evictable slot exists.
+    pub fn alloc_seen_report_hashed(
+        &mut self,
+        entry: SeenReportEntry,
+        allow_eviction: bool,
+        hash: u64,
+    ) -> Result<SeenAllocOutcome, StorageError> {
         let mut evicted_order = None;
         let slot = if let Some(free) = self.seen_free.pop() {
             free
-        } else if allow_eviction {
-            let evict_slot = self.evict_head;
-            if evict_slot == NONE_IDX {
+        } else {
+            if self
+                .seen_index
+                .get_hashed(
+                    &self.seen_slots,
+                    self.scope,
+                    entry.order_key,
+                    entry.exec_id,
+                    hash,
+                )
+                .is_some()
+            {
+                return Err(StorageError::DuplicateExecId);
+            }
+            if allow_eviction {
+                let evict_slot = self.evict_head;
+                if evict_slot == NONE_IDX {
+                    return Err(StorageError::LedgerCapacityExceeded {
+                        resource: "seen_reports",
+                    });
+                }
+                evicted_order = self.free_seen_slot(evict_slot);
+                self.seen_free
+                    .pop()
+                    .ok_or(StorageError::LedgerCapacityExceeded {
+                        resource: "seen_reports",
+                    })?
+            } else {
                 return Err(StorageError::LedgerCapacityExceeded {
                     resource: "seen_reports",
                 });
             }
-            evicted_order = self.free_seen_slot(evict_slot);
-            self.seen_free
-                .pop()
-                .ok_or(StorageError::LedgerCapacityExceeded {
-                    resource: "seen_reports",
-                })?
-        } else {
-            return Err(StorageError::LedgerCapacityExceeded {
-                resource: "seen_reports",
-            });
         };
 
-        if let Err(e) = self.seen_index.insert(idx_key, slot) {
-            self.seen_free.push(slot);
-            return Err(e);
+        match self.seen_index.insert_if_absent_hashed(
+            &self.seen_slots,
+            self.scope,
+            entry.order_key,
+            entry.exec_id,
+            slot,
+            hash,
+        ) {
+            Ok(None) => {}
+            Ok(Some(_)) => {
+                self.seen_free.push(slot);
+                return Err(StorageError::DuplicateExecId);
+            }
+            Err(e) => {
+                self.seen_free.push(slot);
+                return Err(e);
+            }
         }
 
         if let Some(s) = self.seen_slots.get_mut(slot as usize) {
             *s = SeenSlot {
                 entry: Some(entry),
+                hash,
+                exec_slot: NONE_IDX,
                 order_prev: NONE_IDX,
                 order_next: NONE_IDX,
                 evict_prev: NONE_IDX,
@@ -491,10 +769,21 @@ impl LedgerPool {
 
         self.pin_seen(entry.orig_report_slot);
         self.pin_seen(entry.curr_report_slot);
+        if let Some(s) = self.seen_slots.get_mut(entry.orig_report_slot as usize) {
+            s.exec_slot = slot;
+        }
+        if let Some(s) = self.seen_slots.get_mut(entry.curr_report_slot as usize) {
+            s.exec_slot = slot;
+        }
 
+        let cur_epoch = self
+            .per_order
+            .get(order_slot as usize)
+            .map_or(0, |h| h.anchor_epoch);
         if let Some(s) = self.exec_slots.get_mut(slot as usize) {
             *s = ExecSlot {
                 entry: Some(entry),
+                anchor_epoch: cur_epoch,
                 order_prev: NONE_IDX,
                 order_next: NONE_IDX,
             };
@@ -507,7 +796,7 @@ impl LedgerPool {
     /// Updates an [`ExecEntry`]'s `curr_report_slot`, unpinning the previous slot
     /// and pinning the new slot.
     pub fn update_exec_curr_report(&mut self, exec_slot: u32, new_report_slot: u32) {
-        let old_slot = match self
+        let (orig_slot, old_slot) = match self
             .exec_slots
             .get_mut(exec_slot as usize)
             .and_then(|s| s.entry.as_mut())
@@ -515,31 +804,31 @@ impl LedgerPool {
             Some(e) => {
                 let prev = e.curr_report_slot;
                 e.curr_report_slot = new_report_slot;
-                prev
+                (e.orig_report_slot, prev)
             }
             None => return,
         };
+        if old_slot != orig_slot
+            && let Some(s) = self.seen_slots.get_mut(old_slot as usize)
+            && s.exec_slot == exec_slot
+        {
+            s.exec_slot = NONE_IDX;
+        }
+        if let Some(s) = self.seen_slots.get_mut(new_report_slot as usize) {
+            s.exec_slot = exec_slot;
+        }
         self.pin_seen(new_report_slot);
         self.unpin_seen(old_slot);
     }
 
-    /// Marks every active [`ExecEntry`] of `order_slot` as `pre_anchor_untrusted = true`.
+    /// Marks every active [`ExecEntry`] of `order_slot` as pre-anchor untrusted in `O(1)` time
+    /// by advancing the order's anchor epoch.
     ///
     /// Called on every authoritative snapshot anchor (even when `delta == 0`).
+    #[inline]
     pub fn mark_order_pre_anchor_untrusted(&mut self, order_slot: u32) {
-        let mut cur = self
-            .per_order
-            .get(order_slot as usize)
-            .map_or(NONE_IDX, |h| h.exec_head);
-        while cur != NONE_IDX {
-            if let Some(s) = self.exec_slots.get_mut(cur as usize) {
-                if let Some(e) = s.entry.as_mut() {
-                    e.pre_anchor_untrusted = true;
-                }
-                cur = s.order_next;
-            } else {
-                break;
-            }
+        if let Some(h) = self.per_order.get_mut(order_slot as usize) {
+            h.anchor_epoch = h.anchor_epoch.saturating_add(1);
         }
     }
 
@@ -665,6 +954,9 @@ impl LedgerPool {
             }
             self.free_seen_slot(head);
         }
+        if let Some(h) = self.per_order.get_mut(order_slot as usize) {
+            h.anchor_epoch = 0;
+        }
     }
 
     fn pin_seen(&mut self, slot: u32) {
@@ -719,6 +1011,17 @@ impl LedgerPool {
         self.unlink_exec_from_order(order_slot, slot);
         if let Some(s) = self.exec_slots.get_mut(slot as usize) {
             s.entry = None;
+            s.anchor_epoch = 0;
+        }
+        if let Some(s) = self.seen_slots.get_mut(orig_slot as usize)
+            && s.exec_slot == slot
+        {
+            s.exec_slot = NONE_IDX;
+        }
+        if let Some(s) = self.seen_slots.get_mut(curr_slot as usize)
+            && s.exec_slot == slot
+        {
+            s.exec_slot = NONE_IDX;
         }
         self.exec_free.push(slot);
         self.unpin_seen(orig_slot);
@@ -726,13 +1029,17 @@ impl LedgerPool {
     }
 
     fn free_seen_slot(&mut self, slot: u32) -> Option<OrderKey> {
-        let entry = self.seen_slots.get(slot as usize)?.entry?;
+        let (entry, hash) = {
+            let s = self.seen_slots.get(slot as usize)?;
+            (s.entry?, s.hash)
+        };
         self.unlink_evict(slot);
         self.unlink_seen_from_order(entry.order_key.slot_index(), slot);
-        let idx_key = ExecIdKey::new(self.scope, entry.order_key, entry.exec_id);
-        self.seen_index.remove(&idx_key);
+        self.seen_index.remove_slot_hashed(slot, hash);
         if let Some(s) = self.seen_slots.get_mut(slot as usize) {
             s.entry = None;
+            s.hash = 0;
+            s.exec_slot = NONE_IDX;
         }
         self.seen_free.push(slot);
         Some(entry.order_key)
@@ -1018,6 +1325,8 @@ mod tests {
             needs_reconciliation: false,
             history_incomplete: false,
             unbounded_anchor: false,
+            adopted: false,
+            exec_inst_conflict_reported: false,
             cutover: None,
             last_exec_boundary: None,
             last_lifecycle_boundary: None,
@@ -1147,7 +1456,7 @@ mod tests {
 
         // Pre-anchor untrusted marking.
         pool.mark_order_pre_anchor_untrusted(k0.slot_index());
-        assert!(pool.get_exec(ex1.slot).expect("ex").pre_anchor_untrusted);
+        assert!(pool.is_exec_pre_anchor_untrusted(ex1.slot));
 
         // Purge cleans all slots in O(k).
         pool.purge_order(k0);

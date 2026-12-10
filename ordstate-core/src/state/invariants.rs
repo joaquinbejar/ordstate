@@ -471,6 +471,8 @@ mod tests {
             needs_reconciliation: false,
             history_incomplete: false,
             unbounded_anchor: false,
+            adopted: false,
+            exec_inst_conflict_reported: false,
             cutover: None,
             last_exec_boundary: None,
             last_lifecycle_boundary: None,

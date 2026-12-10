@@ -126,6 +126,10 @@ pub struct OrderState {
     pub history_incomplete: bool,
     /// Latched `true` when a boundaryless authoritative anchor occurred since last bounded cutover.
     pub unbounded_anchor: bool,
+    /// `true` when the order was created via `AdoptOrder` (unknown initial `exec_inst` may be filled once).
+    pub(crate) adopted: bool,
+    /// Latched `true` after a snapshot `exec_inst` conflict has already been reported once.
+    pub(crate) exec_inst_conflict_reported: bool,
     /// Authoritative snapshot inclusion boundary.
     pub cutover: Option<ObsBoundary>,
     /// Watermark of the latest applied execution or correction.

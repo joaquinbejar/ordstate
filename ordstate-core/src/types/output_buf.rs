@@ -96,6 +96,77 @@ impl<T: Copy> StagedOutputs<T> {
         Ok(self.len)
     }
 
+    /// Copies staged outputs into `dst` with optional side-effect suppression and arena-byte cap.
+    ///
+    /// # Errors
+    /// Returns [`StorageError::BufferTooSmall`] with exact `outputs_required` and
+    /// `arena_required` if `dst.len()` or `arena_cap` is insufficient.
+    #[inline]
+    pub fn flush_to_filtered(
+        &self,
+        dst: &mut [Option<T>],
+        arena_cap: usize,
+        suppress_side_effects: bool,
+        is_side_effect_fn: impl Fn(&T) -> bool,
+        arena_bytes_fn: impl Fn(&T) -> usize,
+    ) -> Result<usize, StorageError> {
+        let mut req_outputs = 0usize;
+        let mut req_arena = 0usize;
+        for item in self.items.iter().take(self.len).flatten() {
+            if suppress_side_effects && is_side_effect_fn(item) {
+                continue;
+            }
+            req_outputs += 1;
+            req_arena = req_arena.saturating_add(arena_bytes_fn(item));
+        }
+        if dst.len() < req_outputs || req_arena > arena_cap {
+            return Err(StorageError::BufferTooSmall {
+                outputs_required: req_outputs,
+                arena_required: req_arena,
+            });
+        }
+        let mut written = 0usize;
+        for item in self.items.iter().take(self.len).flatten() {
+            if suppress_side_effects && is_side_effect_fn(item) {
+                continue;
+            }
+            if let Some(slot) = dst.get_mut(written) {
+                *slot = Some(*item);
+            }
+            written += 1;
+        }
+        Ok(written)
+    }
+
+    /// Writes a single output with optional side-effect suppression and arena-byte cap.
+    ///
+    /// # Errors
+    /// Returns [`StorageError::BufferTooSmall`] if `dst` or `arena_cap` is insufficient.
+    #[inline]
+    pub fn flush_one_filtered(
+        item: T,
+        dst: &mut [Option<T>],
+        arena_cap: usize,
+        suppress_side_effects: bool,
+        is_side_effect_fn: impl Fn(&T) -> bool,
+        arena_bytes_fn: impl Fn(&T) -> usize,
+    ) -> Result<usize, StorageError> {
+        if suppress_side_effects && is_side_effect_fn(&item) {
+            return Ok(0);
+        }
+        let req_arena = arena_bytes_fn(&item);
+        if dst.is_empty() || req_arena > arena_cap {
+            return Err(StorageError::BufferTooSmall {
+                outputs_required: 1,
+                arena_required: req_arena,
+            });
+        }
+        if let Some(slot) = dst.first_mut() {
+            *slot = Some(item);
+        }
+        Ok(1)
+    }
+
     /// Iterates over staged outputs.
     #[inline]
     pub fn iter(&self) -> impl Iterator<Item = &T> {
