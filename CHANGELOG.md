@@ -6,6 +6,7 @@ All notable changes to `ordstate` are documented in this file.
 
 ### Added
 - **`ordstate-contingent` crate**: Pure, deterministic (`#![forbid(unsafe_code)]`, `#![deny(missing_docs)]`) contingent & multi-leg orchestration crate layered cleanly above `ordstate-core`, supporting **OCO** (One-Cancels-Other with `OcoCancelPolicy::{OnFirstFill, OnFullFill}` and simultaneous `DualFillAnomaly` detection), **OTO** (One-Triggers-Other with `TriggerPolicy::{OnFullFill, OnFirstFill}`), **Bracket (OTOCO)**, and **Native Multi-Leg (`MultiLegTracker`)** with per-leg fills, ratio-balance tracking, `LeggedOut` risk detection, and exact signed net cashflow accounting across both `ClientRegistry` and `VenueRegistry`.
+- **`ordstate-orderbook` crate**: `#![forbid(unsafe_code)]` integration bridge (`OrderBookVenue`) connecting `ordstate-core::VenueRegistry` and `ordstate-contingent` (OCO, OTO, Bracket, Multi-Leg) with [`orderbook-rs`](https://github.com/joaquinbejar/OrderBook-rs) live L3 matching.
 - Updated `docs/images/order-types-and-states-1.png` to reflect all 7 `OrdType`s, 7 `TimeInForce` values, 4 execution modifiers, and `ordstate-contingent` strategies.
 
 ## [1.1.0] - 2026-12-05
