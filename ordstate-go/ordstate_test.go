@@ -205,3 +205,207 @@ func TestClientLifecycleAndReplay(t *testing.T) {
 		t.Fatalf("replay client mismatch: %+v", rview)
 	}
 }
+
+func TestDayAndGtdOrdersWithExpireAt(t *testing.T) {
+	cfg := DefaultConfig(16)
+	reg, err := NewVenueRegistry(cfg)
+	if err != nil {
+		t.Fatalf("NewVenueRegistry: %v", err)
+	}
+	defer reg.Close()
+
+	// GTD with non-zero ExpireAt (without setting HasExpireAt explicitly).
+	out, err := reg.ClientNewOrder(VenueNewOrder{
+		ClOrdID:        "GTD-1",
+		ReportExecID:   "R-GTD-1",
+		InstrumentID:   "AAPL",
+		Side:           SideBuy,
+		OrdType:        OrdTypeLimit,
+		TIF:            TIFGtd,
+		TermPriceScale: 2,
+		TermQtyScale:   0,
+		Qty:            Qty{Mantissa: 100, Scale: 0},
+		LimitPx:        &Price{Mantissa: 10050, Scale: 2},
+		ExpireAt:       5000,
+		TS:             1000,
+	})
+	if err != nil {
+		t.Fatalf("Venue GTD ClientNewOrder failed: %v", err)
+	}
+	if out.OrderKey == 0 {
+		t.Fatalf("expected non-zero OrderKey for GTD order")
+	}
+
+	// DAY with non-zero ExpireAt.
+	out, err = reg.ClientNewOrder(VenueNewOrder{
+		ClOrdID:        "DAY-1",
+		ReportExecID:   "R-DAY-1",
+		InstrumentID:   "AAPL",
+		Side:           SideBuy,
+		OrdType:        OrdTypeLimit,
+		TIF:            TIFDay,
+		TermPriceScale: 2,
+		TermQtyScale:   0,
+		Qty:            Qty{Mantissa: 100, Scale: 0},
+		LimitPx:        &Price{Mantissa: 10050, Scale: 2},
+		ExpireAt:       5000,
+		TS:             1000,
+	})
+	if err != nil {
+		t.Fatalf("Venue DAY ClientNewOrder failed: %v", err)
+	}
+	if out.OrderKey == 0 {
+		t.Fatalf("expected non-zero OrderKey for DAY order")
+	}
+
+	// GTD with ExpireAt == 0 using HasExpireAt: true.
+	out, err = reg.ClientNewOrder(VenueNewOrder{
+		ClOrdID:        "GTD-ZERO",
+		ReportExecID:   "R-GTD-ZERO",
+		InstrumentID:   "AAPL",
+		Side:           SideBuy,
+		OrdType:        OrdTypeLimit,
+		TIF:            TIFGtd,
+		TermPriceScale: 2,
+		TermQtyScale:   0,
+		Qty:            Qty{Mantissa: 10, Scale: 0},
+		LimitPx:        &Price{Mantissa: 10050, Scale: 2},
+		HasExpireAt:    true,
+		ExpireAt:       0,
+		TS:             1000,
+	})
+	if err != nil {
+		t.Fatalf("Venue GTD (ExpireAt=0, HasExpireAt=true) failed: %v", err)
+	}
+	if out.OrderKey == 0 {
+		t.Fatalf("expected non-zero OrderKey for GTD-ZERO order")
+	}
+
+	// ClientRegistry SendNew with GTD and DAY.
+	cli, err := NewClientRegistry(cfg)
+	if err != nil {
+		t.Fatalf("NewClientRegistry: %v", err)
+	}
+	defer cli.Close()
+
+	cout, err := cli.SendNew(ClientNewOrder{
+		ClOrdID:        "C-GTD-1",
+		InstrumentID:   "NVDA",
+		Side:           SideBuy,
+		OrdType:        OrdTypeLimit,
+		TIF:            TIFGtd,
+		TermPriceScale: 2,
+		TermQtyScale:   0,
+		Qty:            Qty{Mantissa: 50, Scale: 0},
+		LimitPx:        &Price{Mantissa: 1250, Scale: 2},
+		ExpireAt:       5000,
+		TS:             1000,
+	})
+	if err != nil {
+		t.Fatalf("Client GTD SendNew failed: %v", err)
+	}
+	if cout.OrderKey == 0 {
+		t.Fatalf("expected non-zero OrderKey for client GTD order")
+	}
+
+	cout, err = cli.SendNew(ClientNewOrder{
+		ClOrdID:        "C-DAY-ZERO",
+		InstrumentID:   "NVDA",
+		Side:           SideBuy,
+		OrdType:        OrdTypeLimit,
+		TIF:            TIFDay,
+		TermPriceScale: 2,
+		TermQtyScale:   0,
+		Qty:            Qty{Mantissa: 50, Scale: 0},
+		LimitPx:        &Price{Mantissa: 1250, Scale: 2},
+		HasExpireAt:    true,
+		ExpireAt:       0,
+		TS:             1000,
+	})
+	if err != nil {
+		t.Fatalf("Client DAY (ExpireAt=0, HasExpireAt=true) SendNew failed: %v", err)
+	}
+	if cout.OrderKey == 0 {
+		t.Fatalf("expected non-zero OrderKey for client DAY-ZERO order")
+	}
+}
+
+func TestVenueWireRejectReturnsErrorAndOutputs(t *testing.T) {
+	cfg := DefaultConfig(16)
+	reg, err := NewVenueRegistry(cfg)
+	if err != nil {
+		t.Fatalf("NewVenueRegistry: %v", err)
+	}
+	defer reg.Close()
+
+	// 1. DAY order without ExpireAt triggers a wire reject (InvalidOrderParams = 7).
+	out, err := reg.ClientNewOrder(VenueNewOrder{
+		ClOrdID:        "DAY-NO-EXP",
+		ReportExecID:   "R-1",
+		InstrumentID:   "AAPL",
+		Side:           SideBuy,
+		OrdType:        OrdTypeLimit,
+		TIF:            TIFDay,
+		TermPriceScale: 2,
+		TermQtyScale:   0,
+		Qty:            Qty{Mantissa: 100, Scale: 0},
+		LimitPx:        &Price{Mantissa: 10050, Scale: 2},
+		TS:             1000,
+	})
+	if err == nil {
+		t.Fatalf("expected wire reject error for DAY without ExpireAt, got nil (out=%+v)", out)
+	}
+	if !errors.Is(err, ErrOrderRejected) {
+		t.Fatalf("expected errors.Is(err, ErrOrderRejected), got %v", err)
+	}
+	var rejErr *RejectError
+	if !errors.As(err, &rejErr) {
+		t.Fatalf("expected *RejectError, got %T", err)
+	}
+	if rejErr.ReasonCode == 0 {
+		t.Fatalf("expected non-zero ReasonCode for invalid params, got %+v", rejErr)
+	}
+	if len(out.Outputs) == 0 || out.Outputs[0].OrdStatus != OrdStatusRejected {
+		t.Fatalf("expected decoded EmitExecReport(Rejected) output, got %+v", out.Outputs)
+	}
+
+	// 2. Duplicate ClOrdID triggers a wire reject (DuplicateOrder = 6).
+	if _, err := reg.ClientNewOrder(VenueNewOrder{
+		ClOrdID:        "DUP-1",
+		ReportExecID:   "R-2",
+		InstrumentID:   "AAPL",
+		Side:           SideBuy,
+		OrdType:        OrdTypeLimit,
+		TIF:            TIFGtc,
+		TermPriceScale: 2,
+		TermQtyScale:   0,
+		Qty:            Qty{Mantissa: 100, Scale: 0},
+		LimitPx:        &Price{Mantissa: 10050, Scale: 2},
+		TS:             1000,
+	}); err != nil {
+		t.Fatalf("first DUP-1 order failed: %v", err)
+	}
+
+	out, err = reg.ClientNewOrder(VenueNewOrder{
+		ClOrdID:        "DUP-1",
+		ReportExecID:   "R-3",
+		InstrumentID:   "AAPL",
+		Side:           SideBuy,
+		OrdType:        OrdTypeLimit,
+		TIF:            TIFGtc,
+		TermPriceScale: 2,
+		TermQtyScale:   0,
+		Qty:            Qty{Mantissa: 100, Scale: 0},
+		LimitPx:        &Price{Mantissa: 10050, Scale: 2},
+		TS:             2000,
+	})
+	if !errors.Is(err, ErrOrderRejected) {
+		t.Fatalf("expected ErrOrderRejected for duplicate ClOrdID, got %v", err)
+	}
+	if !errors.As(err, &rejErr) || rejErr.ReasonCode != 6 {
+		t.Fatalf("expected DuplicateOrder (6), got %+v", rejErr)
+	}
+	if out.OrderKey != 0 || len(out.Outputs) != 1 || out.Outputs[0].ReasonCode != 6 {
+		t.Fatalf("unexpected duplicate reject outcome: %+v", out)
+	}
+}

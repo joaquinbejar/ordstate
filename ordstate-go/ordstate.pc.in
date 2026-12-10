@@ -4,6 +4,6 @@ libdir=@LIBDIR@
 
 Name: ordstate
 Description: Deterministic fixed-point order state machine C ABI 1.0
-Version: 1.1.0
+Version: 1.2.1
 Cflags: -I${includedir}
 Libs: ${libdir}/libordstate.a -lpthread -ldl -lm
