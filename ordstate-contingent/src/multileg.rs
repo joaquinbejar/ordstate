@@ -1,0 +1,535 @@
+//! Native multi-leg order tracking with **per-leg fills**, ratio-balance verification,
+//! *legged-out* anomaly detection, and exact fixed-point signed net cashflow accounting.
+//!
+//! Unlike single-order package combos (modeled as one [`ordstate_core::OrderState`] with a net
+//! price), `MultiLegTracker` coordinates `N >= 2` independent leg orders in `ClientRegistry` or
+//! `VenueRegistry` (e.g. vertical spreads, butterflies, iron condors, or cross-venue legs).
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use ordstate_core::prelude::{
+    ClOrdId, IdError, InstrumentId, NonZeroQty, OrdStatus, OrderKey, OrderView, Price, Side,
+    Timestamp,
+};
+use thiserror::Error;
+
+use crate::{ContingentAction, GroupId, LegRole};
+
+/// Monotonic identifier for a registered multi-leg strategy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct MultiLegId(pub u64);
+
+/// Zero-based index of a leg within a [`MultiLegOrder`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct LegId(pub u16);
+
+/// Lifecycle status of a [`MultiLegOrder`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MultiLegStatus {
+    /// No leg has recorded any fill yet and at least one leg is still open.
+    Working,
+    /// At least one leg has recorded fills and remaining legs are still open.
+    PartiallyFilled,
+    /// At least one leg closed short of the ratio achieved by another filled leg
+    /// (partial-leg execution risk requiring host/risk intervention).
+    LeggedOut,
+    /// Every leg reached its full target quantity (`cum_qty == target_qty`).
+    Filled,
+    /// Every leg terminated with zero fills.
+    Canceled,
+}
+
+impl MultiLegStatus {
+    /// Returns `true` when the multi-leg order is in a terminal state (`Filled`, `Canceled`,
+    /// or `LeggedOut` once all legs have terminated).
+    #[must_use]
+    pub const fn is_terminal(self) -> bool {
+        matches!(self, Self::Filled | Self::Canceled | Self::LeggedOut)
+    }
+}
+
+/// Specification of a single leg when registering a multi-leg strategy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MultiLegLegSpec {
+    /// Registry handle for this leg's individual order.
+    pub order_key: OrderKey,
+    /// Instrument identifier for this leg.
+    pub instrument_id: InstrumentId,
+    /// Side (`Buy` or `Sell`) of this leg.
+    pub side: Side,
+    /// Positive integer ratio of this leg within the strategy (e.g. `1`, `2`, `1` for a butterfly).
+    pub ratio: u32,
+    /// Target quantity for this leg (typically `strategy_qty * ratio`).
+    pub target_qty: NonZeroQty,
+}
+
+/// Tracked per-leg execution state inside a [`MultiLegOrder`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MultiLegLegState {
+    /// Zero-based leg index.
+    pub leg_id: LegId,
+    /// Underlying registry order handle.
+    pub order_key: OrderKey,
+    /// Instrument identifier.
+    pub instrument_id: InstrumentId,
+    /// Leg side.
+    pub side: Side,
+    /// Positive integer leg ratio.
+    pub ratio: u32,
+    /// Target quantity for this leg.
+    pub target_qty: NonZeroQty,
+    /// Cumulative executed quantity in `target_qty.scale()` raw units.
+    pub cum_qty_raw: i64,
+    /// Latest average fill price reported by `OrderView::avg_px()`.
+    pub avg_px: Option<Price>,
+    /// Cumulative notional (`i128`, raw fixed-point from `OrderView::notional`).
+    pub notional_raw: i128,
+    /// Latest observed FIX `OrdStatus`.
+    pub last_status: OrdStatus,
+    /// Whether this leg has reached a terminal `OrdStatus`.
+    pub is_terminal: bool,
+    /// Whether a cancel request has already been emitted via `cancel_remaining_legs`.
+    pub cancel_requested: bool,
+}
+
+impl MultiLegLegState {
+    /// Returns the number of complete strategy spread units executed on this leg
+    /// (`cum_qty_raw / ratio`).
+    #[must_use]
+    pub fn completed_units(&self) -> i64 {
+        self.cum_qty_raw / i64::from(self.ratio)
+    }
+
+    /// Returns the remaining unfilled raw quantity for this leg.
+    #[must_use]
+    pub fn remaining_qty_raw(&self) -> i64 {
+        (self.target_qty.mantissa() - self.cum_qty_raw).max(0)
+    }
+
+    /// Returns `true` when this leg has filled at least its full `target_qty`.
+    #[must_use]
+    pub fn is_fully_filled(&self) -> bool {
+        self.cum_qty_raw >= self.target_qty.mantissa()
+    }
+}
+
+/// Immutable snapshot of a tracked multi-leg strategy.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MultiLegOrder {
+    /// Unique multi-leg identifier.
+    pub id: MultiLegId,
+    /// Current aggregate lifecycle status.
+    pub status: MultiLegStatus,
+    /// Ordered per-leg state snapshots.
+    pub legs: Vec<MultiLegLegState>,
+}
+
+impl MultiLegOrder {
+    /// Returns `(min_completed_units, max_completed_units)` across all legs.
+    #[must_use]
+    pub fn unit_bounds(&self) -> (i64, i64) {
+        let mut min_u = i64::MAX;
+        let mut max_u = i64::MIN;
+        for leg in &self.legs {
+            let u = leg.completed_units();
+            if u < min_u {
+                min_u = u;
+            }
+            if u > max_u {
+                max_u = u;
+            }
+        }
+        (min_u, max_u)
+    }
+
+    /// Returns `true` if all legs have identical `completed_units()`.
+    #[must_use]
+    pub fn is_ratio_balanced(&self) -> bool {
+        let (min_u, max_u) = self.unit_bounds();
+        min_u == max_u
+    }
+
+    /// Computes exact signed net cashflow notional across all legs (`Sell` adds, `Buy` subtracts)
+    /// in raw `i128` units, returning `None` on overflow.
+    ///
+    /// Callers must ensure all legs share compatible accounting scales before comparing magnitudes.
+    #[must_use]
+    pub fn signed_net_notional_raw(&self) -> Option<i128> {
+        let mut acc: i128 = 0;
+        for leg in &self.legs {
+            let signed = match leg.side {
+                Side::Buy => leg.notional_raw.checked_neg()?,
+                Side::Sell => leg.notional_raw,
+            };
+            acc = acc.checked_add(signed)?;
+        }
+        Some(acc)
+    }
+}
+
+/// Deterministic event emitted by [`MultiLegTracker::on_order_update`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum MultiLegEvent {
+    /// A leg advanced its cumulative executed quantity.
+    LegFillProgress {
+        /// Owning multi-leg strategy.
+        multi_leg_id: MultiLegId,
+        /// Index of the leg that filled.
+        leg_id: LegId,
+        /// Registry handle of the leg.
+        order_key: OrderKey,
+        /// Updated cumulative executed quantity (raw units).
+        cum_qty_raw: i64,
+        /// Target quantity (raw units).
+        target_qty_raw: i64,
+    },
+    /// Legs currently have unequal completed spread units (`max_units > min_units`).
+    RatioImbalance {
+        /// Owning multi-leg strategy.
+        multi_leg_id: MultiLegId,
+        /// Minimum completed spread units across all legs.
+        min_units: i64,
+        /// Maximum completed spread units across all legs.
+        max_units: i64,
+    },
+    /// Critical risk event: at least one leg terminated without matching the executed ratio of
+    /// another filled leg (*legged-out* execution).
+    LeggedOut {
+        /// Affected multi-leg strategy.
+        multi_leg_id: MultiLegId,
+        /// Number of legs that recorded fills.
+        filled_legs: u16,
+        /// Number of legs that terminated short of the strategy's executed ratio.
+        short_legs: u16,
+    },
+    /// Every leg reached its full target quantity.
+    MultiLegFilled {
+        /// Completed multi-leg strategy.
+        multi_leg_id: MultiLegId,
+    },
+    /// Every leg terminated with zero fills.
+    MultiLegCanceled {
+        /// Canceled multi-leg strategy.
+        multi_leg_id: MultiLegId,
+    },
+}
+
+/// Errors returned by [`MultiLegTracker`].
+#[derive(Debug, Error, Clone, PartialEq, Eq)]
+pub enum MultiLegError {
+    /// Multi-leg strategies require at least 2 legs.
+    #[error("multi-leg strategy requires at least 2 legs, got {count}")]
+    TooFewLegs {
+        /// Number of legs supplied.
+        count: usize,
+    },
+    /// A leg was registered with `ratio == 0`.
+    #[error("leg at index {leg_index} has ratio 0")]
+    ZeroRatio {
+        /// Zero-based leg index.
+        leg_index: usize,
+    },
+    /// The same `OrderKey` was supplied twice in one registration call.
+    #[error("duplicate order key {0:?} in multi-leg registration")]
+    DuplicateOrderKey(OrderKey),
+    /// An `OrderKey` is already tracked by an active multi-leg strategy.
+    #[error("order key {key:?} is already bound to multi-leg {existing:?}")]
+    OrderAlreadyBound {
+        /// Conflicting order key.
+        key: OrderKey,
+        /// Existing owning multi-leg ID.
+        existing: MultiLegId,
+    },
+    /// The referenced multi-leg ID does not exist.
+    #[error("unknown multi-leg id {0:?}")]
+    UnknownMultiLeg(MultiLegId),
+    /// Cannot purge a multi-leg strategy while it is still active.
+    #[error("multi-leg {0:?} is not in a terminal state")]
+    NotTerminal(MultiLegId),
+    /// Quantity scale of an observed `OrderView` did not match the leg's `target_qty` scale.
+    #[error("leg quantity scale mismatch: expected {expected}, found {found}")]
+    ScaleMismatch {
+        /// Expected scale from `target_qty`.
+        expected: u8,
+        /// Observed scale from `OrderView::cum_executed`.
+        found: u8,
+    },
+    /// Deterministic cancel ID formatting failed.
+    #[error("failed to construct cancel ClOrdId: {0}")]
+    Id(#[from] IdError),
+}
+
+/// Pure, deterministic tracker for native multi-leg strategies with per-leg fills.
+#[derive(Debug, Default)]
+pub struct MultiLegTracker {
+    next_id: u64,
+    next_cancel_seq: u64,
+    orders: BTreeMap<MultiLegId, MultiLegOrder>,
+    order_index: BTreeMap<OrderKey, (MultiLegId, LegId)>,
+}
+
+impl MultiLegTracker {
+    /// Creates an empty [`MultiLegTracker`].
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Registers a multi-leg strategy consisting of `N >= 2` already-submitted leg orders.
+    ///
+    /// # Errors
+    /// Returns [`MultiLegError::TooFewLegs`], [`MultiLegError::ZeroRatio`],
+    /// [`MultiLegError::DuplicateOrderKey`], or [`MultiLegError::OrderAlreadyBound`].
+    pub fn register_multileg(
+        &mut self,
+        specs: &[MultiLegLegSpec],
+    ) -> Result<MultiLegId, MultiLegError> {
+        if specs.len() < 2 {
+            return Err(MultiLegError::TooFewLegs { count: specs.len() });
+        }
+
+        let mut seen = BTreeSet::new();
+        for (idx, spec) in specs.iter().enumerate() {
+            if spec.ratio == 0 {
+                return Err(MultiLegError::ZeroRatio { leg_index: idx });
+            }
+            if !seen.insert(spec.order_key) {
+                return Err(MultiLegError::DuplicateOrderKey(spec.order_key));
+            }
+            if let Some(&(existing, _)) = self.order_index.get(&spec.order_key) {
+                return Err(MultiLegError::OrderAlreadyBound {
+                    key: spec.order_key,
+                    existing,
+                });
+            }
+        }
+
+        self.next_id = self.next_id.wrapping_add(1).max(1);
+        let id = MultiLegId(self.next_id);
+
+        let mut legs = Vec::with_capacity(specs.len());
+        for (idx, spec) in specs.iter().enumerate() {
+            let leg_id = LegId(idx as u16);
+            self.order_index.insert(spec.order_key, (id, leg_id));
+            legs.push(MultiLegLegState {
+                leg_id,
+                order_key: spec.order_key,
+                instrument_id: spec.instrument_id,
+                side: spec.side,
+                ratio: spec.ratio,
+                target_qty: spec.target_qty,
+                cum_qty_raw: 0,
+                avg_px: None,
+                notional_raw: 0,
+                last_status: OrdStatus::PendingNew,
+                is_terminal: false,
+                cancel_requested: false,
+            });
+        }
+
+        self.orders.insert(
+            id,
+            MultiLegOrder {
+                id,
+                status: MultiLegStatus::Working,
+                legs,
+            },
+        );
+        Ok(id)
+    }
+
+    /// Returns a tracked multi-leg strategy by ID.
+    #[must_use]
+    pub fn get(&self, id: MultiLegId) -> Option<&MultiLegOrder> {
+        self.orders.get(&id)
+    }
+
+    /// Returns the multi-leg ID owning `order_key`, if any.
+    #[must_use]
+    pub fn multi_leg_for_order(&self, order_key: OrderKey) -> Option<MultiLegId> {
+        self.order_index.get(&order_key).map(|&(id, _)| id)
+    }
+
+    /// Returns the number of tracked multi-leg strategies.
+    #[must_use]
+    pub fn active_count(&self) -> usize {
+        self.orders.len()
+    }
+
+    /// Feeds an updated [`OrderView`] for `order_key` into the tracker.
+    ///
+    /// Orders not belonging to any registered multi-leg strategy are ignored and return an empty
+    /// event list.
+    ///
+    /// # Errors
+    /// Returns [`MultiLegError::ScaleMismatch`] if `view.cum_executed.scale()` differs from the
+    /// leg's registered `target_qty.scale()`.
+    pub fn on_order_update(
+        &mut self,
+        order_key: OrderKey,
+        view: &OrderView,
+    ) -> Result<Vec<MultiLegEvent>, MultiLegError> {
+        let mut events = Vec::new();
+        let Some(&(id, leg_id)) = self.order_index.get(&order_key) else {
+            return Ok(events);
+        };
+        let Some(order) = self.orders.get_mut(&id) else {
+            return Ok(events);
+        };
+        if matches!(
+            order.status,
+            MultiLegStatus::Filled | MultiLegStatus::Canceled
+        ) {
+            return Ok(events);
+        }
+
+        let leg = &mut order.legs[usize::from(leg_id.0)];
+        let expected_scale = leg.target_qty.scale();
+        let found_scale = view.cum_executed.scale();
+        if expected_scale != found_scale {
+            return Err(MultiLegError::ScaleMismatch {
+                expected: expected_scale,
+                found: found_scale,
+            });
+        }
+
+        let prev_cum = leg.cum_qty_raw;
+        leg.cum_qty_raw = view.cum_executed.mantissa();
+        leg.avg_px = view.avg_px;
+        leg.notional_raw = view.avg_px.map_or(0, |px| {
+            i128::from(leg.cum_qty_raw) * i128::from(px.mantissa())
+        });
+        leg.last_status = view.ord_status;
+        leg.is_terminal = matches!(
+            view.ord_status,
+            OrdStatus::Filled | OrdStatus::Canceled | OrdStatus::Rejected | OrdStatus::Expired
+        );
+
+        if leg.cum_qty_raw > prev_cum {
+            events.push(MultiLegEvent::LegFillProgress {
+                multi_leg_id: id,
+                leg_id,
+                order_key,
+                cum_qty_raw: leg.cum_qty_raw,
+                target_qty_raw: leg.target_qty.mantissa(),
+            });
+        }
+
+        // Recompute aggregate multi-leg state.
+        let all_filled = order.legs.iter().all(MultiLegLegState::is_fully_filled);
+        let all_terminal = order.legs.iter().all(|l| l.is_terminal);
+        let any_fill = order.legs.iter().any(|l| l.cum_qty_raw > 0);
+        let (min_units, max_units) = order.unit_bounds();
+
+        if all_filled {
+            order.status = MultiLegStatus::Filled;
+            events.push(MultiLegEvent::MultiLegFilled { multi_leg_id: id });
+            return Ok(events);
+        }
+
+        if all_terminal && !any_fill {
+            order.status = MultiLegStatus::Canceled;
+            events.push(MultiLegEvent::MultiLegCanceled { multi_leg_id: id });
+            return Ok(events);
+        }
+
+        // Check for legged-out condition: at least one leg has fills AND at least one leg has
+        // terminated with fewer completed spread units than the highest-filled leg (or zero fills).
+        let short_legs = order
+            .legs
+            .iter()
+            .filter(|l| l.is_terminal && l.completed_units() < max_units)
+            .count() as u16;
+        let filled_legs = order.legs.iter().filter(|l| l.cum_qty_raw > 0).count() as u16;
+
+        if any_fill && short_legs > 0 {
+            let was_legged_out = order.status == MultiLegStatus::LeggedOut;
+            order.status = MultiLegStatus::LeggedOut;
+            if !was_legged_out {
+                events.push(MultiLegEvent::LeggedOut {
+                    multi_leg_id: id,
+                    filled_legs,
+                    short_legs,
+                });
+            }
+            return Ok(events);
+        }
+
+        if any_fill {
+            order.status = MultiLegStatus::PartiallyFilled;
+            if max_units > min_units {
+                events.push(MultiLegEvent::RatioImbalance {
+                    multi_leg_id: id,
+                    min_units,
+                    max_units,
+                });
+            }
+        } else {
+            order.status = MultiLegStatus::Working;
+        }
+
+        Ok(events)
+    }
+
+    /// Emits deterministic [`ContingentAction::CancelOrder`] actions for all non-terminal legs
+    /// of `id` that have not already been requested to cancel (for example, to unwind remaining
+    /// open legs after a `LeggedOut` event or an operator cancel).
+    ///
+    /// # Errors
+    /// Returns [`MultiLegError::UnknownMultiLeg`] or [`MultiLegError::Id`].
+    pub fn cancel_remaining_legs(
+        &mut self,
+        id: MultiLegId,
+        ts: Timestamp,
+    ) -> Result<Vec<ContingentAction>, MultiLegError> {
+        let mut to_cancel = Vec::new();
+        {
+            let order = self
+                .orders
+                .get_mut(&id)
+                .ok_or(MultiLegError::UnknownMultiLeg(id))?;
+            for leg in &mut order.legs {
+                if !leg.is_terminal && !leg.cancel_requested {
+                    leg.cancel_requested = true;
+                    to_cancel.push(leg.order_key);
+                }
+            }
+        }
+
+        let mut actions = Vec::with_capacity(to_cancel.len());
+        for order_key in to_cancel {
+            self.next_cancel_seq = self.next_cancel_seq.wrapping_add(1).max(1);
+            let raw = format!("MLCXL-{}-{}", id.0, self.next_cancel_seq);
+            let req_cl_ord_id = ClOrdId::try_new(raw.as_bytes())?;
+            actions.push(ContingentAction::CancelOrder {
+                group_id: GroupId(id.0),
+                role: LegRole::Child,
+                order_key,
+                req_cl_ord_id,
+                ts,
+            });
+        }
+        Ok(actions)
+    }
+
+    /// Purges a terminal multi-leg strategy (`Filled`, `Canceled`, or `LeggedOut` with all legs
+    /// terminal) from memory and releases its `OrderKey` index bindings.
+    ///
+    /// # Errors
+    /// Returns [`MultiLegError::UnknownMultiLeg`] or [`MultiLegError::NotTerminal`].
+    pub fn purge_terminal(&mut self, id: MultiLegId) -> Result<(), MultiLegError> {
+        let Some(order) = self.orders.get(&id) else {
+            return Err(MultiLegError::UnknownMultiLeg(id));
+        };
+        if !order.status.is_terminal() || !order.legs.iter().all(|l| l.is_terminal) {
+            return Err(MultiLegError::NotTerminal(id));
+        }
+        if let Some(removed) = self.orders.remove(&id) {
+            for leg in removed.legs {
+                self.order_index.remove(&leg.order_key);
+            }
+        }
+        Ok(())
+    }
+}

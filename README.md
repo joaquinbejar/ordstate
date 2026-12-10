@@ -24,7 +24,7 @@ A deterministic, zero-allocation, embeddable order state machine written in Rust
 - **Exact Fixed-Point Financial Arithmetic**: Pure integer fixed-point quantities (`Qty`, `NonZeroQty`, `i64` with explicit scale `0..=12`), prices (`Price`), and `i128` accumulated notional (`RawNotional`) with checked arithmetic—zero floating-point rounding and zero silent saturation.
 - **Pure & Deterministic Core**: `ordstate-core` enforces `#![forbid(unsafe_code)]` and `#![deny(missing_docs)]`, performs no I/O, holds no global mutable state, reads no wall clocks, and ships a canonical input-log replay codec (`REPLAY_SCHEMA_VERSION = 3`) with a deterministic SHA-256 `config_digest`.
 - **Polyglot Native ABI (`1.0`) & Language Packages**: `ordstate-ffi` exports 65 `extern "C"` symbols with an auto-generated C11 header (`ordstate.h`), a zero-overhead C++20 RAII wrapper (`ordstate.hpp`), native Python `abi3` wheels (`ordstate` on PyPI), an idiomatic Go module (`github.com/joaquinbejar/ordstate/ordstate-go`), and Java 22 Panama Foreign Function & Memory (FFM) support.
-- **Contingent Order Orchestration (`ordstate-contingent`)**: Pure, deterministic `#![forbid(unsafe_code)]` orchestrator layered cleanly above `ordstate-core` supporting **OCO** (One-Cancels-Other with `OnFirstFill` / `OnFullFill` policies and `DualFillAnomaly` race detection), **OTO** (One-Triggers-Other), and **Bracket (OTOCO)** across both `ClientRegistry` and `VenueRegistry`.
+- **Contingent & Multi-Leg Orchestration (`ordstate-contingent`)**: Pure, deterministic `#![forbid(unsafe_code)]` orchestrator layered cleanly above `ordstate-core` supporting **OCO** (One-Cancels-Other with `OnFirstFill` / `OnFullFill` policies and `DualFillAnomaly` race detection), **OTO** (One-Triggers-Other), **Bracket (OTOCO)**, and **Native Multi-Leg (`MultiLegTracker`)** with per-leg fills, ratio tracking, `LeggedOut` detection, and exact signed net cashflow notional across both `ClientRegistry` and `VenueRegistry`.
 - **Machine-Checked Specifications**: Exhaustive transition tables (`docs/transitions.md`, 701 generated transitions), C11 `_Static_assert` layout canaries across all 60 concrete ABI structs (plus 2 opaque handles), Miri verification, AddressSanitizer/UBSan test suites, and 5 `cargo-fuzz` targets.
 
 ## Design Goals
@@ -49,7 +49,7 @@ A deterministic, zero-allocation, embeddable order state machine written in Rust
 - Matching engines, price-level L2/L3 order books, or market data ingestion.
 - Pre-trade risk engines, buying-power checks, or instrument tick/lot registries (handled by the host at the two-phase venue admission seam).
 - Order routing, FIX session/network framing, broker adapters, persistence/WAL storage, position keeping, P&L, or fees.
-- Native per-leg multi-leg transitions inside `ordstate-core` (contingent orchestration for OCO, OTO, and Bracket orders is provided as a separate pure layer in [`ordstate-contingent`](ordstate-contingent/)).
+- Native per-leg multi-leg transitions inside `ordstate-core` (contingent orchestration for OCO, OTO, Bracket, and native per-leg Multi-Leg strategies is provided as a separate pure layer in [`ordstate-contingent`](ordstate-contingent/)).
 - Async runtimes, threads, internal locks, wall clocks, or global mutable state.
 
 ## Supported Orders
@@ -218,7 +218,7 @@ ordstate-ffi (cdylib + staticlib; ONLY crate with unsafe; 65 C11 symbols)
 ordstate-core (pure Rust; #![forbid(unsafe_code)]; no I/O, clocks, threads, async)
       ▲
       │  Rust crate dependency
-ordstate-contingent (pure Rust; OCO, OTO, Bracket / OTOCO orchestration)
+ordstate-contingent (pure Rust; OCO, OTO, Bracket, Multi-Leg per-leg fills)
 ```
 
 ```text
@@ -233,7 +233,7 @@ ordstate/
 │   │   └── replay/         # Canonical binary input codec + SHA-256 config_digest
 │   ├── benches/            # Criterion latency benchmarks + p50/p99 percentile suite
 │   └── tests/              # Transition tables, property tests, trace replay harness
-├── ordstate-contingent/    # Pure Rust contingent orchestrator (OCO, OTO, Bracket / OTOCO)
+├── ordstate-contingent/    # Pure Rust orchestrator (OCO, OTO, Bracket, Multi-Leg per-leg fills)
 ├── ordstate-ffi/           # C11 FFI crate (65 exported symbols, panic-safe boundary)
 │   ├── include/ordstate.h  # cbindgen-generated C11 header
 │   └── tests/              # C11 (ASan/UBSan + layout canaries), Go (cgo -race), Java 22 (FFM), zero-alloc
