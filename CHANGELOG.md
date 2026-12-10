@@ -2,7 +2,9 @@
 
 All notable changes to `ordstate` are documented in this file.
 
-## [Unreleased]
+## [1.2.0] - 2026-12-10
+
+Additive feature release on **C ABI `1.0`** and **Replay Schema `v3`** (100% backwards-compatible with `1.0.0` / `1.1.0`).
 
 ### Added
 - **`ordstate-contingent` crate**: Pure, deterministic (`#![forbid(unsafe_code)]`, `#![deny(missing_docs)]`) contingent & multi-leg orchestration crate layered cleanly above `ordstate-core`, supporting **OCO** (One-Cancels-Other with `OcoCancelPolicy::{OnFirstFill, OnFullFill}` and simultaneous `DualFillAnomaly` detection), **OTO** (One-Triggers-Other with `TriggerPolicy::{OnFullFill, OnFirstFill}`), **Bracket (OTOCO)**, and **Native Multi-Leg (`MultiLegTracker`)** with per-leg fills, ratio-balance tracking, `LeggedOut` risk detection, and exact signed net cashflow accounting across both `ClientRegistry` and `VenueRegistry`.
