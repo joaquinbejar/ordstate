@@ -8,8 +8,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use ordstate_core::prelude::{
-    ClOrdId, IdError, InstrumentId, NonZeroQty, OrdStatus, OrderKey, OrderView, Price, Side,
-    Timestamp,
+    ClOrdId, IdError, InstrumentId, NonZeroQty, OrdStatus, OrderKey, OrderView, Price, RawNotional,
+    Side, Timestamp,
 };
 use thiserror::Error;
 
@@ -359,6 +359,9 @@ impl MultiLegTracker {
 
     /// Feeds an updated [`OrderView`] for `order_key` into the tracker.
     ///
+    /// When exact cashflow accounting is required across non-integer average fill prices, prefer
+    /// [`Self::on_order_update_with_notional`] using `registry.order_notional(order_key)`.
+    ///
     /// Orders not belonging to any registered multi-leg strategy are ignored and return an empty
     /// event list.
     ///
@@ -369,6 +372,31 @@ impl MultiLegTracker {
         &mut self,
         order_key: OrderKey,
         view: &OrderView,
+    ) -> Result<Vec<MultiLegEvent>, MultiLegError> {
+        self.on_order_update_inner(order_key, view, None)
+    }
+
+    /// Feeds an updated [`OrderView`] together with the exact cumulative execution notional
+    /// (`registry.order_notional(order_key)`) into the tracker, avoiding average-price rounding
+    /// drift in [`MultiLegOrder::signed_net_notional_raw`].
+    ///
+    /// # Errors
+    /// Returns [`MultiLegError::ScaleMismatch`] if `view.cum_executed.scale()` differs from the
+    /// leg's registered `target_qty.scale()`.
+    pub fn on_order_update_with_notional(
+        &mut self,
+        order_key: OrderKey,
+        view: &OrderView,
+        exact_notional: RawNotional,
+    ) -> Result<Vec<MultiLegEvent>, MultiLegError> {
+        self.on_order_update_inner(order_key, view, Some(exact_notional))
+    }
+
+    fn on_order_update_inner(
+        &mut self,
+        order_key: OrderKey,
+        view: &OrderView,
+        exact_notional: Option<RawNotional>,
     ) -> Result<Vec<MultiLegEvent>, MultiLegError> {
         let mut events = Vec::new();
         let Some(&(id, leg_id)) = self.order_index.get(&order_key) else {
@@ -395,32 +423,71 @@ impl MultiLegTracker {
         }
 
         let prev_cum = leg.cum_qty_raw;
-        leg.cum_qty_raw = view.cum_executed.mantissa();
-        leg.avg_px = view.avg_px;
-        leg.notional_raw = view.avg_px.map_or(0, |px| {
-            i128::from(leg.cum_qty_raw) * i128::from(px.mantissa())
-        });
-        leg.last_status = view.ord_status;
-        leg.is_terminal = matches!(
+        let prev_terminal = leg.is_terminal;
+        let new_cum = view.cum_executed.mantissa();
+        let new_notional = match exact_notional {
+            Some(n) => n.get(),
+            None => view
+                .avg_px
+                .map_or(0, |px| i128::from(new_cum) * i128::from(px.mantissa())),
+        };
+        let new_terminal = matches!(
             view.ord_status,
             OrdStatus::Filled | OrdStatus::Canceled | OrdStatus::Rejected | OrdStatus::Expired
         );
 
-        if leg.cum_qty_raw > prev_cum {
+        leg.cum_qty_raw = new_cum;
+        leg.avg_px = view.avg_px;
+        leg.notional_raw = new_notional;
+        leg.last_status = view.ord_status;
+        leg.is_terminal = new_terminal;
+
+        // O(1) fast path: if neither cumulative execution quantity nor terminal state changed,
+        // aggregate multi-leg status and unit bounds are invariant.
+        if new_cum == prev_cum && new_terminal == prev_terminal {
+            return Ok(events);
+        }
+
+        if new_cum > prev_cum {
             events.push(MultiLegEvent::LegFillProgress {
                 multi_leg_id: id,
                 leg_id,
                 order_key,
-                cum_qty_raw: leg.cum_qty_raw,
+                cum_qty_raw: new_cum,
                 target_qty_raw: leg.target_qty.mantissa(),
             });
         }
 
-        // Recompute aggregate multi-leg state.
-        let all_filled = order.legs.iter().all(MultiLegLegState::is_fully_filled);
-        let all_terminal = order.legs.iter().all(|l| l.is_terminal);
-        let any_fill = order.legs.iter().any(|l| l.cum_qty_raw > 0);
-        let (min_units, max_units) = order.unit_bounds();
+        // Single-pass aggregate scan over all legs.
+        let mut all_filled = true;
+        let mut all_terminal = true;
+        let mut any_terminal = false;
+        let mut filled_legs: u16 = 0;
+        let mut min_units = i64::MAX;
+        let mut max_units = i64::MIN;
+
+        for l in &order.legs {
+            if !l.is_fully_filled() {
+                all_filled = false;
+            }
+            if l.is_terminal {
+                any_terminal = true;
+            } else {
+                all_terminal = false;
+            }
+            if l.cum_qty_raw > 0 {
+                filled_legs = filled_legs.saturating_add(1);
+            }
+            let u = l.completed_units();
+            if u < min_units {
+                min_units = u;
+            }
+            if u > max_units {
+                max_units = u;
+            }
+        }
+
+        let any_fill = filled_legs > 0;
 
         if all_filled {
             order.status = MultiLegStatus::Filled;
@@ -434,26 +501,25 @@ impl MultiLegTracker {
             return Ok(events);
         }
 
-        // Check for legged-out condition: at least one leg has fills AND at least one leg has
-        // terminated with fewer completed spread units than the highest-filled leg (or zero fills).
-        let short_legs = order
-            .legs
-            .iter()
-            .filter(|l| l.is_terminal && l.completed_units() < max_units)
-            .count() as u16;
-        let filled_legs = order.legs.iter().filter(|l| l.cum_qty_raw > 0).count() as u16;
-
-        if any_fill && short_legs > 0 {
-            let was_legged_out = order.status == MultiLegStatus::LeggedOut;
-            order.status = MultiLegStatus::LeggedOut;
-            if !was_legged_out {
-                events.push(MultiLegEvent::LeggedOut {
-                    multi_leg_id: id,
-                    filled_legs,
-                    short_legs,
-                });
+        // Check for legged-out condition only if at least one leg is terminal and at least one filled.
+        if any_fill && any_terminal {
+            let short_legs = order
+                .legs
+                .iter()
+                .filter(|l| l.is_terminal && l.completed_units() < max_units)
+                .count() as u16;
+            if short_legs > 0 {
+                let was_legged_out = order.status == MultiLegStatus::LeggedOut;
+                order.status = MultiLegStatus::LeggedOut;
+                if !was_legged_out {
+                    events.push(MultiLegEvent::LeggedOut {
+                        multi_leg_id: id,
+                        filled_legs,
+                        short_legs,
+                    });
+                }
+                return Ok(events);
             }
-            return Ok(events);
         }
 
         if any_fill {

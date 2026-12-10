@@ -2,6 +2,25 @@
 
 All notable changes to `ordstate` are documented in this file.
 
+## [1.2.1] - 2026-12-10
+
+Patch release on **C ABI `1.0`** and **Replay Schema `v3`** fixing all 7 correctness, ergonomics, and performance issues across `ordstate-core`, `ordstate-contingent`, and `ordstate-orderbook`.
+
+### Added
+- **`VenueRegistry::order_notional` & `ClientRegistry::order_notional`** (and `RawNotional` re-exported in `ordstate_core::prelude`) for exact cumulative execution notional access without changing `OrderView` or C ABI `1.0`.
+- **`MultiLegTracker::on_order_update_with_notional`** for exact multi-leg cashflow accounting across non-integer average fill prices (#18).
+- **`OrderBookVenue::purge_terminal_order`** (plus `purge_terminal_contingent_group` and `purge_terminal_multileg`) for bounded-slab reclamation (#17).
+- **`OrderBookVenue::submit_limit_with_expiry`** for explicit `TimeInForce::Day` and `TimeInForce::Gtd` deadlines (#19).
+
+### Fixed
+- **`ordstate-orderbook` preflight ledger capacity check (#14)**: validates taker and reachable resting maker `ledger_remaining_share` before matching on `OrderBook`, preventing book/registry divergence on `LedgerCapacityExceeded`.
+- **`ordstate-orderbook` immediately matched icebergs (#15)**: uses `OrderBook::add_order_with_result` to propagate all immediate iceberg fills (full and partial) to `VenueRegistry` and contingent/multi-leg cascades.
+- **`ordstate-orderbook` unfillable FOK rejection (#16)**: stages `ClientNewOrder` and submits to `OrderBook` before `EngineAcceptNew`, resolving rejected FOKs to terminal `Rejected` and removing active book mappings.
+- **`ordstate-orderbook` DAY orders without `expire_at` (#19)**: rejected upfront with a clear `BridgeError::Unsupported` before touching `VenueRegistry` or `OrderBook`.
+
+### Performance
+- **`MultiLegTracker::on_order_update` (#20)**: O(1) fast path when a leg's cumulative quantity and terminal state are unchanged, and consolidated single-pass aggregate scan on real changes.
+
 ## [1.2.0] - 2026-12-10
 
 Additive feature release on **C ABI `1.0`** and **Replay Schema `v3`** (100% backwards-compatible with `1.0.0` / `1.1.0`).

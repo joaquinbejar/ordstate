@@ -1,6 +1,6 @@
 [package]
 name = "ordstate-orderbook"
-version = "1.2.0"
+version = "1.2.1"
 edition = "2024"
 rust-version = "1.95"
 license = "MIT"
@@ -13,8 +13,8 @@ keywords = ["trading", "orderbook", "oms", "matching-engine", "fix"]
 categories = ["finance", "data-structures"]
 
 [dependencies]
-ordstate-core = { path = "../ordstate-core", version = "1.2.0" }
-ordstate-contingent = { path = "../ordstate-contingent", version = "1.2.0" }
+ordstate-core = { path = "../ordstate-core", version = "1.2.1" }
+ordstate-contingent = { path = "../ordstate-contingent", version = "1.2.1" }
 orderbook-rs = "0.16"
 pricelevel = "0.10"
 thiserror = "2"

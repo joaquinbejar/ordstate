@@ -6,7 +6,7 @@ use ordstate_contingent::{
     OcoCancelPolicy, TriggerPolicy,
 };
 use ordstate_core::prelude::*;
-use ordstate_orderbook::OrderBookVenue;
+use ordstate_orderbook::{BridgeError, OrderBookVenue};
 
 fn child_limit(cl_id: &str, symbol: &str, side: Side, qty: i64, limit_px: i64) -> ChildOrderSpec {
     ChildOrderSpec {
@@ -234,4 +234,249 @@ fn live_orderbook_iceberg_and_multileg_tracking() {
             .signed_net_notional_raw(),
         Some(1_520_000)
     );
+}
+
+#[test]
+fn issue_14_preflight_ledger_capacity_prevents_book_registry_divergence() {
+    let mut cfg = RegistryConfig::for_orders(16, [1; 16]);
+    cfg.max_execs_per_order = 1;
+    let mut venue = OrderBookVenue::try_new("AAPL", 0, 0, cfg).expect("venue");
+
+    // Rest a GTC sell of 2 at tick 100.
+    let maker = venue
+        .submit_limit("M-1", Side::Sell, 2, 100, TimeInForce::Gtc, Timestamp(10))
+        .expect("maker");
+
+    // First market buy of 1 succeeds (uses maker's single ledger slot).
+    let b1 = venue
+        .submit_market("B-1", Side::Buy, 1, Timestamp(20))
+        .expect("b1");
+    assert_eq!(b1.trade_count, 1);
+    assert_eq!(
+        venue
+            .view(maker.order_key)
+            .expect("m")
+            .cum_executed
+            .mantissa(),
+        1
+    );
+    assert_eq!(venue.book().best_ask(), Some(100));
+
+    // Second market buy of 1 MUST fail preflight with LedgerCapacityExceeded BEFORE matching!
+    let err = venue
+        .submit_market("B-2", Side::Buy, 1, Timestamp(30))
+        .expect_err("must fail preflight");
+    assert!(matches!(
+        err,
+        BridgeError::Ordstate(OrdstateError::Storage(
+            StorageError::LedgerCapacityExceeded { .. }
+        ))
+    ));
+
+    // Book and registry remain 100% consistent: ask of 1 at 100 is STILL on the book!
+    assert_eq!(venue.book().best_ask(), Some(100));
+    assert_eq!(
+        venue.view(maker.order_key).expect("m").ord_status,
+        OrdStatus::PartiallyFilled
+    );
+    assert_eq!(
+        venue
+            .view(maker.order_key)
+            .expect("m")
+            .cum_executed
+            .mantissa(),
+        1
+    );
+}
+
+#[test]
+fn issue_15_immediately_matched_iceberg_propagates_trades_to_registry() {
+    let mut venue = OrderBookVenue::try_new("AAPL", 0, 0, RegistryConfig::for_orders(16, [2; 16]))
+        .expect("venue");
+
+    // Rest GTC sell of 2 at tick 100.
+    let maker = venue
+        .submit_limit("S-1", Side::Sell, 2, 100, TimeInForce::Gtc, Timestamp(10))
+        .expect("maker");
+
+    // Submit crossing GTC buy iceberg (visible 1, hidden 1) at tick 100 -> full immediate match!
+    let ice = venue
+        .submit_iceberg(
+            "ICE-B",
+            Side::Buy,
+            1,
+            1,
+            100,
+            TimeInForce::Gtc,
+            Timestamp(20),
+        )
+        .expect("iceberg");
+
+    assert_eq!(ice.trade_count, 1);
+    assert_eq!(venue.book().best_ask(), None);
+    assert_eq!(venue.book().best_bid(), None);
+    assert_eq!(
+        venue.view(maker.order_key).expect("m").ord_status,
+        OrdStatus::Filled
+    );
+    assert_eq!(
+        venue
+            .view(maker.order_key)
+            .expect("m")
+            .cum_executed
+            .mantissa(),
+        2
+    );
+    assert_eq!(
+        venue.view(ice.order_key).expect("i").ord_status,
+        OrdStatus::Filled
+    );
+    assert_eq!(
+        venue
+            .view(ice.order_key)
+            .expect("i")
+            .cum_executed
+            .mantissa(),
+        2
+    );
+
+    // Also verify partial immediate match + resting remainder on an iceberg.
+    let maker2 = venue
+        .submit_limit("S-2", Side::Sell, 1, 100, TimeInForce::Gtc, Timestamp(30))
+        .expect("maker2");
+    let ice2 = venue
+        .submit_iceberg(
+            "ICE-B2",
+            Side::Buy,
+            2,
+            3,
+            100,
+            TimeInForce::Gtc,
+            Timestamp(40),
+        )
+        .expect("iceberg2");
+    assert_eq!(ice2.trade_count, 1);
+    assert_eq!(
+        venue.view(maker2.order_key).expect("m2").ord_status,
+        OrdStatus::Filled
+    );
+    assert_eq!(
+        venue.view(ice2.order_key).expect("i2").ord_status,
+        OrdStatus::PartiallyFilled
+    );
+    assert_eq!(
+        venue
+            .view(ice2.order_key)
+            .expect("i2")
+            .cum_executed
+            .mantissa(),
+        1
+    );
+    assert_eq!(venue.book().best_bid(), Some(100));
+}
+
+#[test]
+fn issue_16_unfillable_fok_resolves_to_rejected_with_no_live_order_or_mapping() {
+    let mut venue = OrderBookVenue::try_new("AAPL", 0, 0, RegistryConfig::for_orders(16, [3; 16]))
+        .expect("venue");
+
+    let maker = venue
+        .submit_limit("S-1", Side::Sell, 1, 100, TimeInForce::Gtc, Timestamp(10))
+        .expect("maker");
+    assert_eq!(venue.mapped_order_count(), 1);
+
+    // Unfillable FOK buy of 2 against resting ask of 1 -> rejected cleanly.
+    let err = venue
+        .submit_limit("FOK-B", Side::Buy, 2, 100, TimeInForce::Fok, Timestamp(20))
+        .expect_err("unfillable FOK must error");
+    assert!(matches!(err, BridgeError::OrderBook(_)));
+
+    // Resting liquidity untouched, no active mapping left behind, and no live taker in registry.
+    assert_eq!(venue.book().best_ask(), Some(100));
+    assert_eq!(
+        venue.view(maker.order_key).expect("m").ord_status,
+        OrdStatus::New
+    );
+    assert_eq!(venue.mapped_order_count(), 1);
+    let fok_key = venue
+        .registry()
+        .resolve_cl_ord_id(&ClOrdId::try_new(b"FOK-B").expect("cl"))
+        .expect("fok key recorded");
+    assert_eq!(
+        venue.view(fok_key).expect("fok").ord_status,
+        OrdStatus::Rejected
+    );
+    assert_eq!(venue.book_id(fok_key), None);
+}
+
+#[test]
+fn issue_17_purge_terminal_order_reclaims_slab_and_mappings() {
+    let mut venue = OrderBookVenue::try_new("AAPL", 0, 0, RegistryConfig::for_orders(2, [4; 16]))
+        .expect("venue");
+
+    for i in 0..10u64 {
+        let cl_id = format!("O-{i}");
+        let cxl_id = format!("CXL-{i}");
+        let sub = venue
+            .submit_limit(
+                &cl_id,
+                Side::Buy,
+                10,
+                100,
+                TimeInForce::Gtc,
+                Timestamp(i * 10 + 1),
+            )
+            .expect("submit");
+        let _ = venue
+            .cancel_order(sub.order_key, &cxl_id, Timestamp(i * 10 + 2))
+            .expect("cancel");
+        venue
+            .purge_terminal_order(sub.order_key, true, Timestamp(i * 10 + 3))
+            .expect("purge");
+        assert_eq!(venue.mapped_order_count(), 0);
+        assert_eq!(venue.book().best_bid(), None);
+    }
+}
+
+#[test]
+fn issue_19_day_orders_require_explicit_expiry_and_succeed_with_submit_limit_with_expiry() {
+    let mut venue = OrderBookVenue::try_new("AAPL", 0, 0, RegistryConfig::for_orders(8, [5; 16]))
+        .expect("venue");
+
+    // submit_limit with Day (no expire_at) fails cleanly BEFORE touching registry or book.
+    let err = venue
+        .submit_limit(
+            "DAY-BAD",
+            Side::Buy,
+            10,
+            100,
+            TimeInForce::Day,
+            Timestamp(10),
+        )
+        .expect_err("DAY without expire_at must fail");
+    assert!(matches!(err, BridgeError::Unsupported(_)));
+    assert_eq!(venue.mapped_order_count(), 0);
+    assert_eq!(venue.book().best_bid(), None);
+
+    // submit_limit_with_expiry with explicit expire_at succeeds cleanly!
+    let ok = venue
+        .submit_limit_with_expiry(
+            "DAY-OK",
+            Side::Buy,
+            10,
+            100,
+            TimeInForce::Day,
+            Some(Timestamp(86_400_000_000_000)),
+            Timestamp(20),
+        )
+        .expect("DAY with expire_at");
+    assert_eq!(
+        venue.view(ok.order_key).expect("v").ord_status,
+        OrdStatus::New
+    );
+    assert_eq!(
+        venue.view(ok.order_key).expect("v").expire_at,
+        Some(Timestamp(86_400_000_000_000))
+    );
+    assert_eq!(venue.book().best_bid(), Some(100));
 }
