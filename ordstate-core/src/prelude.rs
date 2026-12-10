@@ -12,7 +12,7 @@ pub use crate::types::enums::{
     ExecType, LocalRejectReason, OrdRejReason, OrdStatus, OrdType, QueryReason, ReconcileReason,
     ReportedStatus, Side, TimeInForce,
 };
-pub use crate::types::fixed::{MAX_SCALE, NonZeroQty, Price, Qty};
+pub use crate::types::fixed::{MAX_SCALE, NonZeroQty, Price, Qty, RawNotional};
 pub use crate::types::ids::{
     ClOrdId, ExecId, ExtId, InstrumentId, MAX_EXT_ID_LEN, ObsBoundary, OrderKey, OrderRef, SeqNum,
     UserData, VenueOrderId,

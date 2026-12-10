@@ -11,7 +11,7 @@ from ordstate import (
 
 
 def test_version_and_fixed_point():
-    assert __version__ == "1.2.0"
+    assert __version__ == "1.2.1"
 
     p1 = Price.from_str("101.25")
     p2 = Price(1012500, 4)

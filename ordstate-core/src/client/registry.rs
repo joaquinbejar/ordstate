@@ -197,6 +197,15 @@ impl ClientRegistry {
         ))
     }
 
+    /// Returns the exact cumulative execution notional (`RawNotional`) for `key`.
+    ///
+    /// # Errors
+    /// Returns [`OrdstateError::Storage`] (`StaleOrderKey`) if `key` is not live.
+    #[inline]
+    pub fn order_notional(&self, key: OrderKey) -> Result<RawNotional, OrdstateError> {
+        Ok(self.slab.get(key)?.notional)
+    }
+
     /// Returns the active `ClOrdId` for `key`.
     ///
     /// # Errors

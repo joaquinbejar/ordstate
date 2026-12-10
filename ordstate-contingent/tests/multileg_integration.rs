@@ -531,3 +531,217 @@ fn multileg_all_canceled_and_error_invariants() {
         MultiLegStatus::Canceled
     );
 }
+
+#[test]
+fn issue_18_exact_notional_preserves_non_integer_average_cashflow() {
+    let mut reg = ClientRegistry::try_new(RegistryConfig::for_orders(8, [0xA5; 16])).expect("reg");
+    let mut tracker = MultiLegTracker::new();
+    let mut buf = [None; MAX_OUTPUTS_PER_CALL];
+
+    // Unit price/qty scales (scale = 0):
+    // Buy leg: 1 @ 100 and 1 @ 101 => exact notional = 201 (avg_px rounds half-even to 100!).
+    // Sell leg: 1 @ 100 => exact notional = 100.
+    // Exact signed net cashflow = +100 - 201 = -101.
+    let res_buy = reg
+        .apply(
+            ClientInput::SendNew {
+                cl_ord_id: cl("EX-B"),
+                instrument_id: inst("SYM-A"),
+                side: Side::Buy,
+                ord_type: OrdType::Limit,
+                tif: TimeInForce::Gtc,
+                term_price_scale: 0,
+                term_qty_scale: 0,
+                qty: nz_qty(2),
+                limit_px: Some(Price::try_new(101, 0).expect("px")),
+                stop_px: None,
+                expire_at: None,
+                exec_inst: ExecInstFlags::NONE,
+                display_qty: None,
+                min_qty: None,
+                price_spec: PriceSpec::None,
+                user_data: UserData(0),
+                ts: Timestamp(1),
+            },
+            &mut buf,
+        )
+        .expect("send buy");
+    let k_buy = res_buy.key.expect("k_buy");
+    let _ = reg
+        .apply(
+            ClientInput::OnAckNew {
+                target: OrderRef::Key(k_buy),
+                cl_ord_id: None,
+                venue_order_id: Some(ven("VB")),
+                obs_boundary: None,
+                ts: Timestamp(2),
+            },
+            &mut buf,
+        )
+        .expect("ack buy");
+
+    let res_sell = reg
+        .apply(
+            ClientInput::SendNew {
+                cl_ord_id: cl("EX-S"),
+                instrument_id: inst("SYM-B"),
+                side: Side::Sell,
+                ord_type: OrdType::Limit,
+                tif: TimeInForce::Gtc,
+                term_price_scale: 0,
+                term_qty_scale: 0,
+                qty: nz_qty(1),
+                limit_px: Some(Price::try_new(100, 0).expect("px")),
+                stop_px: None,
+                expire_at: None,
+                exec_inst: ExecInstFlags::NONE,
+                display_qty: None,
+                min_qty: None,
+                price_spec: PriceSpec::None,
+                user_data: UserData(0),
+                ts: Timestamp(3),
+            },
+            &mut buf,
+        )
+        .expect("send sell");
+    let k_sell = res_sell.key.expect("k_sell");
+    let _ = reg
+        .apply(
+            ClientInput::OnAckNew {
+                target: OrderRef::Key(k_sell),
+                cl_ord_id: None,
+                venue_order_id: Some(ven("VS")),
+                obs_boundary: None,
+                ts: Timestamp(4),
+            },
+            &mut buf,
+        )
+        .expect("ack sell");
+
+    let ml_id = tracker
+        .register_multileg(&[
+            MultiLegLegSpec {
+                order_key: k_buy,
+                instrument_id: inst("SYM-A"),
+                side: Side::Buy,
+                ratio: 2,
+                target_qty: nz_qty(2),
+            },
+            MultiLegLegSpec {
+                order_key: k_sell,
+                instrument_id: inst("SYM-B"),
+                side: Side::Sell,
+                ratio: 1,
+                target_qty: nz_qty(1),
+            },
+        ])
+        .expect("register");
+
+    // Fill buy 1 @ 100 and 1 @ 101.
+    for (eid, p, t) in [("EB1", 100, 10), ("EB2", 101, 11)] {
+        let _ = reg
+            .apply(
+                ClientInput::OnExecution {
+                    target: OrderRef::Key(k_buy),
+                    cl_ord_id: None,
+                    venue_order_id: None,
+                    obs_boundary: None,
+                    exec_id: exec(eid),
+                    last_qty: nz_qty(1),
+                    last_px: Price::try_new(p, 0).expect("p"),
+                    reported_cum: None,
+                    reported_leaves: None,
+                    reported_avg_px: None,
+                    reported_status: None,
+                    alias_segment: None,
+                    freshness_proven: false,
+                    ts: Timestamp(t),
+                },
+                &mut buf,
+            )
+            .expect("fill buy");
+    }
+    // Fill sell 1 @ 100.
+    let _ = reg
+        .apply(
+            ClientInput::OnExecution {
+                target: OrderRef::Key(k_sell),
+                cl_ord_id: None,
+                venue_order_id: None,
+                obs_boundary: None,
+                exec_id: exec("ES1"),
+                last_qty: nz_qty(1),
+                last_px: Price::try_new(100, 0).expect("p"),
+                reported_cum: None,
+                reported_leaves: None,
+                reported_avg_px: None,
+                reported_status: None,
+                alias_segment: None,
+                freshness_proven: false,
+                ts: Timestamp(12),
+            },
+            &mut buf,
+        )
+        .expect("fill sell");
+
+    let buy_view = reg.get_order(k_buy).expect("vb");
+    let buy_notional = reg.order_notional(k_buy).expect("nb");
+    assert_eq!(buy_view.avg_px.expect("avg").mantissa(), 100); // half-even rounded
+    assert_eq!(buy_notional.get(), 201); // exact!
+
+    let _ = tracker
+        .on_order_update_with_notional(k_buy, &buy_view, buy_notional)
+        .expect("u buy");
+    let ev = tracker
+        .on_order_update_with_notional(
+            k_sell,
+            &reg.get_order(k_sell).expect("vs"),
+            reg.order_notional(k_sell).expect("ns"),
+        )
+        .expect("u sell");
+
+    assert!(ev.contains(&MultiLegEvent::MultiLegFilled {
+        multi_leg_id: ml_id
+    }));
+    assert_eq!(
+        tracker.get(ml_id).expect("ml").signed_net_notional_raw(),
+        Some(-101)
+    );
+}
+
+#[test]
+fn issue_20_unchanged_updates_are_no_op_and_preserve_equivalence() {
+    let mut reg = ClientRegistry::try_new(RegistryConfig::for_orders(8, [0xA6; 16])).expect("reg");
+    let mut tracker = MultiLegTracker::new();
+
+    let k0 = submit_and_ack(&mut reg, "U0", "SYM-A", Side::Buy, 10, 100, "V0", 1);
+    let k1 = submit_and_ack(&mut reg, "U1", "SYM-B", Side::Sell, 10, 100, "V1", 2);
+    let ml_id = tracker
+        .register_multileg(&[
+            MultiLegLegSpec {
+                order_key: k0,
+                instrument_id: inst("SYM-A"),
+                side: Side::Buy,
+                ratio: 1,
+                target_qty: nz_qty(10),
+            },
+            MultiLegLegSpec {
+                order_key: k1,
+                instrument_id: inst("SYM-B"),
+                side: Side::Sell,
+                ratio: 1,
+                target_qty: nz_qty(10),
+            },
+        ])
+        .expect("register");
+
+    let v0 = reg.get_order(k0).expect("v0");
+    for _ in 0..100 {
+        let ev = tracker.on_order_update(k0, &v0).expect("noop");
+        assert!(ev.is_empty());
+    }
+    assert_eq!(
+        tracker.get(ml_id).expect("ml").status,
+        MultiLegStatus::Working
+    );
+}
