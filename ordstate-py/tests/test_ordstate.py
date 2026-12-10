@@ -2,9 +2,11 @@ import pytest
 
 from ordstate import (
     ClientRegistry,
+    OrderSnapshot,
     Price,
     Qty,
     RegistryConfig,
+    VenueOrderSnapshot,
     VenueRegistry,
     __version__,
 )
@@ -181,3 +183,391 @@ def test_client_lifecycle_and_replay():
         assert r["outcome"]["kind"] == "applied"
     assert replay_cli.get_order(key).ord_status == "canceled"
     assert replay_cli.get_order(key).cum_executed == Qty.from_str("20")
+
+
+def test_issue_42_venue_output_fields_and_reject_reasons():
+    reg = VenueRegistry(RegistryConfig(max_orders=16))
+
+    # 1. DAY order without expire_at -> wire reject with ord_rej_reason="invalid_order_params"
+    res = reg.client_new_order(
+        cl_ord_id="NO-EXP",
+        report_exec_id="R-1",
+        instrument_id="AAPL",
+        side="BUY",
+        ord_type="Limit",
+        tif="DAY",
+        qty=Qty.from_str("100"),
+        limit_px=Price.from_str("100.50"),
+        ts=1_000,
+    )
+    out = res["outputs"][0]
+    assert out["kind"] == "emit_exec_report"
+    assert out["ord_status"] == "rejected"
+    assert out["exec_type"] == "rejected"
+    assert out["ord_rej_reason"] == "invalid_order_params"
+    assert out["restatement_reason"] is None
+    assert out["exec_ref_id"] is None
+    assert out["orig_cl_ord_id"] is None
+    assert out["event_terms"] is None
+
+    # 2. Valid order + duplicate ClOrdID -> ord_rej_reason="duplicate_order"
+    res1 = reg.client_new_order(
+        cl_ord_id="DUP-1",
+        report_exec_id="R-2",
+        instrument_id="AAPL",
+        side="buy",
+        ord_type="limit",
+        tif="gtc",
+        qty=Qty.from_str("100"),
+        limit_px=Price.from_str("100.50"),
+        ts=1_000,
+    )
+    key = res1["outputs"][0]["order_key"]
+    dup = reg.client_new_order(
+        cl_ord_id="DUP-1",
+        report_exec_id="R-3",
+        instrument_id="AAPL",
+        side="buy",
+        ord_type="limit",
+        tif="gtc",
+        qty=Qty.from_str("100"),
+        limit_px=Price.from_str("100.50"),
+        ts=2_000,
+    )
+    assert dup["outputs"][0]["ord_rej_reason"] == "duplicate_order"
+
+    # 3. Accept -> event_terms populated
+    acc = reg.engine_accept_new(key, "E-1", "VID-1", ts=3_000)
+    rep = acc["outputs"][0]
+    assert rep["kind"] == "emit_exec_report"
+    assert rep["event_terms"] is not None
+    assert rep["event_terms"]["ord_type"] == "limit"
+    assert rep["event_terms"]["tif"] == "gtc"
+    assert rep["event_terms"]["order_qty"] == Qty.from_str("100")
+    assert rep["event_terms"]["limit_px"] == Price.from_str("100.50")
+
+    # 4. Cancel reject -> cxl_rej_reason, response_to, venue_order_id populated
+    reg.client_cancel_request("CXL-1", "DUP-1", "R-CXL-1", ts=4_000)
+    cxl_rej = reg.engine_reject_cancel(
+        key, "CXL-1", reason="too_late_to_cancel", venue_code=42, ts=5_000
+    )
+    cout = cxl_rej["outputs"][0]
+    assert cout["kind"] == "emit_cancel_reject"
+    assert cout["cxl_rej_reason"] == "too_late_to_cancel"
+    assert cout["response_to"] == "cancel"
+    assert cout["venue_order_id"] == "VID-1"
+    assert cout["venue_code"] == 42
+
+
+def test_issue_42_client_structured_anomalies_and_notifications():
+    cli = ClientRegistry(RegistryConfig(max_orders=16))
+    res = cli.send_new(
+        cl_ord_id="C-ANOM",
+        instrument_id="AAPL",
+        side="buy",
+        ord_type="limit",
+        tif="gtc",
+        qty=Qty.from_str("100"),
+        limit_px=Price.from_str("100.00"),
+        ts=1_000,
+    )
+    key = res["outputs"][0]["order_key"]
+    cli.on_ack_new(key, ts=2_000, cl_ord_id="C-ANOM", venue_order_id="V-1")
+
+    # Overfill (150 on qty 100) + Gap (reported_cum=500)
+    ex = cli.on_execution(
+        key,
+        exec_id="EX-1",
+        last_qty=Qty.from_str("150"),
+        last_px=Price.from_str("100.00"),
+        ts=3_000,
+        reported_cum=Qty.from_str("500"),
+    )
+    by_kind = {o["kind"]: o for o in ex["outputs"]}
+    assert "overfill" in by_kind
+    assert by_kind["overfill"]["order_key"] == key
+    assert by_kind["overfill"]["cum_qty"] == Qty.from_str("150")
+    assert by_kind["overfill"]["order_qty"] == Qty.from_str("100")
+    assert "gap" in by_kind
+    assert by_kind["gap"]["order_key"] == key
+    assert by_kind["gap"]["missing_qty"] == Qty.from_str("350")
+
+    # Late fill after venue-fact close -> late_fill_after_close
+    res2 = cli.send_new(
+        cl_ord_id="C-LATE",
+        instrument_id="AAPL",
+        side="buy",
+        ord_type="limit",
+        tif="gtc",
+        qty=Qty.from_str("100"),
+        limit_px=Price.from_str("100.00"),
+        ts=4_000,
+    )
+    k2 = res2["outputs"][0]["order_key"]
+    cli.on_ack_new(k2, ts=4_100, venue_order_id="V-2")
+    closed = cli.on_canceled(k2, ts=4_200, venue_order_id="V-2")
+    closed_out = [o for o in closed["outputs"] if o["kind"] == "order_closed"][0]
+    assert closed_out["closure"] == "canceled"
+    assert closed_out["closure_source"] == "venue_fact"
+
+    late = cli.on_execution(
+        k2,
+        exec_id="EX-LATE",
+        last_qty=Qty.from_str("10"),
+        last_px=Price.from_str("100.00"),
+        ts=4_300,
+    )
+    late_by_kind = {o["kind"]: o for o in late["outputs"]}
+    assert "late_fill_after_close" in late_by_kind
+    assert late_by_kind["late_fill_after_close"]["order_key"] == k2
+    assert late_by_kind["late_fill_after_close"]["exec_id"] == "EX-LATE"
+
+
+def test_issue_43_term_scale_inference_uses_max_scale():
+    # StopLimit with limit_px scale=1 ("100.5") and stop_px scale=2 ("100.25")
+    reg = VenueRegistry(RegistryConfig(max_orders=16))
+    res = reg.client_new_order(
+        cl_ord_id="SL-1",
+        report_exec_id="R-SL-1",
+        instrument_id="AAPL",
+        side="buy",
+        ord_type="stop_limit",
+        tif="gtc",
+        qty=Qty.from_str("100"),
+        limit_px=Price.from_str("100.5"),
+        stop_px=Price.from_str("100.25"),
+        display_qty=Qty.from_str("10.5"),
+        ts=1_000,
+    )
+    assert res["outcome"]["kind"] == "applied"
+    assert res["outputs"][0]["kind"] == "order_staged"
+    key = res["outputs"][0]["order_key"]
+    assert key is not None
+
+    # Same on ClientRegistry.send_new
+    cli = ClientRegistry(RegistryConfig(max_orders=16))
+    cres = cli.send_new(
+        cl_ord_id="C-SL-1",
+        instrument_id="AAPL",
+        side="buy",
+        ord_type="stop_limit",
+        tif="gtc",
+        qty=Qty.from_str("100"),
+        limit_px=Price.from_str("100.5"),
+        stop_px=Price.from_str("100.25"),
+        display_qty=Qty.from_str("10.5"),
+        ts=1_000,
+    )
+    assert cres["outcome"]["kind"] == "applied"
+    assert cres["outputs"][0]["kind"] == "send_new_order"
+    assert cres["outputs"][0]["term_price_scale"] == 2
+    assert cres["outputs"][0]["term_qty_scale"] == 1
+
+
+def test_issue_45_venue_remaining_inputs_and_export_import():
+    reg = VenueRegistry(RegistryConfig(max_orders=16))
+    res = reg.client_new_order(
+        cl_ord_id="V-1",
+        report_exec_id="R-0",
+        instrument_id="AAPL",
+        side="buy",
+        ord_type="limit",
+        tif="gtd",
+        qty=Qty.from_str("100"),
+        limit_px=Price.from_str("100.00"),
+        expire_at=10_000,
+        ts=1_000,
+    )
+    key = res["outputs"][0]["order_key"]
+    assert reg.iter_orders() == [key]
+
+    reg.engine_accept_new(key, "E-1", "VID-1", ts=2_000)
+
+    # EngineRejectReplace
+    reg.client_replace_request(
+        cl_ord_id="V-2",
+        orig_cl_ord_id="V-1",
+        report_exec_id="R-1",
+        new_qty=Qty.from_str("120"),
+        new_limit_px=Price.from_str("101.00"),
+        ts=3_000,
+    )
+    rej = reg.engine_reject_replace(
+        key, "V-2", reason="broker_option", venue_code=7, ts=3_500
+    )
+    assert rej["outputs"][0]["kind"] == "emit_cancel_reject"
+    assert rej["outputs"][0]["response_to"] == "cancel_replace"
+    assert rej["outputs"][0]["cxl_rej_reason"] == "broker_option"
+
+    # Fill + EngineCorrect + EngineBust
+    reg.engine_fill(key, "F-1", Qty.from_str("40"), Price.from_str("99.50"), ts=4_000)
+    corr = reg.engine_correct(
+        key, "C-1", "F-1", Qty.from_str("50"), Price.from_str("99.60"), ts=4_500
+    )
+    assert corr["outputs"][0]["exec_type"] == "trade_correct"
+    assert corr["outputs"][0]["exec_ref_id"] == "F-1"
+    assert reg.get_order(key).cum_executed == Qty.from_str("50")
+
+    bust = reg.engine_bust(key, "B-1", "F-1", ts=5_000)
+    assert bust["outputs"][0]["exec_type"] == "trade_cancel"
+    assert bust["outputs"][0]["exec_ref_id"] == "F-1"
+    assert reg.get_order(key).cum_executed == Qty.from_str("0")
+
+    # VenueTimer
+    view = reg.get_order(key)
+    tmr = reg.venue_timer(key, view.deadline_rev, now=10_000)
+    assert any(o["kind"] == "expiry_due" for o in tmr["outputs"])
+
+    # export_order + import_order into fresh registry
+    snap = reg.export_order(key)
+    assert isinstance(snap, VenueOrderSnapshot)
+    assert snap.instrument_id == "AAPL"
+    assert snap.active_cl_ord_id == "V-1"
+
+    reg2 = VenueRegistry(RegistryConfig(max_orders=16))
+    imp = reg2.import_order(snap, ts=11_000)
+    assert imp["outcome"]["kind"] == "applied"
+    assert any(o["kind"] == "order_imported" for o in imp["outputs"])
+    assert len(reg2.iter_orders()) == 1
+
+
+def test_issue_45_client_remaining_inputs_and_adopt():
+    cli = ClientRegistry(RegistryConfig(max_orders=16))
+
+    # 1. SendNew + SendFailed
+    r_fail = cli.send_new(
+        cl_ord_id="C-FAIL",
+        instrument_id="AAPL",
+        side="buy",
+        ord_type="limit",
+        tif="gtc",
+        qty=Qty.from_str("10"),
+        limit_px=Price.from_str("100.00"),
+        ts=1_000,
+    )
+    k_fail = r_fail["outputs"][0]["order_key"]
+    sf = cli.send_failed("C-FAIL", ts=1_100, reason="transport_disconnected")
+    assert sf["outcome"]["kind"] == "applied"
+    assert cli.get_order(k_fail).ord_status == "rejected"
+
+    # 2. SendNew + SendAmbiguous + OrderNotFound
+    r_amb = cli.send_new(
+        cl_ord_id="C-AMB",
+        instrument_id="AAPL",
+        side="buy",
+        ord_type="limit",
+        tif="gtc",
+        qty=Qty.from_str("10"),
+        limit_px=Price.from_str("100.00"),
+        ts=2_000,
+    )
+    k_amb = r_amb["outputs"][0]["order_key"]
+    sa = cli.send_ambiguous("C-AMB", ts=2_100)
+    sa_kinds = {o["kind"] for o in sa["outputs"]}
+    assert "reconciliation_required" in sa_kinds
+    assert "query_order" in sa_kinds
+
+    onf = cli.order_not_found(k_amb, "C-AMB", ts=2_200, after_completed_send=True)
+    assert onf["outcome"]["kind"] == "applied"
+
+    # 3. OnCancelReject, OnRestated, OnTradeCorrect, OnTradeCancel, OnExpired, ClientTimer
+    r_main = cli.send_new(
+        cl_ord_id="C-MAIN",
+        instrument_id="MSFT",
+        side="buy",
+        ord_type="limit",
+        tif="gtd",
+        qty=Qty.from_str("100"),
+        limit_px=Price.from_str("200.00"),
+        expire_at=20_000,
+        ts=3_000,
+    )
+    k = r_main["outputs"][0]["order_key"]
+    cli.on_ack_new(k, ts=3_100, cl_ord_id="C-MAIN", venue_order_id="VM-1")
+
+    cli.send_cancel("C-MAIN-CXL", k, ts=3_200)
+    assert cli.get_order(k).ord_status == "pending_cancel"
+    cli.on_cancel_reject(
+        k, "C-MAIN-CXL", ts=3_300, response_to="cancel", reason="too_late_to_cancel"
+    )
+    assert cli.get_order(k).ord_status == "new"
+
+    cli.on_restated(
+        k,
+        ts=3_400,
+        restatement_reason="repricing",
+        new_limit_px=Price.from_str("201.00"),
+    )
+    assert cli.get_order(k).limit_px == Price.from_str("201.00")
+
+    cli.on_execution(
+        k,
+        exec_id="E-1",
+        last_qty=Qty.from_str("40"),
+        last_px=Price.from_str("201.00"),
+        ts=3_500,
+    )
+    tc = cli.on_trade_correct(
+        k,
+        exec_id="E-CORR",
+        exec_ref_id="E-1",
+        new_qty=Qty.from_str("50"),
+        new_px=Price.from_str("200.50"),
+        ts=3_600,
+    )
+    assert any(o["kind"] == "execution_corrected" for o in tc["outputs"])
+    assert cli.get_order(k).cum_executed == Qty.from_str("50")
+
+    tb = cli.on_trade_cancel(
+        k, exec_id="E-BUST", exec_ref_id="E-CORR", ts=3_700
+    )
+    assert any(o["kind"] == "execution_busted" for o in tb["outputs"])
+    assert cli.get_order(k).cum_executed == Qty.from_str("0")
+
+    # ClientTimer overdue -> query_order(expiry_overdue)
+    tmr = cli.client_timer(k, cli.get_order(k).deadline_rev, now=20_000)
+    q = [o for o in tmr["outputs"] if o["kind"] == "query_order"][0]
+    assert q["reason"] == "expiry_overdue"
+
+    # OnOrderSnapshot -> level_adjusted
+    snap = OrderSnapshot(
+        side="buy",
+        ord_type="limit",
+        tif="gtd",
+        order_qty=Qty.from_str("100"),
+        cum_qty=Qty.from_str("25"),
+        limit_px=Price.from_str("201.00"),
+        expire_at=20_000,
+    )
+    os_res = cli.on_order_snapshot(k, snap, ts=20_100, authoritative=True, cutover_proven=True)
+    la = [o for o in os_res["outputs"] if o["kind"] == "level_adjusted"][0]
+    assert la["order_key"] == k
+    assert la["delta_qty"] == 25
+
+    # OnExpired
+    cli.on_expired(k, ts=20_200)
+    assert cli.get_order(k).ord_status == "expired"
+
+    # AdoptOrder + export_order + iter_orders
+    adopt_snap = OrderSnapshot(
+        side="sell",
+        ord_type="limit",
+        tif="gtc",
+        order_qty=Qty.from_str("80"),
+        cum_qty=Qty.from_str("10"),
+        limit_px=Price.from_str("300.00"),
+    )
+    ad = cli.adopt_order(
+        instrument_id="NVDA",
+        snapshot=adopt_snap,
+        ts=21_000,
+        cl_ord_id="ADOPT-1",
+        venue_order_id="VADOPT-1",
+    )
+    ad_out = [o for o in ad["outputs"] if o["kind"] == "order_adopted"][0]
+    k_ad = ad_out["order_key"]
+    assert k_ad in cli.iter_orders()
+    exported = cli.export_order(k_ad)
+    assert isinstance(exported, OrderSnapshot)
+    assert exported.order_qty == Qty.from_str("80")
+    assert exported.cum_qty == Qty.from_str("10")

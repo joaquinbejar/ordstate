@@ -2,18 +2,31 @@
 
 use ordstate_core::prelude::*;
 use pyo3::exceptions::PyValueError;
+use pyo3::intern;
 use pyo3::prelude::*;
-use pyo3::types::{PyBytes, PyDict, PyList};
+use pyo3::types::{PyBytes, PyDict, PyList, PyString};
 
 fn to_py_err<E: core::fmt::Display>(err: E) -> PyErr {
     PyValueError::new_err(err.to_string())
 }
 
+fn bytes_to_py_str<'py>(py: Python<'py>, bytes: &[u8]) -> Bound<'py, PyString> {
+    match core::str::from_utf8(bytes) {
+        Ok(s) => PyString::new(py, s),
+        Err(_) => {
+            let owned = String::from_utf8_lossy(bytes);
+            PyString::new(py, &owned)
+        }
+    }
+}
+
 fn parse_side(s: &str) -> PyResult<Side> {
-    match s.to_ascii_lowercase().as_str() {
-        "buy" | "1" => Ok(Side::Buy),
-        "sell" | "2" => Ok(Side::Sell),
-        _ => Err(PyValueError::new_err(format!("invalid side: {s}"))),
+    if s.eq_ignore_ascii_case("buy") || s == "1" {
+        Ok(Side::Buy)
+    } else if s.eq_ignore_ascii_case("sell") || s == "2" {
+        Ok(Side::Sell)
+    } else {
+        Err(PyValueError::new_err(format!("invalid side: {s}")))
     }
 }
 
@@ -24,16 +37,35 @@ fn side_str(side: Side) -> &'static str {
     }
 }
 
+fn side_py<'py>(py: Python<'py>, side: Side) -> &'py Bound<'py, PyString> {
+    match side {
+        Side::Buy => intern!(py, "buy"),
+        Side::Sell => intern!(py, "sell"),
+    }
+}
+
 fn parse_ord_type(s: &str) -> PyResult<OrdType> {
-    match s.to_ascii_lowercase().as_str() {
-        "market" | "1" => Ok(OrdType::Market),
-        "limit" | "2" => Ok(OrdType::Limit),
-        "stop" | "3" => Ok(OrdType::Stop),
-        "stop_limit" | "stoplimit" | "4" => Ok(OrdType::StopLimit),
-        "trailing_stop" | "trailingstop" => Ok(OrdType::TrailingStop),
-        "trailing_stop_limit" | "trailingstoplimit" => Ok(OrdType::TrailingStopLimit),
-        "pegged" | "p" => Ok(OrdType::Pegged),
-        _ => Err(PyValueError::new_err(format!("invalid ord_type: {s}"))),
+    if s.eq_ignore_ascii_case("market") || s == "1" {
+        Ok(OrdType::Market)
+    } else if s.eq_ignore_ascii_case("limit") || s == "2" {
+        Ok(OrdType::Limit)
+    } else if s.eq_ignore_ascii_case("stop") || s == "3" {
+        Ok(OrdType::Stop)
+    } else if s.eq_ignore_ascii_case("stop_limit")
+        || s.eq_ignore_ascii_case("stoplimit")
+        || s == "4"
+    {
+        Ok(OrdType::StopLimit)
+    } else if s.eq_ignore_ascii_case("trailing_stop") || s.eq_ignore_ascii_case("trailingstop") {
+        Ok(OrdType::TrailingStop)
+    } else if s.eq_ignore_ascii_case("trailing_stop_limit")
+        || s.eq_ignore_ascii_case("trailingstoplimit")
+    {
+        Ok(OrdType::TrailingStopLimit)
+    } else if s.eq_ignore_ascii_case("pegged") || s.eq_ignore_ascii_case("p") {
+        Ok(OrdType::Pegged)
+    } else {
+        Err(PyValueError::new_err(format!("invalid ord_type: {s}")))
     }
 }
 
@@ -49,16 +81,35 @@ fn ord_type_str(t: OrdType) -> &'static str {
     }
 }
 
+fn ord_type_py<'py>(py: Python<'py>, t: OrdType) -> &'py Bound<'py, PyString> {
+    match t {
+        OrdType::Market => intern!(py, "market"),
+        OrdType::Limit => intern!(py, "limit"),
+        OrdType::Stop => intern!(py, "stop"),
+        OrdType::StopLimit => intern!(py, "stop_limit"),
+        OrdType::TrailingStop => intern!(py, "trailing_stop"),
+        OrdType::TrailingStopLimit => intern!(py, "trailing_stop_limit"),
+        OrdType::Pegged => intern!(py, "pegged"),
+    }
+}
+
 fn parse_tif(s: &str) -> PyResult<TimeInForce> {
-    match s.to_ascii_lowercase().as_str() {
-        "day" | "0" => Ok(TimeInForce::Day),
-        "gtc" | "1" => Ok(TimeInForce::Gtc),
-        "opg" | "at_the_open" | "2" => Ok(TimeInForce::AtTheOpen),
-        "ioc" | "3" => Ok(TimeInForce::Ioc),
-        "fok" | "4" => Ok(TimeInForce::Fok),
-        "gtd" | "6" => Ok(TimeInForce::Gtd),
-        "atc" | "at_the_close" | "7" => Ok(TimeInForce::AtTheClose),
-        _ => Err(PyValueError::new_err(format!("invalid tif: {s}"))),
+    if s.eq_ignore_ascii_case("day") || s == "0" {
+        Ok(TimeInForce::Day)
+    } else if s.eq_ignore_ascii_case("gtc") || s == "1" {
+        Ok(TimeInForce::Gtc)
+    } else if s.eq_ignore_ascii_case("opg") || s.eq_ignore_ascii_case("at_the_open") || s == "2" {
+        Ok(TimeInForce::AtTheOpen)
+    } else if s.eq_ignore_ascii_case("ioc") || s == "3" {
+        Ok(TimeInForce::Ioc)
+    } else if s.eq_ignore_ascii_case("fok") || s == "4" {
+        Ok(TimeInForce::Fok)
+    } else if s.eq_ignore_ascii_case("gtd") || s == "6" {
+        Ok(TimeInForce::Gtd)
+    } else if s.eq_ignore_ascii_case("atc") || s.eq_ignore_ascii_case("at_the_close") || s == "7" {
+        Ok(TimeInForce::AtTheClose)
+    } else {
+        Err(PyValueError::new_err(format!("invalid tif: {s}")))
     }
 }
 
@@ -71,6 +122,18 @@ fn tif_str(t: TimeInForce) -> &'static str {
         TimeInForce::Fok => "fok",
         TimeInForce::Gtd => "gtd",
         TimeInForce::AtTheClose => "at_the_close",
+    }
+}
+
+fn tif_py<'py>(py: Python<'py>, t: TimeInForce) -> &'py Bound<'py, PyString> {
+    match t {
+        TimeInForce::Day => intern!(py, "day"),
+        TimeInForce::Gtc => intern!(py, "gtc"),
+        TimeInForce::AtTheOpen => intern!(py, "at_the_open"),
+        TimeInForce::Ioc => intern!(py, "ioc"),
+        TimeInForce::Fok => intern!(py, "fok"),
+        TimeInForce::Gtd => intern!(py, "gtd"),
+        TimeInForce::AtTheClose => intern!(py, "at_the_close"),
     }
 }
 
@@ -88,10 +151,48 @@ fn ord_status_str(s: OrdStatus) -> &'static str {
     }
 }
 
+fn ord_status_py<'py>(py: Python<'py>, s: OrdStatus) -> &'py Bound<'py, PyString> {
+    match s {
+        OrdStatus::New => intern!(py, "new"),
+        OrdStatus::PartiallyFilled => intern!(py, "partially_filled"),
+        OrdStatus::Filled => intern!(py, "filled"),
+        OrdStatus::Canceled => intern!(py, "canceled"),
+        OrdStatus::PendingCancel => intern!(py, "pending_cancel"),
+        OrdStatus::Rejected => intern!(py, "rejected"),
+        OrdStatus::PendingNew => intern!(py, "pending_new"),
+        OrdStatus::Expired => intern!(py, "expired"),
+        OrdStatus::PendingReplace => intern!(py, "pending_replace"),
+    }
+}
+
+fn parse_ack_state(s: &str) -> PyResult<AckState> {
+    if s.eq_ignore_ascii_case("unacknowledged") {
+        Ok(AckState::Unacknowledged)
+    } else if s.eq_ignore_ascii_case("acknowledged") {
+        Ok(AckState::Acknowledged)
+    } else {
+        Err(PyValueError::new_err(format!("invalid ack state: {s}")))
+    }
+}
+
 fn ack_state_str(a: AckState) -> &'static str {
     match a {
         AckState::Unacknowledged => "unacknowledged",
         AckState::Acknowledged => "acknowledged",
+    }
+}
+
+fn parse_closure_state(s: &str) -> PyResult<ClosureState> {
+    if s.eq_ignore_ascii_case("open") {
+        Ok(ClosureState::Open)
+    } else if s.eq_ignore_ascii_case("rejected") {
+        Ok(ClosureState::Rejected)
+    } else if s.eq_ignore_ascii_case("canceled") {
+        Ok(ClosureState::Canceled)
+    } else if s.eq_ignore_ascii_case("expired") {
+        Ok(ClosureState::Expired)
+    } else {
+        Err(PyValueError::new_err(format!("invalid closure state: {s}")))
     }
 }
 
@@ -104,65 +205,230 @@ fn closure_state_str(c: ClosureState) -> &'static str {
     }
 }
 
-fn exec_type_str(e: ExecType) -> &'static str {
+fn closure_state_py<'py>(py: Python<'py>, c: ClosureState) -> &'py Bound<'py, PyString> {
+    match c {
+        ClosureState::Open => intern!(py, "open"),
+        ClosureState::Rejected => intern!(py, "rejected"),
+        ClosureState::Canceled => intern!(py, "canceled"),
+        ClosureState::Expired => intern!(py, "expired"),
+    }
+}
+
+fn closure_source_py<'py>(py: Python<'py>, c: ClosureSource) -> &'py Bound<'py, PyString> {
+    match c {
+        ClosureSource::VenueFact => intern!(py, "venue_fact"),
+        ClosureSource::LocalInference => intern!(py, "local_inference"),
+    }
+}
+
+fn exec_type_py<'py>(py: Python<'py>, e: ExecType) -> &'py Bound<'py, PyString> {
     match e {
-        ExecType::New => "new",
-        ExecType::Canceled => "canceled",
-        ExecType::Replaced => "replaced",
-        ExecType::PendingCancel => "pending_cancel",
-        ExecType::Rejected => "rejected",
-        ExecType::Expired => "expired",
-        ExecType::Restated => "restated",
-        ExecType::Trade => "trade",
-        ExecType::TradeCorrect => "trade_correct",
-        ExecType::TradeCancel => "trade_cancel",
-        ExecType::OrderStatus => "order_status",
+        ExecType::New => intern!(py, "new"),
+        ExecType::Canceled => intern!(py, "canceled"),
+        ExecType::Replaced => intern!(py, "replaced"),
+        ExecType::PendingCancel => intern!(py, "pending_cancel"),
+        ExecType::Rejected => intern!(py, "rejected"),
+        ExecType::Expired => intern!(py, "expired"),
+        ExecType::Restated => intern!(py, "restated"),
+        ExecType::Trade => intern!(py, "trade"),
+        ExecType::TradeCorrect => intern!(py, "trade_correct"),
+        ExecType::TradeCancel => intern!(py, "trade_cancel"),
+        ExecType::OrderStatus => intern!(py, "order_status"),
     }
 }
 
 fn parse_ord_rej_reason(s: &str) -> PyResult<OrdRejReason> {
-    match s.to_ascii_lowercase().as_str() {
-        "other" => Ok(OrdRejReason::Other),
-        "unknown_symbol" => Ok(OrdRejReason::UnknownSymbol),
-        "exchange_closed" => Ok(OrdRejReason::ExchangeClosed),
-        "order_exceeds_limit" => Ok(OrdRejReason::OrderExceedsLimit),
-        "too_late_to_enter" => Ok(OrdRejReason::TooLateToEnter),
-        "unknown_order" => Ok(OrdRejReason::UnknownOrder),
-        "duplicate_order" => Ok(OrdRejReason::DuplicateOrder),
-        "invalid_order_params" => Ok(OrdRejReason::InvalidOrderParams),
-        _ => Err(PyValueError::new_err(format!(
+    if s.eq_ignore_ascii_case("other") {
+        Ok(OrdRejReason::Other)
+    } else if s.eq_ignore_ascii_case("unknown_symbol") {
+        Ok(OrdRejReason::UnknownSymbol)
+    } else if s.eq_ignore_ascii_case("exchange_closed") {
+        Ok(OrdRejReason::ExchangeClosed)
+    } else if s.eq_ignore_ascii_case("order_exceeds_limit") {
+        Ok(OrdRejReason::OrderExceedsLimit)
+    } else if s.eq_ignore_ascii_case("too_late_to_enter") {
+        Ok(OrdRejReason::TooLateToEnter)
+    } else if s.eq_ignore_ascii_case("unknown_order") {
+        Ok(OrdRejReason::UnknownOrder)
+    } else if s.eq_ignore_ascii_case("duplicate_order") {
+        Ok(OrdRejReason::DuplicateOrder)
+    } else if s.eq_ignore_ascii_case("invalid_order_params") {
+        Ok(OrdRejReason::InvalidOrderParams)
+    } else {
+        Err(PyValueError::new_err(format!(
             "invalid ord_rej_reason: {s}"
-        ))),
+        )))
+    }
+}
+
+fn ord_rej_reason_py<'py>(py: Python<'py>, r: OrdRejReason) -> &'py Bound<'py, PyString> {
+    match r {
+        OrdRejReason::Other => intern!(py, "other"),
+        OrdRejReason::UnknownSymbol => intern!(py, "unknown_symbol"),
+        OrdRejReason::ExchangeClosed => intern!(py, "exchange_closed"),
+        OrdRejReason::OrderExceedsLimit => intern!(py, "order_exceeds_limit"),
+        OrdRejReason::TooLateToEnter => intern!(py, "too_late_to_enter"),
+        OrdRejReason::UnknownOrder => intern!(py, "unknown_order"),
+        OrdRejReason::DuplicateOrder => intern!(py, "duplicate_order"),
+        OrdRejReason::InvalidOrderParams => intern!(py, "invalid_order_params"),
+        _ => intern!(py, "other"),
     }
 }
 
 fn parse_cxl_rej_reason(s: &str) -> PyResult<CxlRejReason> {
-    match s.to_ascii_lowercase().as_str() {
-        "too_late_to_cancel" => Ok(CxlRejReason::TooLateToCancel),
-        "unknown_order" => Ok(CxlRejReason::UnknownOrder),
-        "broker_option" => Ok(CxlRejReason::BrokerOption),
-        "already_pending" => Ok(CxlRejReason::AlreadyPending),
-        "duplicate_cl_ord_id" => Ok(CxlRejReason::DuplicateClOrdId),
-        "other" => Ok(CxlRejReason::Other),
-        _ => Err(PyValueError::new_err(format!(
+    if s.eq_ignore_ascii_case("too_late_to_cancel") {
+        Ok(CxlRejReason::TooLateToCancel)
+    } else if s.eq_ignore_ascii_case("unknown_order") {
+        Ok(CxlRejReason::UnknownOrder)
+    } else if s.eq_ignore_ascii_case("broker_option") {
+        Ok(CxlRejReason::BrokerOption)
+    } else if s.eq_ignore_ascii_case("already_pending") {
+        Ok(CxlRejReason::AlreadyPending)
+    } else if s.eq_ignore_ascii_case("duplicate_cl_ord_id") {
+        Ok(CxlRejReason::DuplicateClOrdId)
+    } else if s.eq_ignore_ascii_case("other") {
+        Ok(CxlRejReason::Other)
+    } else {
+        Err(PyValueError::new_err(format!(
             "invalid cxl_rej_reason: {s}"
-        ))),
+        )))
+    }
+}
+
+fn cxl_rej_reason_py<'py>(py: Python<'py>, r: CxlRejReason) -> &'py Bound<'py, PyString> {
+    match r {
+        CxlRejReason::TooLateToCancel => intern!(py, "too_late_to_cancel"),
+        CxlRejReason::UnknownOrder => intern!(py, "unknown_order"),
+        CxlRejReason::BrokerOption => intern!(py, "broker_option"),
+        CxlRejReason::AlreadyPending => intern!(py, "already_pending"),
+        CxlRejReason::DuplicateClOrdId => intern!(py, "duplicate_cl_ord_id"),
+        CxlRejReason::Other => intern!(py, "other"),
+        _ => intern!(py, "other"),
+    }
+}
+
+fn parse_cxl_rej_response_to(s: &str) -> PyResult<CxlRejResponseTo> {
+    if s.eq_ignore_ascii_case("cancel") || s == "1" {
+        Ok(CxlRejResponseTo::Cancel)
+    } else if s.eq_ignore_ascii_case("cancel_replace")
+        || s.eq_ignore_ascii_case("cancelreplace")
+        || s.eq_ignore_ascii_case("replace")
+        || s == "2"
+    {
+        Ok(CxlRejResponseTo::CancelReplace)
+    } else {
+        Err(PyValueError::new_err(format!(
+            "invalid cxl_rej_response_to: {s}"
+        )))
+    }
+}
+
+fn cxl_rej_response_to_py<'py>(py: Python<'py>, r: CxlRejResponseTo) -> &'py Bound<'py, PyString> {
+    match r {
+        CxlRejResponseTo::Cancel => intern!(py, "cancel"),
+        CxlRejResponseTo::CancelReplace => intern!(py, "cancel_replace"),
     }
 }
 
 fn parse_restate_reason(s: &str) -> PyResult<ExecRestatementReason> {
-    match s.to_ascii_lowercase().as_str() {
-        "other" => Ok(ExecRestatementReason::Other),
-        "gt_corporate_action" => Ok(ExecRestatementReason::GtCorporateAction),
-        "gt_renewal" => Ok(ExecRestatementReason::GtRenewal),
-        "verbal_change" => Ok(ExecRestatementReason::VerbalChange),
-        "repricing" => Ok(ExecRestatementReason::Repricing),
-        "broker_option" => Ok(ExecRestatementReason::BrokerOption),
-        "partial_decline" => Ok(ExecRestatementReason::PartialDecline),
-        "trigger_activated" => Ok(ExecRestatementReason::TriggerActivated),
-        _ => Err(PyValueError::new_err(format!(
+    if s.eq_ignore_ascii_case("other") {
+        Ok(ExecRestatementReason::Other)
+    } else if s.eq_ignore_ascii_case("gt_corporate_action") {
+        Ok(ExecRestatementReason::GtCorporateAction)
+    } else if s.eq_ignore_ascii_case("gt_renewal") {
+        Ok(ExecRestatementReason::GtRenewal)
+    } else if s.eq_ignore_ascii_case("verbal_change") {
+        Ok(ExecRestatementReason::VerbalChange)
+    } else if s.eq_ignore_ascii_case("repricing") {
+        Ok(ExecRestatementReason::Repricing)
+    } else if s.eq_ignore_ascii_case("broker_option") {
+        Ok(ExecRestatementReason::BrokerOption)
+    } else if s.eq_ignore_ascii_case("partial_decline") {
+        Ok(ExecRestatementReason::PartialDecline)
+    } else if s.eq_ignore_ascii_case("trigger_activated") {
+        Ok(ExecRestatementReason::TriggerActivated)
+    } else {
+        Err(PyValueError::new_err(format!(
             "invalid restate_reason: {s}"
-        ))),
+        )))
+    }
+}
+
+fn restate_reason_py<'py>(py: Python<'py>, r: ExecRestatementReason) -> &'py Bound<'py, PyString> {
+    match r {
+        ExecRestatementReason::Other => intern!(py, "other"),
+        ExecRestatementReason::GtCorporateAction => intern!(py, "gt_corporate_action"),
+        ExecRestatementReason::GtRenewal => intern!(py, "gt_renewal"),
+        ExecRestatementReason::VerbalChange => intern!(py, "verbal_change"),
+        ExecRestatementReason::Repricing => intern!(py, "repricing"),
+        ExecRestatementReason::BrokerOption => intern!(py, "broker_option"),
+        ExecRestatementReason::PartialDecline => intern!(py, "partial_decline"),
+        ExecRestatementReason::TriggerActivated => intern!(py, "trigger_activated"),
+        _ => intern!(py, "other"),
+    }
+}
+
+fn parse_local_reject_reason(s: &str) -> PyResult<LocalRejectReason> {
+    if s.eq_ignore_ascii_case("transport_disconnected") {
+        Ok(LocalRejectReason::TransportDisconnected)
+    } else if s.eq_ignore_ascii_case("send_error") {
+        Ok(LocalRejectReason::SendError)
+    } else if s.eq_ignore_ascii_case("local_validation") {
+        Ok(LocalRejectReason::LocalValidation)
+    } else if s.eq_ignore_ascii_case("other") {
+        Ok(LocalRejectReason::Other)
+    } else {
+        Err(PyValueError::new_err(format!(
+            "invalid local_reject_reason: {s}"
+        )))
+    }
+}
+
+fn parse_reported_status(s: &str) -> PyResult<ReportedStatus> {
+    let bytes = s.as_bytes();
+    if bytes.len() == 1 && bytes[0].is_ascii_alphanumeric() {
+        return Ok(ReportedStatus::new(bytes[0]));
+    }
+    Err(PyValueError::new_err(format!(
+        "invalid reported_status (expected single FIX tag 39 ASCII byte): {s}"
+    )))
+}
+
+fn request_kind_py<'py>(py: Python<'py>, k: RequestKind) -> &'py Bound<'py, PyString> {
+    match k {
+        RequestKind::Cancel => intern!(py, "cancel"),
+        RequestKind::Replace => intern!(py, "replace"),
+    }
+}
+
+fn query_reason_py<'py>(py: Python<'py>, r: QueryReason) -> &'py Bound<'py, PyString> {
+    match r {
+        QueryReason::ExpiryOverdue => intern!(py, "expiry_overdue"),
+        QueryReason::ReconciliationRequired => intern!(py, "reconciliation_required"),
+        QueryReason::AmbiguousDelivery => intern!(py, "ambiguous_delivery"),
+        QueryReason::CancelRejectUnknownOrder => intern!(py, "cancel_reject_unknown_order"),
+        _ => intern!(py, "other"),
+    }
+}
+
+fn reconcile_reason_py<'py>(py: Python<'py>, r: ReconcileReason) -> &'py Bound<'py, PyString> {
+    match r {
+        ReconcileReason::EvictedLedgerUnproven => intern!(py, "evicted_ledger_unproven"),
+        ReconcileReason::UnknownExecRef => intern!(py, "unknown_exec_ref"),
+        ReconcileReason::UntrustedCorrectionBase => intern!(py, "untrusted_correction_base"),
+        ReconcileReason::ConflictingExecId => intern!(py, "conflicting_exec_id"),
+        ReconcileReason::ConflictingCorrection => intern!(py, "conflicting_correction"),
+        ReconcileReason::UnorderedSnapshotRollback => intern!(py, "unordered_snapshot_rollback"),
+        ReconcileReason::AmbiguousOrderNotFound => intern!(py, "ambiguous_order_not_found"),
+        ReconcileReason::UnknownReplaceRequest => intern!(py, "unknown_replace_request"),
+        ReconcileReason::AliasCollision => intern!(py, "alias_collision"),
+        ReconcileReason::NumericOverflow => intern!(py, "numeric_overflow"),
+        ReconcileReason::AmbiguousDelivery => intern!(py, "ambiguous_delivery"),
+        ReconcileReason::PostAckReject => intern!(py, "post_ack_reject"),
+        ReconcileReason::CancelRejectUnknownOrder => intern!(py, "cancel_reject_unknown_order"),
+        ReconcileReason::AliasCapacityExceeded => intern!(py, "alias_capacity_exceeded"),
+        ReconcileReason::UnexpectedFactOnClosed => intern!(py, "unexpected_fact_on_closed"),
+        _ => intern!(py, "other"),
     }
 }
 
@@ -246,6 +512,7 @@ impl Price {
         self.inner.scale()
     }
 
+    #[allow(clippy::wrong_self_convention)]
     fn to_decimal_str(&self) -> String {
         format_scaled_i64(self.inner.mantissa(), self.inner.scale())
     }
@@ -298,6 +565,7 @@ impl Qty {
         self.inner.scale()
     }
 
+    #[allow(clippy::wrong_self_convention)]
     fn to_decimal_str(&self) -> String {
         format_scaled_i64(self.inner.mantissa(), self.inner.scale())
     }
@@ -553,72 +821,389 @@ impl OrderView {
     }
 }
 
+/// Client-side order snapshot used for `on_order_snapshot`, `adopt_order`, and `export_order`.
+#[pyclass(frozen, module = "ordstate")]
+#[derive(Clone, Debug)]
+pub struct OrderSnapshot {
+    inner: ordstate_core::client::OrderSnapshot,
+}
+
+#[pymethods]
+impl OrderSnapshot {
+    #[new]
+    #[pyo3(signature = (
+        side,
+        ord_type,
+        tif,
+        order_qty,
+        cum_qty = None,
+        ack = "acknowledged",
+        closure = "open",
+        is_triggered = false,
+        exec_inst = 0,
+        limit_px = None,
+        stop_px = None,
+        display_qty = None,
+        min_qty = None,
+        expire_at = None,
+        leaves_qty = None,
+        avg_px = None,
+        reported_status = None,
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        side: &str,
+        ord_type: &str,
+        tif: &str,
+        order_qty: &Qty,
+        cum_qty: Option<&Qty>,
+        ack: &str,
+        closure: &str,
+        is_triggered: bool,
+        exec_inst: u32,
+        limit_px: Option<&Price>,
+        stop_px: Option<&Price>,
+        display_qty: Option<&Qty>,
+        min_qty: Option<&Qty>,
+        expire_at: Option<u64>,
+        leaves_qty: Option<&Qty>,
+        avg_px: Option<&Price>,
+        reported_status: Option<&str>,
+    ) -> PyResult<Self> {
+        let cum = match cum_qty {
+            Some(q) => q.inner,
+            None => ordstate_core::types::fixed::Qty::try_new(0, order_qty.inner.scale())
+                .map_err(to_py_err)?,
+        };
+        let inner = ordstate_core::client::OrderSnapshot {
+            side: parse_side(side)?,
+            ord_type: parse_ord_type(ord_type)?,
+            tif: parse_tif(tif)?,
+            is_triggered,
+            exec_inst: ExecInstFlags(exec_inst),
+            ack: parse_ack_state(ack)?,
+            closure: parse_closure_state(closure)?,
+            reported_status: reported_status.map(parse_reported_status).transpose()?,
+            order_qty: to_non_zero_qty(order_qty)?,
+            limit_px: limit_px.map(|p| p.inner),
+            stop_px: stop_px.map(|p| p.inner),
+            display_qty: display_qty.map(to_non_zero_qty).transpose()?,
+            min_qty: min_qty.map(to_non_zero_qty).transpose()?,
+            price_spec: PriceSpec::None,
+            expire_at: expire_at.map(Timestamp),
+            cum_qty: cum,
+            leaves_qty: leaves_qty.map(|q| q.inner),
+            avg_px: avg_px.map(|p| p.inner),
+            obs_boundary: None,
+        };
+        Ok(Self { inner })
+    }
+
+    #[getter]
+    fn side(&self) -> &'static str {
+        side_str(self.inner.side)
+    }
+
+    #[getter]
+    fn ord_type(&self) -> &'static str {
+        ord_type_str(self.inner.ord_type)
+    }
+
+    #[getter]
+    fn tif(&self) -> &'static str {
+        tif_str(self.inner.tif)
+    }
+
+    #[getter]
+    fn ack(&self) -> &'static str {
+        ack_state_str(self.inner.ack)
+    }
+
+    #[getter]
+    fn closure(&self) -> &'static str {
+        closure_state_str(self.inner.closure)
+    }
+
+    #[getter]
+    fn is_triggered(&self) -> bool {
+        self.inner.is_triggered
+    }
+
+    #[getter]
+    fn exec_inst(&self) -> u32 {
+        self.inner.exec_inst.0
+    }
+
+    #[getter]
+    fn order_qty(&self) -> Qty {
+        Qty {
+            inner: self.inner.order_qty.as_qty(),
+        }
+    }
+
+    #[getter]
+    fn cum_qty(&self) -> Qty {
+        Qty {
+            inner: self.inner.cum_qty,
+        }
+    }
+
+    #[getter]
+    fn leaves_qty(&self) -> Option<Qty> {
+        self.inner.leaves_qty.map(|inner| Qty { inner })
+    }
+
+    #[getter]
+    fn limit_px(&self) -> Option<Price> {
+        self.inner.limit_px.map(|inner| Price { inner })
+    }
+
+    #[getter]
+    fn stop_px(&self) -> Option<Price> {
+        self.inner.stop_px.map(|inner| Price { inner })
+    }
+
+    #[getter]
+    fn avg_px(&self) -> Option<Price> {
+        self.inner.avg_px.map(|inner| Price { inner })
+    }
+
+    #[getter]
+    fn expire_at(&self) -> Option<u64> {
+        self.inner.expire_at.map(|t| t.0)
+    }
+}
+
+/// Complete venue per-order snapshot returned by `VenueRegistry.export_order`
+/// and accepted by `VenueRegistry.import_order`.
+#[pyclass(frozen, module = "ordstate")]
+#[derive(Clone, Debug)]
+pub struct VenueOrderSnapshot {
+    inner: ordstate_core::venue::VenueOrderSnapshot,
+}
+
+#[pymethods]
+impl VenueOrderSnapshot {
+    #[getter]
+    fn instrument_id<'py>(&self, py: Python<'py>) -> Bound<'py, PyString> {
+        bytes_to_py_str(py, self.inner.instrument_id.as_bytes())
+    }
+
+    #[getter]
+    fn active_cl_ord_id<'py>(&self, py: Python<'py>) -> Bound<'py, PyString> {
+        bytes_to_py_str(py, self.inner.active_cl_ord_id.as_bytes())
+    }
+
+    #[getter]
+    fn active_venue_order_id<'py>(&self, py: Python<'py>) -> Option<Bound<'py, PyString>> {
+        self.inner
+            .active_venue_order_id
+            .map(|v| bytes_to_py_str(py, v.as_bytes()))
+    }
+
+    #[getter]
+    fn side(&self) -> &'static str {
+        side_str(self.inner.side)
+    }
+
+    #[getter]
+    fn ord_type(&self) -> &'static str {
+        ord_type_str(self.inner.ord_type)
+    }
+
+    #[getter]
+    fn tif(&self) -> &'static str {
+        tif_str(self.inner.tif)
+    }
+
+    #[getter]
+    fn ack(&self) -> &'static str {
+        ack_state_str(self.inner.ack)
+    }
+
+    #[getter]
+    fn closure(&self) -> &'static str {
+        closure_state_str(self.inner.closure)
+    }
+
+    #[getter]
+    fn order_qty(&self) -> Qty {
+        Qty {
+            inner: self.inner.order_qty.as_qty(),
+        }
+    }
+
+    #[getter]
+    fn cum_executed(&self) -> Qty {
+        Qty {
+            inner: self.inner.cum_executed,
+        }
+    }
+
+    #[getter]
+    fn limit_px(&self) -> Option<Price> {
+        self.inner.limit_px.map(|inner| Price { inner })
+    }
+
+    #[getter]
+    fn stop_px(&self) -> Option<Price> {
+        self.inner.stop_px.map(|inner| Price { inner })
+    }
+
+    #[getter]
+    fn expire_at(&self) -> Option<u64> {
+        self.inner.expire_at.map(|t| t.0)
+    }
+
+    #[getter]
+    fn user_data(&self) -> u64 {
+        self.inner.user_data.0
+    }
+}
+
 fn outcome_to_dict<'py>(py: Python<'py>, outcome: Outcome) -> PyResult<Bound<'py, PyDict>> {
     let d = PyDict::new(py);
     match outcome {
         Outcome::Applied => {
-            d.set_item("kind", "applied")?;
+            d.set_item(intern!(py, "kind"), intern!(py, "applied"))?;
         }
         Outcome::Ignored(reason) => {
-            d.set_item("kind", "ignored")?;
-            d.set_item("reason", format!("{reason:?}"))?;
+            d.set_item(intern!(py, "kind"), intern!(py, "ignored"))?;
+            d.set_item(intern!(py, "reason"), format!("{reason:?}"))?;
         }
         Outcome::Uncertain(reason) => {
-            d.set_item("kind", "uncertain")?;
-            d.set_item("reason", format!("{reason:?}"))?;
+            d.set_item(intern!(py, "kind"), intern!(py, "uncertain"))?;
+            d.set_item(intern!(py, "reason"), format!("{reason:?}"))?;
         }
         _ => {
-            d.set_item("kind", "unknown")?;
+            d.set_item(intern!(py, "kind"), intern!(py, "unknown"))?;
         }
     }
     Ok(d)
 }
 
+fn event_terms_to_dict<'py>(py: Python<'py>, t: &EventTerms) -> PyResult<Bound<'py, PyDict>> {
+    let d = PyDict::new(py);
+    d.set_item(intern!(py, "ord_type"), ord_type_py(py, t.ord_type))?;
+    d.set_item(intern!(py, "tif"), tif_py(py, t.tif))?;
+    d.set_item(intern!(py, "is_triggered"), t.is_triggered)?;
+    d.set_item(intern!(py, "exec_inst"), t.exec_inst.0)?;
+    d.set_item(
+        intern!(py, "order_qty"),
+        Py::new(py, Qty { inner: t.order_qty })?,
+    )?;
+    d.set_item(
+        intern!(py, "limit_px"),
+        t.limit_px
+            .map(|p| Py::new(py, Price { inner: p }))
+            .transpose()?,
+    )?;
+    d.set_item(
+        intern!(py, "stop_px"),
+        t.stop_px
+            .map(|p| Py::new(py, Price { inner: p }))
+            .transpose()?,
+    )?;
+    d.set_item(
+        intern!(py, "display_qty"),
+        t.display_qty
+            .map(|q| Py::new(py, Qty { inner: q }))
+            .transpose()?,
+    )?;
+    d.set_item(
+        intern!(py, "min_qty"),
+        t.min_qty
+            .map(|q| Py::new(py, Qty { inner: q }))
+            .transpose()?,
+    )?;
+    d.set_item(intern!(py, "expire_at"), t.expire_at.map(|ts| ts.0))?;
+    Ok(d)
+}
+
 fn venue_output_to_dict<'py>(py: Python<'py>, out: &VenueOutput) -> PyResult<Bound<'py, PyDict>> {
     let d = PyDict::new(py);
-    d.set_item("is_side_effect", out.is_side_effect())?;
+    d.set_item(intern!(py, "is_side_effect"), out.is_side_effect())?;
     match out {
         VenueOutput::EmitExecReport {
             order_key,
             ord_status,
             exec_type,
             venue_code,
+            ord_rej_reason,
+            restatement_reason,
             last_qty,
             last_px,
             cum_qty,
             leaves_qty,
             avg_px,
             exec_id,
+            exec_ref_id,
             cl_ord_id,
+            orig_cl_ord_id,
             venue_order_id,
-            ..
+            event_terms,
         } => {
-            d.set_item("kind", "emit_exec_report")?;
-            d.set_item("order_key", order_key.map(OrderKey::to_raw))?;
-            d.set_item("ord_status", ord_status_str(*ord_status))?;
-            d.set_item("exec_type", exec_type_str(*exec_type))?;
-            d.set_item("venue_code", *venue_code)?;
-            d.set_item("last_qty", Py::new(py, Qty { inner: *last_qty })?)?;
-            d.set_item("last_px", Py::new(py, Price { inner: *last_px })?)?;
-            d.set_item("cum_qty", Py::new(py, Qty { inner: *cum_qty })?)?;
-            d.set_item("leaves_qty", Py::new(py, Qty { inner: *leaves_qty })?)?;
+            d.set_item(intern!(py, "kind"), intern!(py, "emit_exec_report"))?;
+            d.set_item(intern!(py, "order_key"), order_key.map(OrderKey::to_raw))?;
+            d.set_item(intern!(py, "ord_status"), ord_status_py(py, *ord_status))?;
+            d.set_item(intern!(py, "exec_type"), exec_type_py(py, *exec_type))?;
+            d.set_item(intern!(py, "venue_code"), *venue_code)?;
             d.set_item(
-                "avg_px",
+                intern!(py, "ord_rej_reason"),
+                ord_rej_reason.map(|r| ord_rej_reason_py(py, r)),
+            )?;
+            d.set_item(
+                intern!(py, "restatement_reason"),
+                restatement_reason.map(|r| restate_reason_py(py, r)),
+            )?;
+            d.set_item(
+                intern!(py, "last_qty"),
+                Py::new(py, Qty { inner: *last_qty })?,
+            )?;
+            d.set_item(
+                intern!(py, "last_px"),
+                Py::new(py, Price { inner: *last_px })?,
+            )?;
+            d.set_item(
+                intern!(py, "cum_qty"),
+                Py::new(py, Qty { inner: *cum_qty })?,
+            )?;
+            d.set_item(
+                intern!(py, "leaves_qty"),
+                Py::new(py, Qty { inner: *leaves_qty })?,
+            )?;
+            d.set_item(
+                intern!(py, "avg_px"),
                 avg_px
                     .map(|p| Py::new(py, Price { inner: p }))
                     .transpose()?,
             )?;
             d.set_item(
-                "exec_id",
-                String::from_utf8_lossy(exec_id.as_bytes()).into_owned(),
+                intern!(py, "exec_id"),
+                bytes_to_py_str(py, exec_id.as_bytes()),
             )?;
             d.set_item(
-                "cl_ord_id",
-                String::from_utf8_lossy(cl_ord_id.as_bytes()).into_owned(),
+                intern!(py, "exec_ref_id"),
+                exec_ref_id.map(|r| bytes_to_py_str(py, r.as_bytes())),
             )?;
             d.set_item(
-                "venue_order_id",
-                venue_order_id.map(|v| String::from_utf8_lossy(v.as_bytes()).into_owned()),
+                intern!(py, "cl_ord_id"),
+                bytes_to_py_str(py, cl_ord_id.as_bytes()),
+            )?;
+            d.set_item(
+                intern!(py, "orig_cl_ord_id"),
+                orig_cl_ord_id.map(|o| bytes_to_py_str(py, o.as_bytes())),
+            )?;
+            d.set_item(
+                intern!(py, "venue_order_id"),
+                venue_order_id.map(|v| bytes_to_py_str(py, v.as_bytes())),
+            )?;
+            d.set_item(
+                intern!(py, "event_terms"),
+                event_terms
+                    .as_ref()
+                    .map(|t| event_terms_to_dict(py, t))
+                    .transpose()?,
             )?;
         }
         VenueOutput::EmitCancelReject {
@@ -627,19 +1212,33 @@ fn venue_output_to_dict<'py>(py: Python<'py>, out: &VenueOutput) -> PyResult<Bou
             venue_code,
             cl_ord_id,
             orig_cl_ord_id,
-            ..
+            venue_order_id,
+            response_to,
+            cxl_rej_reason,
         } => {
-            d.set_item("kind", "emit_cancel_reject")?;
-            d.set_item("order_key", order_key.map(OrderKey::to_raw))?;
-            d.set_item("ord_status", ord_status_str(*ord_status))?;
-            d.set_item("venue_code", *venue_code)?;
+            d.set_item(intern!(py, "kind"), intern!(py, "emit_cancel_reject"))?;
+            d.set_item(intern!(py, "order_key"), order_key.map(OrderKey::to_raw))?;
+            d.set_item(intern!(py, "ord_status"), ord_status_py(py, *ord_status))?;
+            d.set_item(intern!(py, "venue_code"), *venue_code)?;
             d.set_item(
-                "cl_ord_id",
-                String::from_utf8_lossy(cl_ord_id.as_bytes()).into_owned(),
+                intern!(py, "cl_ord_id"),
+                bytes_to_py_str(py, cl_ord_id.as_bytes()),
             )?;
             d.set_item(
-                "orig_cl_ord_id",
-                String::from_utf8_lossy(orig_cl_ord_id.as_bytes()).into_owned(),
+                intern!(py, "orig_cl_ord_id"),
+                bytes_to_py_str(py, orig_cl_ord_id.as_bytes()),
+            )?;
+            d.set_item(
+                intern!(py, "venue_order_id"),
+                venue_order_id.map(|v| bytes_to_py_str(py, v.as_bytes())),
+            )?;
+            d.set_item(
+                intern!(py, "response_to"),
+                cxl_rej_response_to_py(py, *response_to),
+            )?;
+            d.set_item(
+                intern!(py, "cxl_rej_reason"),
+                cxl_rej_reason_py(py, *cxl_rej_reason),
             )?;
         }
         VenueOutput::ScheduleTimer {
@@ -647,58 +1246,58 @@ fn venue_output_to_dict<'py>(py: Python<'py>, out: &VenueOutput) -> PyResult<Bou
             deadline_rev,
             expire_at,
         } => {
-            d.set_item("kind", "schedule_timer")?;
-            d.set_item("order_key", order_key.to_raw())?;
-            d.set_item("deadline_rev", deadline_rev.get())?;
-            d.set_item("expire_at", expire_at.0)?;
+            d.set_item(intern!(py, "kind"), intern!(py, "schedule_timer"))?;
+            d.set_item(intern!(py, "order_key"), order_key.to_raw())?;
+            d.set_item(intern!(py, "deadline_rev"), deadline_rev.get())?;
+            d.set_item(intern!(py, "expire_at"), expire_at.0)?;
         }
         VenueOutput::CancelTimer {
             order_key,
             deadline_rev,
         } => {
-            d.set_item("kind", "cancel_timer")?;
-            d.set_item("order_key", order_key.to_raw())?;
-            d.set_item("deadline_rev", deadline_rev.get())?;
+            d.set_item(intern!(py, "kind"), intern!(py, "cancel_timer"))?;
+            d.set_item(intern!(py, "order_key"), order_key.to_raw())?;
+            d.set_item(intern!(py, "deadline_rev"), deadline_rev.get())?;
         }
         VenueOutput::OrderStaged { order_key } => {
-            d.set_item("kind", "order_staged")?;
-            d.set_item("order_key", order_key.to_raw())?;
+            d.set_item(intern!(py, "kind"), intern!(py, "order_staged"))?;
+            d.set_item(intern!(py, "order_key"), order_key.to_raw())?;
         }
         VenueOutput::RequestStaged {
             order_key,
             req_cl_ord_id,
             req_kind,
         } => {
-            d.set_item("kind", "request_staged")?;
-            d.set_item("order_key", order_key.to_raw())?;
+            d.set_item(intern!(py, "kind"), intern!(py, "request_staged"))?;
+            d.set_item(intern!(py, "order_key"), order_key.to_raw())?;
             d.set_item(
-                "req_cl_ord_id",
-                String::from_utf8_lossy(req_cl_ord_id.as_bytes()).into_owned(),
+                intern!(py, "req_cl_ord_id"),
+                bytes_to_py_str(py, req_cl_ord_id.as_bytes()),
             )?;
-            d.set_item("req_kind", format!("{req_kind:?}"))?;
+            d.set_item(intern!(py, "req_kind"), request_kind_py(py, *req_kind))?;
         }
         VenueOutput::StopTriggered { order_key } => {
-            d.set_item("kind", "stop_triggered")?;
-            d.set_item("order_key", order_key.to_raw())?;
+            d.set_item(intern!(py, "kind"), intern!(py, "stop_triggered"))?;
+            d.set_item(intern!(py, "order_key"), order_key.to_raw())?;
         }
         VenueOutput::ExpiryDue {
             order_key,
             deadline_rev,
         } => {
-            d.set_item("kind", "expiry_due")?;
-            d.set_item("order_key", order_key.to_raw())?;
-            d.set_item("deadline_rev", deadline_rev.get())?;
+            d.set_item(intern!(py, "kind"), intern!(py, "expiry_due"))?;
+            d.set_item(intern!(py, "order_key"), order_key.to_raw())?;
+            d.set_item(intern!(py, "deadline_rev"), deadline_rev.get())?;
         }
         VenueOutput::OrderImported { order_key } => {
-            d.set_item("kind", "order_imported")?;
-            d.set_item("order_key", order_key.to_raw())?;
+            d.set_item(intern!(py, "kind"), intern!(py, "order_imported"))?;
+            d.set_item(intern!(py, "order_key"), order_key.to_raw())?;
         }
         VenueOutput::OrderPurged { order_key } => {
-            d.set_item("kind", "order_purged")?;
-            d.set_item("order_key", order_key.to_raw())?;
+            d.set_item(intern!(py, "kind"), intern!(py, "order_purged"))?;
+            d.set_item(intern!(py, "order_key"), order_key.to_raw())?;
         }
         _ => {
-            d.set_item("kind", "other")?;
+            d.set_item(intern!(py, "kind"), intern!(py, "other"))?;
         }
     }
     Ok(d)
@@ -706,7 +1305,7 @@ fn venue_output_to_dict<'py>(py: Python<'py>, out: &VenueOutput) -> PyResult<Bou
 
 fn client_output_to_dict<'py>(py: Python<'py>, out: &ClientOutput) -> PyResult<Bound<'py, PyDict>> {
     let d = PyDict::new(py);
-    d.set_item("is_side_effect", out.is_side_effect())?;
+    d.set_item(intern!(py, "is_side_effect"), out.is_side_effect())?;
     match out {
         ClientOutput::SendNewOrder {
             order_key,
@@ -715,106 +1314,132 @@ fn client_output_to_dict<'py>(py: Python<'py>, out: &ClientOutput) -> PyResult<B
             side,
             ord_type,
             tif,
+            term_price_scale,
+            term_qty_scale,
             qty,
             limit_px,
             stop_px,
-            ..
+            expire_at,
+            event_terms,
         } => {
-            d.set_item("kind", "send_new_order")?;
-            d.set_item("order_key", order_key.to_raw())?;
+            d.set_item(intern!(py, "kind"), intern!(py, "send_new_order"))?;
+            d.set_item(intern!(py, "order_key"), order_key.to_raw())?;
             d.set_item(
-                "cl_ord_id",
-                String::from_utf8_lossy(cl_ord_id.as_bytes()).into_owned(),
+                intern!(py, "cl_ord_id"),
+                bytes_to_py_str(py, cl_ord_id.as_bytes()),
             )?;
             d.set_item(
-                "instrument_id",
-                String::from_utf8_lossy(instrument_id.as_bytes()).into_owned(),
+                intern!(py, "instrument_id"),
+                bytes_to_py_str(py, instrument_id.as_bytes()),
             )?;
-            d.set_item("side", side_str(*side))?;
-            d.set_item("ord_type", ord_type_str(*ord_type))?;
-            d.set_item("tif", tif_str(*tif))?;
-            d.set_item("qty", Py::new(py, Qty { inner: *qty })?)?;
+            d.set_item(intern!(py, "side"), side_py(py, *side))?;
+            d.set_item(intern!(py, "ord_type"), ord_type_py(py, *ord_type))?;
+            d.set_item(intern!(py, "tif"), tif_py(py, *tif))?;
+            d.set_item(intern!(py, "term_price_scale"), *term_price_scale)?;
+            d.set_item(intern!(py, "term_qty_scale"), *term_qty_scale)?;
+            d.set_item(intern!(py, "qty"), Py::new(py, Qty { inner: *qty })?)?;
             d.set_item(
-                "limit_px",
+                intern!(py, "limit_px"),
                 limit_px
                     .map(|p| Py::new(py, Price { inner: p }))
                     .transpose()?,
             )?;
             d.set_item(
-                "stop_px",
+                intern!(py, "stop_px"),
                 stop_px
                     .map(|p| Py::new(py, Price { inner: p }))
                     .transpose()?,
+            )?;
+            d.set_item(intern!(py, "expire_at"), expire_at.map(|ts| ts.0))?;
+            d.set_item(
+                intern!(py, "event_terms"),
+                event_terms_to_dict(py, event_terms)?,
             )?;
         }
         ClientOutput::SendCancelRequest {
             order_key,
             req_cl_ord_id,
             orig_cl_ord_id,
-            ..
+            venue_order_id,
         } => {
-            d.set_item("kind", "send_cancel_request")?;
-            d.set_item("order_key", order_key.to_raw())?;
+            d.set_item(intern!(py, "kind"), intern!(py, "send_cancel_request"))?;
+            d.set_item(intern!(py, "order_key"), order_key.to_raw())?;
             d.set_item(
-                "req_cl_ord_id",
-                String::from_utf8_lossy(req_cl_ord_id.as_bytes()).into_owned(),
+                intern!(py, "req_cl_ord_id"),
+                bytes_to_py_str(py, req_cl_ord_id.as_bytes()),
             )?;
             d.set_item(
-                "orig_cl_ord_id",
-                String::from_utf8_lossy(orig_cl_ord_id.as_bytes()).into_owned(),
+                intern!(py, "orig_cl_ord_id"),
+                bytes_to_py_str(py, orig_cl_ord_id.as_bytes()),
+            )?;
+            d.set_item(
+                intern!(py, "venue_order_id"),
+                venue_order_id.map(|v| bytes_to_py_str(py, v.as_bytes())),
             )?;
         }
         ClientOutput::SendReplaceRequest {
             order_key,
             req_cl_ord_id,
             orig_cl_ord_id,
+            venue_order_id,
+            term_price_scale,
+            term_qty_scale,
             new_qty,
             ..
         } => {
-            d.set_item("kind", "send_replace_request")?;
-            d.set_item("order_key", order_key.to_raw())?;
+            d.set_item(intern!(py, "kind"), intern!(py, "send_replace_request"))?;
+            d.set_item(intern!(py, "order_key"), order_key.to_raw())?;
             d.set_item(
-                "req_cl_ord_id",
-                String::from_utf8_lossy(req_cl_ord_id.as_bytes()).into_owned(),
+                intern!(py, "req_cl_ord_id"),
+                bytes_to_py_str(py, req_cl_ord_id.as_bytes()),
             )?;
             d.set_item(
-                "orig_cl_ord_id",
-                String::from_utf8_lossy(orig_cl_ord_id.as_bytes()).into_owned(),
+                intern!(py, "orig_cl_ord_id"),
+                bytes_to_py_str(py, orig_cl_ord_id.as_bytes()),
             )?;
-            d.set_item("new_qty", Py::new(py, Qty { inner: *new_qty })?)?;
+            d.set_item(
+                intern!(py, "venue_order_id"),
+                venue_order_id.map(|v| bytes_to_py_str(py, v.as_bytes())),
+            )?;
+            d.set_item(intern!(py, "term_price_scale"), *term_price_scale)?;
+            d.set_item(intern!(py, "term_qty_scale"), *term_qty_scale)?;
+            d.set_item(
+                intern!(py, "new_qty"),
+                Py::new(py, Qty { inner: *new_qty })?,
+            )?;
         }
         ClientOutput::ScheduleTimer {
             order_key,
             deadline_rev,
             expire_at,
         } => {
-            d.set_item("kind", "schedule_timer")?;
-            d.set_item("order_key", order_key.to_raw())?;
-            d.set_item("deadline_rev", deadline_rev.get())?;
-            d.set_item("expire_at", expire_at.0)?;
+            d.set_item(intern!(py, "kind"), intern!(py, "schedule_timer"))?;
+            d.set_item(intern!(py, "order_key"), order_key.to_raw())?;
+            d.set_item(intern!(py, "deadline_rev"), deadline_rev.get())?;
+            d.set_item(intern!(py, "expire_at"), expire_at.0)?;
         }
         ClientOutput::CancelTimer {
             order_key,
             deadline_rev,
         } => {
-            d.set_item("kind", "cancel_timer")?;
-            d.set_item("order_key", order_key.to_raw())?;
-            d.set_item("deadline_rev", deadline_rev.get())?;
+            d.set_item(intern!(py, "kind"), intern!(py, "cancel_timer"))?;
+            d.set_item(intern!(py, "order_key"), order_key.to_raw())?;
+            d.set_item(intern!(py, "deadline_rev"), deadline_rev.get())?;
         }
         ClientOutput::QueryOrder { order_key, reason } => {
-            d.set_item("kind", "query_order")?;
-            d.set_item("order_key", order_key.to_raw())?;
-            d.set_item("reason", format!("{reason:?}"))?;
+            d.set_item(intern!(py, "kind"), intern!(py, "query_order"))?;
+            d.set_item(intern!(py, "order_key"), order_key.to_raw())?;
+            d.set_item(intern!(py, "reason"), query_reason_py(py, *reason))?;
         }
         ClientOutput::OrderAcked {
             order_key,
             venue_order_id,
         } => {
-            d.set_item("kind", "order_acked")?;
-            d.set_item("order_key", order_key.to_raw())?;
+            d.set_item(intern!(py, "kind"), intern!(py, "order_acked"))?;
+            d.set_item(intern!(py, "order_key"), order_key.to_raw())?;
             d.set_item(
-                "venue_order_id",
-                venue_order_id.map(|v| String::from_utf8_lossy(v.as_bytes()).into_owned()),
+                intern!(py, "venue_order_id"),
+                venue_order_id.map(|v| bytes_to_py_str(py, v.as_bytes())),
             )?;
         }
         ClientOutput::ExecutionApplied {
@@ -823,51 +1448,239 @@ fn client_output_to_dict<'py>(py: Python<'py>, out: &ClientOutput) -> PyResult<B
             qty,
             px,
         } => {
-            d.set_item("kind", "execution_applied")?;
-            d.set_item("order_key", order_key.to_raw())?;
+            d.set_item(intern!(py, "kind"), intern!(py, "execution_applied"))?;
+            d.set_item(intern!(py, "order_key"), order_key.to_raw())?;
             d.set_item(
-                "exec_id",
-                String::from_utf8_lossy(exec_id.as_bytes()).into_owned(),
+                intern!(py, "exec_id"),
+                bytes_to_py_str(py, exec_id.as_bytes()),
             )?;
-            d.set_item("qty", Py::new(py, Qty { inner: *qty })?)?;
-            d.set_item("px", Py::new(py, Price { inner: *px })?)?;
+            d.set_item(intern!(py, "qty"), Py::new(py, Qty { inner: *qty })?)?;
+            d.set_item(intern!(py, "px"), Py::new(py, Price { inner: *px })?)?;
         }
-        ClientOutput::OrderClosed {
-            order_key, closure, ..
+        ClientOutput::ExecutionBusted {
+            order_key,
+            exec_id,
+            exec_ref_id,
         } => {
-            d.set_item("kind", "order_closed")?;
-            d.set_item("order_key", order_key.to_raw())?;
-            d.set_item("closure", closure_state_str(*closure))?;
+            d.set_item(intern!(py, "kind"), intern!(py, "execution_busted"))?;
+            d.set_item(intern!(py, "order_key"), order_key.to_raw())?;
+            d.set_item(
+                intern!(py, "exec_id"),
+                bytes_to_py_str(py, exec_id.as_bytes()),
+            )?;
+            d.set_item(
+                intern!(py, "exec_ref_id"),
+                bytes_to_py_str(py, exec_ref_id.as_bytes()),
+            )?;
+        }
+        ClientOutput::ExecutionCorrected {
+            order_key,
+            exec_id,
+            exec_ref_id,
+            new_qty,
+            new_px,
+        } => {
+            d.set_item(intern!(py, "kind"), intern!(py, "execution_corrected"))?;
+            d.set_item(intern!(py, "order_key"), order_key.to_raw())?;
+            d.set_item(
+                intern!(py, "exec_id"),
+                bytes_to_py_str(py, exec_id.as_bytes()),
+            )?;
+            d.set_item(
+                intern!(py, "exec_ref_id"),
+                bytes_to_py_str(py, exec_ref_id.as_bytes()),
+            )?;
+            d.set_item(
+                intern!(py, "new_qty"),
+                Py::new(py, Qty { inner: *new_qty })?,
+            )?;
+            d.set_item(
+                intern!(py, "new_px"),
+                Py::new(py, Price { inner: *new_px })?,
+            )?;
+        }
+        ClientOutput::LevelAdjusted {
+            order_key,
+            delta_qty,
+            qty_scale,
+            reported_avg_px,
+        } => {
+            d.set_item(intern!(py, "kind"), intern!(py, "level_adjusted"))?;
+            d.set_item(intern!(py, "order_key"), order_key.to_raw())?;
+            d.set_item(intern!(py, "delta_qty"), *delta_qty)?;
+            d.set_item(intern!(py, "qty_scale"), *qty_scale)?;
+            d.set_item(
+                intern!(py, "reported_avg_px"),
+                reported_avg_px
+                    .map(|p| Py::new(py, Price { inner: p }))
+                    .transpose()?,
+            )?;
         }
         ClientOutput::TermsConverged {
             order_key,
             order_qty,
             limit_px,
             stop_px,
-            ..
+            expire_at,
         } => {
-            d.set_item("kind", "terms_converged")?;
-            d.set_item("order_key", order_key.to_raw())?;
-            d.set_item("order_qty", Py::new(py, Qty { inner: *order_qty })?)?;
+            d.set_item(intern!(py, "kind"), intern!(py, "terms_converged"))?;
+            d.set_item(intern!(py, "order_key"), order_key.to_raw())?;
             d.set_item(
-                "limit_px",
+                intern!(py, "order_qty"),
+                Py::new(py, Qty { inner: *order_qty })?,
+            )?;
+            d.set_item(
+                intern!(py, "limit_px"),
                 limit_px
                     .map(|p| Py::new(py, Price { inner: p }))
                     .transpose()?,
             )?;
             d.set_item(
-                "stop_px",
+                intern!(py, "stop_px"),
                 stop_px
                     .map(|p| Py::new(py, Price { inner: p }))
                     .transpose()?,
             )?;
+            d.set_item(intern!(py, "expire_at"), expire_at.map(|ts| ts.0))?;
+        }
+        ClientOutput::LocalClosureReversed { order_key } => {
+            d.set_item(intern!(py, "kind"), intern!(py, "local_closure_reversed"))?;
+            d.set_item(intern!(py, "order_key"), order_key.to_raw())?;
+        }
+        ClientOutput::OrderClosed {
+            order_key,
+            closure,
+            closure_source,
+        } => {
+            d.set_item(intern!(py, "kind"), intern!(py, "order_closed"))?;
+            d.set_item(intern!(py, "order_key"), order_key.to_raw())?;
+            d.set_item(intern!(py, "closure"), closure_state_py(py, *closure))?;
+            d.set_item(
+                intern!(py, "closure_source"),
+                closure_source_py(py, *closure_source),
+            )?;
+        }
+        ClientOutput::OrderAdopted { order_key } => {
+            d.set_item(intern!(py, "kind"), intern!(py, "order_adopted"))?;
+            d.set_item(intern!(py, "order_key"), order_key.to_raw())?;
         }
         ClientOutput::OrderPurged { order_key } => {
-            d.set_item("kind", "order_purged")?;
-            d.set_item("order_key", order_key.to_raw())?;
+            d.set_item(intern!(py, "kind"), intern!(py, "order_purged"))?;
+            d.set_item(intern!(py, "order_key"), order_key.to_raw())?;
         }
-        other => {
-            d.set_item("kind", format!("{other:?}"))?;
+        ClientOutput::Overfill {
+            order_key,
+            cum_qty,
+            order_qty,
+        } => {
+            d.set_item(intern!(py, "kind"), intern!(py, "overfill"))?;
+            d.set_item(intern!(py, "order_key"), order_key.to_raw())?;
+            d.set_item(
+                intern!(py, "cum_qty"),
+                Py::new(py, Qty { inner: *cum_qty })?,
+            )?;
+            d.set_item(
+                intern!(py, "order_qty"),
+                Py::new(py, Qty { inner: *order_qty })?,
+            )?;
+        }
+        ClientOutput::Gap {
+            order_key,
+            missing_qty,
+        } => {
+            d.set_item(intern!(py, "kind"), intern!(py, "gap"))?;
+            d.set_item(intern!(py, "order_key"), order_key.to_raw())?;
+            d.set_item(
+                intern!(py, "missing_qty"),
+                Py::new(
+                    py,
+                    Qty {
+                        inner: *missing_qty,
+                    },
+                )?,
+            )?;
+        }
+        ClientOutput::UnsupportedStatus {
+            order_key,
+            fix_byte,
+        } => {
+            d.set_item(intern!(py, "kind"), intern!(py, "unsupported_status"))?;
+            d.set_item(intern!(py, "order_key"), order_key.to_raw())?;
+            d.set_item(intern!(py, "fix_byte"), *fix_byte)?;
+        }
+        ClientOutput::NumericOverflow { order_key } => {
+            d.set_item(intern!(py, "kind"), intern!(py, "numeric_overflow"))?;
+            d.set_item(intern!(py, "order_key"), order_key.to_raw())?;
+        }
+        ClientOutput::ReconciliationRequired { order_key, reason } => {
+            d.set_item(intern!(py, "kind"), intern!(py, "reconciliation_required"))?;
+            d.set_item(intern!(py, "order_key"), order_key.to_raw())?;
+            d.set_item(intern!(py, "reason"), reconcile_reason_py(py, *reason))?;
+        }
+        ClientOutput::LateFillAfterClose { order_key, exec_id } => {
+            d.set_item(intern!(py, "kind"), intern!(py, "late_fill_after_close"))?;
+            d.set_item(intern!(py, "order_key"), order_key.to_raw())?;
+            d.set_item(
+                intern!(py, "exec_id"),
+                bytes_to_py_str(py, exec_id.as_bytes()),
+            )?;
+        }
+        ClientOutput::AliasCapacityExceeded { order_key } => {
+            d.set_item(intern!(py, "kind"), intern!(py, "alias_capacity_exceeded"))?;
+            d.set_item(intern!(py, "order_key"), order_key.to_raw())?;
+        }
+        ClientOutput::AliasCollision {
+            order_key,
+            colliding_order_key,
+            colliding_id,
+        } => {
+            d.set_item(intern!(py, "kind"), intern!(py, "alias_collision"))?;
+            d.set_item(intern!(py, "order_key"), order_key.to_raw())?;
+            d.set_item(
+                intern!(py, "colliding_order_key"),
+                colliding_order_key.to_raw(),
+            )?;
+            d.set_item(
+                intern!(py, "colliding_id"),
+                bytes_to_py_str(py, colliding_id.as_bytes()),
+            )?;
+        }
+        ClientOutput::UnknownExecInst {
+            order_key,
+            raw_bits,
+        } => {
+            d.set_item(intern!(py, "kind"), intern!(py, "unknown_exec_inst"))?;
+            d.set_item(intern!(py, "order_key"), order_key.to_raw())?;
+            d.set_item(intern!(py, "raw_bits"), *raw_bits)?;
+        }
+        ClientOutput::AllOrNonePartialClosure {
+            order_key,
+            cum_qty,
+            order_qty,
+        } => {
+            d.set_item(
+                intern!(py, "kind"),
+                intern!(py, "all_or_none_partial_closure"),
+            )?;
+            d.set_item(intern!(py, "order_key"), order_key.to_raw())?;
+            d.set_item(
+                intern!(py, "cum_qty"),
+                Py::new(py, Qty { inner: *cum_qty })?,
+            )?;
+            d.set_item(
+                intern!(py, "order_qty"),
+                Py::new(py, Qty { inner: *order_qty })?,
+            )?;
+        }
+        ClientOutput::InvalidTermsForOrdType { order_key } => {
+            d.set_item(
+                intern!(py, "kind"),
+                intern!(py, "invalid_terms_for_ord_type"),
+            )?;
+            d.set_item(intern!(py, "order_key"), order_key.to_raw())?;
+        }
+        _ => {
+            d.set_item(intern!(py, "kind"), intern!(py, "other"))?;
         }
     }
     Ok(d)
@@ -879,12 +1692,12 @@ fn pack_venue_result<'py>(
     buf: &[Option<VenueOutput>; MAX_OUTPUTS_PER_CALL],
 ) -> PyResult<Bound<'py, PyDict>> {
     let out = PyDict::new(py);
-    out.set_item("outcome", outcome_to_dict(py, res.outcome)?)?;
+    out.set_item(intern!(py, "outcome"), outcome_to_dict(py, res.outcome)?)?;
     let list = PyList::empty(py);
     for item in buf.iter().take(res.outputs_written).flatten() {
         list.append(venue_output_to_dict(py, item)?)?;
     }
-    out.set_item("outputs", list)?;
+    out.set_item(intern!(py, "outputs"), list)?;
     Ok(out)
 }
 
@@ -894,12 +1707,12 @@ fn pack_client_result<'py>(
     buf: &[Option<ClientOutput>; MAX_OUTPUTS_PER_CALL],
 ) -> PyResult<Bound<'py, PyDict>> {
     let out = PyDict::new(py);
-    out.set_item("outcome", outcome_to_dict(py, res.outcome)?)?;
+    out.set_item(intern!(py, "outcome"), outcome_to_dict(py, res.outcome)?)?;
     let list = PyList::empty(py);
     for item in buf.iter().take(res.outputs_written).flatten() {
         list.append(client_output_to_dict(py, item)?)?;
     }
-    out.set_item("outputs", list)?;
+    out.set_item(intern!(py, "outputs"), list)?;
     Ok(out)
 }
 
@@ -979,6 +1792,31 @@ impl VenueRegistry {
         Ok(OrderView { inner: view })
     }
 
+    fn iter_orders(&self) -> Vec<u64> {
+        self.inner.iter_orders().map(OrderKey::to_raw).collect()
+    }
+
+    fn export_order(&self, order_key: u64) -> PyResult<VenueOrderSnapshot> {
+        let key = key_from_u64(order_key)?;
+        let snap = self.inner.export_order(key).map_err(to_py_err)?;
+        Ok(VenueOrderSnapshot { inner: snap })
+    }
+
+    fn import_order<'py>(
+        &mut self,
+        py: Python<'py>,
+        snapshot: &VenueOrderSnapshot,
+        ts: u64,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let input = VenueInput::VenueImportOrder {
+            snapshot: snapshot.inner,
+            ts: Timestamp(ts),
+        };
+        let mut buf = [None; MAX_OUTPUTS_PER_CALL];
+        let res = self.inner.apply(input, &mut buf).map_err(to_py_err)?;
+        pack_venue_result(py, res, &buf)
+    }
+
     #[pyo3(signature = (
         cl_ord_id,
         report_exec_id,
@@ -1020,11 +1858,26 @@ impl VenueRegistry {
         term_qty_scale: Option<u8>,
         user_data: u64,
     ) -> PyResult<Bound<'py, PyDict>> {
-        let px_scale = term_price_scale
-            .or_else(|| limit_px.map(|p| p.inner.scale()))
-            .or_else(|| stop_px.map(|p| p.inner.scale()))
-            .unwrap_or(2);
-        let qty_scale = term_qty_scale.unwrap_or_else(|| qty.inner.scale());
+        let px_scale = term_price_scale.unwrap_or_else(|| {
+            let mut max_s: Option<u8> = None;
+            if let Some(p) = limit_px {
+                max_s = Some(max_s.map_or(p.inner.scale(), |m| m.max(p.inner.scale())));
+            }
+            if let Some(p) = stop_px {
+                max_s = Some(max_s.map_or(p.inner.scale(), |m| m.max(p.inner.scale())));
+            }
+            max_s.unwrap_or(2)
+        });
+        let qty_scale = term_qty_scale.unwrap_or_else(|| {
+            let mut s = qty.inner.scale();
+            if let Some(q) = display_qty {
+                s = s.max(q.inner.scale());
+            }
+            if let Some(q) = min_qty {
+                s = s.max(q.inner.scale());
+            }
+            s
+        });
         let input = VenueInput::ClientNewOrder {
             cl_ord_id: ClOrdId::try_from_bytes(cl_ord_id.as_bytes()).map_err(to_py_err)?,
             report_exec_id: ExecId::try_from_bytes(report_exec_id.as_bytes()).map_err(to_py_err)?,
@@ -1252,6 +2105,94 @@ impl VenueRegistry {
         pack_venue_result(py, res, &buf)
     }
 
+    #[pyo3(signature = (order_key, req_cl_ord_id, reason = "other", venue_code = 0, ts = 0))]
+    fn engine_reject_replace<'py>(
+        &mut self,
+        py: Python<'py>,
+        order_key: u64,
+        req_cl_ord_id: &str,
+        reason: &str,
+        venue_code: i32,
+        ts: u64,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let input = VenueInput::EngineRejectReplace {
+            key: key_from_u64(order_key)?,
+            req_cl_ord_id: ClOrdId::try_from_bytes(req_cl_ord_id.as_bytes()).map_err(to_py_err)?,
+            reason: parse_cxl_rej_reason(reason)?,
+            venue_code,
+            ts: Timestamp(ts),
+        };
+        let mut buf = [None; MAX_OUTPUTS_PER_CALL];
+        let res = self.inner.apply(input, &mut buf).map_err(to_py_err)?;
+        pack_venue_result(py, res, &buf)
+    }
+
+    #[pyo3(signature = (order_key, exec_id, exec_ref_id, ts, reopen = false))]
+    fn engine_bust<'py>(
+        &mut self,
+        py: Python<'py>,
+        order_key: u64,
+        exec_id: &str,
+        exec_ref_id: &str,
+        ts: u64,
+        reopen: bool,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let input = VenueInput::EngineBust {
+            key: key_from_u64(order_key)?,
+            exec_id: ExecId::try_from_bytes(exec_id.as_bytes()).map_err(to_py_err)?,
+            exec_ref_id: ExecId::try_from_bytes(exec_ref_id.as_bytes()).map_err(to_py_err)?,
+            reopen,
+            ts: Timestamp(ts),
+        };
+        let mut buf = [None; MAX_OUTPUTS_PER_CALL];
+        let res = self.inner.apply(input, &mut buf).map_err(to_py_err)?;
+        pack_venue_result(py, res, &buf)
+    }
+
+    #[pyo3(signature = (order_key, exec_id, exec_ref_id, new_qty, new_px, ts, reopen = false))]
+    #[allow(clippy::too_many_arguments)]
+    fn engine_correct<'py>(
+        &mut self,
+        py: Python<'py>,
+        order_key: u64,
+        exec_id: &str,
+        exec_ref_id: &str,
+        new_qty: &Qty,
+        new_px: &Price,
+        ts: u64,
+        reopen: bool,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let input = VenueInput::EngineCorrect {
+            key: key_from_u64(order_key)?,
+            exec_id: ExecId::try_from_bytes(exec_id.as_bytes()).map_err(to_py_err)?,
+            exec_ref_id: ExecId::try_from_bytes(exec_ref_id.as_bytes()).map_err(to_py_err)?,
+            new_qty: to_non_zero_qty(new_qty)?,
+            new_px: new_px.inner,
+            reopen,
+            ts: Timestamp(ts),
+        };
+        let mut buf = [None; MAX_OUTPUTS_PER_CALL];
+        let res = self.inner.apply(input, &mut buf).map_err(to_py_err)?;
+        pack_venue_result(py, res, &buf)
+    }
+
+    fn venue_timer<'py>(
+        &mut self,
+        py: Python<'py>,
+        order_key: u64,
+        deadline_rev: u64,
+        now: u64,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let input = VenueInput::VenueTimer {
+            key: key_from_u64(order_key)?,
+            deadline_rev: DeadlineRev::new(deadline_rev),
+            now: Timestamp(now),
+        };
+        let mut buf = [None; MAX_OUTPUTS_PER_CALL];
+        let res = self.inner.apply(input, &mut buf).map_err(to_py_err)?;
+        pack_venue_result(py, res, &buf)
+    }
+
     #[pyo3(signature = (order_key, ts, exec_id = None, triggered_stop_px = None, activated_limit_px = None))]
     fn engine_trigger_stop<'py>(
         &mut self,
@@ -1279,6 +2220,7 @@ impl VenueRegistry {
     }
 
     #[pyo3(signature = (order_key, exec_id, reason, restate_rev, new_stop_px, ts))]
+    #[allow(clippy::too_many_arguments)]
     fn engine_restate<'py>(
         &mut self,
         py: Python<'py>,
@@ -1411,6 +2353,16 @@ impl ClientRegistry {
         Ok(OrderView { inner: view })
     }
 
+    fn iter_orders(&self) -> Vec<u64> {
+        self.inner.iter_orders().map(OrderKey::to_raw).collect()
+    }
+
+    fn export_order(&self, order_key: u64) -> PyResult<OrderSnapshot> {
+        let key = key_from_u64(order_key)?;
+        let snap = self.inner.export_order(key).map_err(to_py_err)?;
+        Ok(OrderSnapshot { inner: snap })
+    }
+
     #[pyo3(signature = (
         cl_ord_id,
         instrument_id,
@@ -1450,11 +2402,26 @@ impl ClientRegistry {
         term_qty_scale: Option<u8>,
         user_data: u64,
     ) -> PyResult<Bound<'py, PyDict>> {
-        let px_scale = term_price_scale
-            .or_else(|| limit_px.map(|p| p.inner.scale()))
-            .or_else(|| stop_px.map(|p| p.inner.scale()))
-            .unwrap_or(2);
-        let qty_scale = term_qty_scale.unwrap_or_else(|| qty.inner.scale());
+        let px_scale = term_price_scale.unwrap_or_else(|| {
+            let mut max_s: Option<u8> = None;
+            if let Some(p) = limit_px {
+                max_s = Some(max_s.map_or(p.inner.scale(), |m| m.max(p.inner.scale())));
+            }
+            if let Some(p) = stop_px {
+                max_s = Some(max_s.map_or(p.inner.scale(), |m| m.max(p.inner.scale())));
+            }
+            max_s.unwrap_or(2)
+        });
+        let qty_scale = term_qty_scale.unwrap_or_else(|| {
+            let mut s = qty.inner.scale();
+            if let Some(q) = display_qty {
+                s = s.max(q.inner.scale());
+            }
+            if let Some(q) = min_qty {
+                s = s.max(q.inner.scale());
+            }
+            s
+        });
         let input = ClientInput::SendNew {
             cl_ord_id: ClOrdId::try_from_bytes(cl_ord_id.as_bytes()).map_err(to_py_err)?,
             instrument_id: InstrumentId::try_from_bytes(instrument_id.as_bytes())
@@ -1508,6 +2475,7 @@ impl ClientRegistry {
     }
 
     #[pyo3(signature = (order_key, ts, reason = "other", venue_code = 0, cl_ord_id = None, venue_order_id = None))]
+    #[allow(clippy::too_many_arguments)]
     fn on_reject_new<'py>(
         &mut self,
         py: Python<'py>,
@@ -1643,6 +2611,7 @@ impl ClientRegistry {
     }
 
     #[pyo3(signature = (req_cl_ord_id, order_key, new_qty, ts, new_limit_px = None, new_stop_px = None))]
+    #[allow(clippy::too_many_arguments)]
     fn send_replace<'py>(
         &mut self,
         py: Python<'py>,
@@ -1736,6 +2705,420 @@ impl ClientRegistry {
         pack_client_result(py, res, &buf)
     }
 
+    #[pyo3(signature = (order_key, ts, cl_ord_id = None, venue_order_id = None, reported_cum = None))]
+    fn on_expired<'py>(
+        &mut self,
+        py: Python<'py>,
+        order_key: u64,
+        ts: u64,
+        cl_ord_id: Option<&str>,
+        venue_order_id: Option<&str>,
+        reported_cum: Option<&Qty>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let input = ClientInput::OnExpired {
+            target: OrderRef::Key(key_from_u64(order_key)?),
+            cl_ord_id: cl_ord_id
+                .map(|s| ClOrdId::try_from_bytes(s.as_bytes()))
+                .transpose()
+                .map_err(to_py_err)?,
+            venue_order_id: venue_order_id
+                .map(|s| VenueOrderId::try_from_bytes(s.as_bytes()))
+                .transpose()
+                .map_err(to_py_err)?,
+            obs_boundary: None,
+            reported_cum: reported_cum.map(|q| q.inner),
+            ts: Timestamp(ts),
+        };
+        let mut buf = [None; MAX_OUTPUTS_PER_CALL];
+        let res = self.inner.apply(input, &mut buf).map_err(to_py_err)?;
+        pack_client_result(py, res, &buf)
+    }
+
+    #[pyo3(signature = (
+        order_key,
+        req_cl_ord_id,
+        ts,
+        response_to = "cancel",
+        reason = "other",
+        venue_code = 0,
+        cl_ord_id = None,
+        venue_order_id = None,
+        reported_status = None,
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    fn on_cancel_reject<'py>(
+        &mut self,
+        py: Python<'py>,
+        order_key: u64,
+        req_cl_ord_id: &str,
+        ts: u64,
+        response_to: &str,
+        reason: &str,
+        venue_code: i32,
+        cl_ord_id: Option<&str>,
+        venue_order_id: Option<&str>,
+        reported_status: Option<&str>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let input = ClientInput::OnCancelReject {
+            target: OrderRef::Key(key_from_u64(order_key)?),
+            cl_ord_id: cl_ord_id
+                .map(|s| ClOrdId::try_from_bytes(s.as_bytes()))
+                .transpose()
+                .map_err(to_py_err)?,
+            venue_order_id: venue_order_id
+                .map(|s| VenueOrderId::try_from_bytes(s.as_bytes()))
+                .transpose()
+                .map_err(to_py_err)?,
+            obs_boundary: None,
+            req_cl_ord_id: ClOrdId::try_from_bytes(req_cl_ord_id.as_bytes()).map_err(to_py_err)?,
+            response_to: parse_cxl_rej_response_to(response_to)?,
+            reason: parse_cxl_rej_reason(reason)?,
+            reported_status: reported_status.map(parse_reported_status).transpose()?,
+            venue_code,
+            ts: Timestamp(ts),
+        };
+        let mut buf = [None; MAX_OUTPUTS_PER_CALL];
+        let res = self.inner.apply(input, &mut buf).map_err(to_py_err)?;
+        pack_client_result(py, res, &buf)
+    }
+
+    #[pyo3(signature = (
+        order_key,
+        ts,
+        restatement_reason = "other",
+        triggered = false,
+        new_qty = None,
+        new_limit_px = None,
+        new_stop_px = None,
+        cl_ord_id = None,
+        venue_order_id = None,
+        reported_status = None,
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    fn on_restated<'py>(
+        &mut self,
+        py: Python<'py>,
+        order_key: u64,
+        ts: u64,
+        restatement_reason: &str,
+        triggered: bool,
+        new_qty: Option<&Qty>,
+        new_limit_px: Option<&Price>,
+        new_stop_px: Option<&Price>,
+        cl_ord_id: Option<&str>,
+        venue_order_id: Option<&str>,
+        reported_status: Option<&str>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let input = ClientInput::OnRestated {
+            target: OrderRef::Key(key_from_u64(order_key)?),
+            cl_ord_id: cl_ord_id
+                .map(|s| ClOrdId::try_from_bytes(s.as_bytes()))
+                .transpose()
+                .map_err(to_py_err)?,
+            venue_order_id: venue_order_id
+                .map(|s| VenueOrderId::try_from_bytes(s.as_bytes()))
+                .transpose()
+                .map_err(to_py_err)?,
+            obs_boundary: None,
+            restatement_reason: parse_restate_reason(restatement_reason)?,
+            triggered,
+            new_qty: new_qty.map(to_non_zero_qty).transpose()?,
+            new_limit_px: new_limit_px.map(|p| p.inner),
+            new_stop_px: new_stop_px.map(|p| p.inner),
+            new_display_qty: FieldUpdate::Keep,
+            new_min_qty: FieldUpdate::Keep,
+            new_price_spec: FieldUpdate::Keep,
+            reported_status: reported_status.map(parse_reported_status).transpose()?,
+            ts: Timestamp(ts),
+        };
+        let mut buf = [None; MAX_OUTPUTS_PER_CALL];
+        let res = self.inner.apply(input, &mut buf).map_err(to_py_err)?;
+        pack_client_result(py, res, &buf)
+    }
+
+    #[pyo3(signature = (
+        order_key,
+        exec_id,
+        exec_ref_id,
+        ts,
+        rev_num = None,
+        reported_cum = None,
+        reported_leaves = None,
+        reported_status = None,
+        cl_ord_id = None,
+        venue_order_id = None,
+        freshness_proven = false,
+        predecessor_proven = false,
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    fn on_trade_cancel<'py>(
+        &mut self,
+        py: Python<'py>,
+        order_key: u64,
+        exec_id: &str,
+        exec_ref_id: &str,
+        ts: u64,
+        rev_num: Option<u64>,
+        reported_cum: Option<&Qty>,
+        reported_leaves: Option<&Qty>,
+        reported_status: Option<&str>,
+        cl_ord_id: Option<&str>,
+        venue_order_id: Option<&str>,
+        freshness_proven: bool,
+        predecessor_proven: bool,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let input = ClientInput::OnTradeCancel {
+            target: OrderRef::Key(key_from_u64(order_key)?),
+            cl_ord_id: cl_ord_id
+                .map(|s| ClOrdId::try_from_bytes(s.as_bytes()))
+                .transpose()
+                .map_err(to_py_err)?,
+            venue_order_id: venue_order_id
+                .map(|s| VenueOrderId::try_from_bytes(s.as_bytes()))
+                .transpose()
+                .map_err(to_py_err)?,
+            obs_boundary: None,
+            exec_id: ExecId::try_from_bytes(exec_id.as_bytes()).map_err(to_py_err)?,
+            exec_ref_id: ExecId::try_from_bytes(exec_ref_id.as_bytes()).map_err(to_py_err)?,
+            rev_num,
+            reported_cum: reported_cum.map(|q| q.inner),
+            reported_leaves: reported_leaves.map(|q| q.inner),
+            reported_status: reported_status.map(parse_reported_status).transpose()?,
+            freshness_proven,
+            predecessor_proven,
+            ts: Timestamp(ts),
+        };
+        let mut buf = [None; MAX_OUTPUTS_PER_CALL];
+        let res = self.inner.apply(input, &mut buf).map_err(to_py_err)?;
+        pack_client_result(py, res, &buf)
+    }
+
+    #[pyo3(signature = (
+        order_key,
+        exec_id,
+        exec_ref_id,
+        new_qty,
+        new_px,
+        ts,
+        rev_num = None,
+        reported_cum = None,
+        reported_leaves = None,
+        reported_status = None,
+        cl_ord_id = None,
+        venue_order_id = None,
+        freshness_proven = false,
+        predecessor_proven = false,
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    fn on_trade_correct<'py>(
+        &mut self,
+        py: Python<'py>,
+        order_key: u64,
+        exec_id: &str,
+        exec_ref_id: &str,
+        new_qty: &Qty,
+        new_px: &Price,
+        ts: u64,
+        rev_num: Option<u64>,
+        reported_cum: Option<&Qty>,
+        reported_leaves: Option<&Qty>,
+        reported_status: Option<&str>,
+        cl_ord_id: Option<&str>,
+        venue_order_id: Option<&str>,
+        freshness_proven: bool,
+        predecessor_proven: bool,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let input = ClientInput::OnTradeCorrect {
+            target: OrderRef::Key(key_from_u64(order_key)?),
+            cl_ord_id: cl_ord_id
+                .map(|s| ClOrdId::try_from_bytes(s.as_bytes()))
+                .transpose()
+                .map_err(to_py_err)?,
+            venue_order_id: venue_order_id
+                .map(|s| VenueOrderId::try_from_bytes(s.as_bytes()))
+                .transpose()
+                .map_err(to_py_err)?,
+            obs_boundary: None,
+            exec_id: ExecId::try_from_bytes(exec_id.as_bytes()).map_err(to_py_err)?,
+            exec_ref_id: ExecId::try_from_bytes(exec_ref_id.as_bytes()).map_err(to_py_err)?,
+            rev_num,
+            new_qty: to_non_zero_qty(new_qty)?,
+            new_px: new_px.inner,
+            reported_cum: reported_cum.map(|q| q.inner),
+            reported_leaves: reported_leaves.map(|q| q.inner),
+            reported_status: reported_status.map(parse_reported_status).transpose()?,
+            freshness_proven,
+            predecessor_proven,
+            ts: Timestamp(ts),
+        };
+        let mut buf = [None; MAX_OUTPUTS_PER_CALL];
+        let res = self.inner.apply(input, &mut buf).map_err(to_py_err)?;
+        pack_client_result(py, res, &buf)
+    }
+
+    #[pyo3(signature = (
+        order_key,
+        snapshot,
+        ts,
+        authoritative = true,
+        cutover_proven = false,
+        cl_ord_id = None,
+        venue_order_id = None,
+        resolved_cancel_req_id = None,
+        resolved_replace_req_id = None,
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    fn on_order_snapshot<'py>(
+        &mut self,
+        py: Python<'py>,
+        order_key: u64,
+        snapshot: &OrderSnapshot,
+        ts: u64,
+        authoritative: bool,
+        cutover_proven: bool,
+        cl_ord_id: Option<&str>,
+        venue_order_id: Option<&str>,
+        resolved_cancel_req_id: Option<&str>,
+        resolved_replace_req_id: Option<&str>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let input = ClientInput::OnOrderSnapshot {
+            target: OrderRef::Key(key_from_u64(order_key)?),
+            cl_ord_id: cl_ord_id
+                .map(|s| ClOrdId::try_from_bytes(s.as_bytes()))
+                .transpose()
+                .map_err(to_py_err)?,
+            venue_order_id: venue_order_id
+                .map(|s| VenueOrderId::try_from_bytes(s.as_bytes()))
+                .transpose()
+                .map_err(to_py_err)?,
+            snapshot: snapshot.inner,
+            authoritative,
+            cutover_proven,
+            resolved_cancel_req_id: resolved_cancel_req_id
+                .map(|s| ClOrdId::try_from_bytes(s.as_bytes()))
+                .transpose()
+                .map_err(to_py_err)?,
+            resolved_replace_req_id: resolved_replace_req_id
+                .map(|s| ClOrdId::try_from_bytes(s.as_bytes()))
+                .transpose()
+                .map_err(to_py_err)?,
+            ts: Timestamp(ts),
+        };
+        let mut buf = [None; MAX_OUTPUTS_PER_CALL];
+        let res = self.inner.apply(input, &mut buf).map_err(to_py_err)?;
+        pack_client_result(py, res, &buf)
+    }
+
+    #[pyo3(signature = (
+        instrument_id,
+        snapshot,
+        ts,
+        cl_ord_id = None,
+        venue_order_id = None,
+        user_data = 0,
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    fn adopt_order<'py>(
+        &mut self,
+        py: Python<'py>,
+        instrument_id: &str,
+        snapshot: &OrderSnapshot,
+        ts: u64,
+        cl_ord_id: Option<&str>,
+        venue_order_id: Option<&str>,
+        user_data: u64,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let input = ClientInput::AdoptOrder {
+            cl_ord_id: cl_ord_id
+                .map(|s| ClOrdId::try_from_bytes(s.as_bytes()))
+                .transpose()
+                .map_err(to_py_err)?,
+            venue_order_id: venue_order_id
+                .map(|s| VenueOrderId::try_from_bytes(s.as_bytes()))
+                .transpose()
+                .map_err(to_py_err)?,
+            instrument_id: InstrumentId::try_from_bytes(instrument_id.as_bytes())
+                .map_err(to_py_err)?,
+            snapshot: snapshot.inner,
+            user_data: UserData(user_data),
+            ts: Timestamp(ts),
+        };
+        let mut buf = [None; MAX_OUTPUTS_PER_CALL];
+        let res = self.inner.apply(input, &mut buf).map_err(to_py_err)?;
+        pack_client_result(py, res, &buf)
+    }
+
+    fn client_timer<'py>(
+        &mut self,
+        py: Python<'py>,
+        order_key: u64,
+        deadline_rev: u64,
+        now: u64,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let input = ClientInput::ClientTimer {
+            key: key_from_u64(order_key)?,
+            deadline_rev: DeadlineRev::new(deadline_rev),
+            now: Timestamp(now),
+        };
+        let mut buf = [None; MAX_OUTPUTS_PER_CALL];
+        let res = self.inner.apply(input, &mut buf).map_err(to_py_err)?;
+        pack_client_result(py, res, &buf)
+    }
+
+    #[pyo3(signature = (req_cl_ord_id, ts, reason = "other"))]
+    fn send_failed<'py>(
+        &mut self,
+        py: Python<'py>,
+        req_cl_ord_id: &str,
+        ts: u64,
+        reason: &str,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let input = ClientInput::SendFailed {
+            req_cl_ord_id: ClOrdId::try_from_bytes(req_cl_ord_id.as_bytes()).map_err(to_py_err)?,
+            reason: parse_local_reject_reason(reason)?,
+            ts: Timestamp(ts),
+        };
+        let mut buf = [None; MAX_OUTPUTS_PER_CALL];
+        let res = self.inner.apply(input, &mut buf).map_err(to_py_err)?;
+        pack_client_result(py, res, &buf)
+    }
+
+    fn send_ambiguous<'py>(
+        &mut self,
+        py: Python<'py>,
+        req_cl_ord_id: &str,
+        ts: u64,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let input = ClientInput::SendAmbiguous {
+            req_cl_ord_id: ClOrdId::try_from_bytes(req_cl_ord_id.as_bytes()).map_err(to_py_err)?,
+            ts: Timestamp(ts),
+        };
+        let mut buf = [None; MAX_OUTPUTS_PER_CALL];
+        let res = self.inner.apply(input, &mut buf).map_err(to_py_err)?;
+        pack_client_result(py, res, &buf)
+    }
+
+    #[pyo3(signature = (order_key, req_cl_ord_id, ts, after_completed_send = false))]
+    fn order_not_found<'py>(
+        &mut self,
+        py: Python<'py>,
+        order_key: u64,
+        req_cl_ord_id: &str,
+        ts: u64,
+        after_completed_send: bool,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let input = ClientInput::OrderNotFound {
+            target: OrderRef::Key(key_from_u64(order_key)?),
+            req_cl_ord_id: ClOrdId::try_from_bytes(req_cl_ord_id.as_bytes()).map_err(to_py_err)?,
+            after_completed_send,
+            obs_boundary: None,
+            ts: Timestamp(ts),
+        };
+        let mut buf = [None; MAX_OUTPUTS_PER_CALL];
+        let res = self.inner.apply(input, &mut buf).map_err(to_py_err)?;
+        pack_client_result(py, res, &buf)
+    }
+
     fn purge_order<'py>(
         &mut self,
         py: Python<'py>,
@@ -1761,6 +3144,8 @@ fn _ordstate(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<Qty>()?;
     m.add_class::<RegistryConfig>()?;
     m.add_class::<OrderView>()?;
+    m.add_class::<OrderSnapshot>()?;
+    m.add_class::<VenueOrderSnapshot>()?;
     m.add_class::<VenueRegistry>()?;
     m.add_class::<ClientRegistry>()?;
     Ok(())
