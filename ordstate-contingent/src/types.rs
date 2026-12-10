@@ -1,8 +1,8 @@
 //! Domain types for contingent order groups (OCO, OTO, and Bracket / OTOCO).
 
 use ordstate_core::prelude::{
-    ClOrdId, ExecInstFlags, InstrumentId, NonZeroQty, OrdType, OrderKey, Price, PriceSpec, Side,
-    TimeInForce, Timestamp, UserData,
+    ClOrdId, ExecInstFlags, InstrumentId, NonZeroQty, OrdType, OrderKey, Price, PriceSpec, Qty,
+    Side, TimeInForce, Timestamp, UserData,
 };
 
 /// Monotonic identifier for a contingent order group.
@@ -37,6 +37,9 @@ pub enum GroupStatus {
     Canceled,
     /// Both OCO legs recorded fills before sibling cancellation could take effect.
     DualFillAnomaly,
+    /// Entry order in an OTO or Bracket group recorded fills and terminated without
+    /// submitting protective child leg(s). The host/risk engine must intervene.
+    UnprotectedPosition,
 }
 
 impl GroupStatus {
@@ -46,7 +49,7 @@ impl GroupStatus {
     pub const fn is_terminal(self) -> bool {
         matches!(
             self,
-            Self::Completed | Self::Canceled | Self::DualFillAnomaly
+            Self::Completed | Self::Canceled | Self::DualFillAnomaly | Self::UnprotectedPosition
         )
     }
 }
@@ -142,6 +145,14 @@ pub struct LegState {
     pub is_closed: bool,
     /// Whether a cancel request has already been emitted for this leg by the orchestrator.
     pub cancel_requested: bool,
+    /// Latest observed cumulative executed quantity for this leg.
+    pub cum_executed: Qty,
+    /// Cumulative executed quantity at the time a cancel request was emitted for this leg.
+    pub cum_at_cancel_request: Option<Qty>,
+    /// Original blueprint quantity for armed/triggered child legs.
+    pub blueprint_qty: Option<NonZeroQty>,
+    /// Last submitted or resize-requested quantity for a child leg.
+    pub synced_qty: Option<NonZeroQty>,
 }
 
 impl LegState {
@@ -156,12 +167,17 @@ impl LegState {
             is_filled: false,
             is_closed: false,
             cancel_requested: false,
+            cum_executed: Qty::ZERO,
+            cum_at_cancel_request: None,
+            blueprint_qty: None,
+            synced_qty: None,
         }
     }
 
     /// Creates an armed, not-yet-submitted child leg holding `spec`.
     #[must_use]
     pub const fn armed(role: LegRole, spec: ChildOrderSpec) -> Self {
+        let blueprint_qty = Some(spec.qty);
         Self {
             role,
             order_key: None,
@@ -170,6 +186,10 @@ impl LegState {
             is_filled: false,
             is_closed: false,
             cancel_requested: false,
+            cum_executed: Qty::ZERO,
+            cum_at_cancel_request: None,
+            blueprint_qty,
+            synced_qty: None,
         }
     }
 
@@ -228,6 +248,23 @@ pub enum ContingentAction {
         /// Caller-supplied timestamp carried from the triggering event.
         ts: Timestamp,
     },
+    /// Request resizing an active child order (e.g. after additional entry fills under
+    /// [`TriggerPolicy::OnFirstFill`]) so protective exit quantity tracks the entry's
+    /// executed quantity up to the original blueprint quantity.
+    ResizeOrder {
+        /// Owning group.
+        group_id: GroupId,
+        /// Role of the leg being resized.
+        role: LegRole,
+        /// Target order handle in the registry.
+        order_key: OrderKey,
+        /// Deterministic replace request `ClOrdId`.
+        req_cl_ord_id: ClOrdId,
+        /// Updated target quantity.
+        new_qty: NonZeroQty,
+        /// Caller-supplied timestamp carried from the triggering event.
+        ts: Timestamp,
+    },
 }
 
 /// Deterministic notification/anomaly emitted by [`crate::ContingentOrchestrator`].
@@ -261,6 +298,47 @@ pub enum ContingentEvent {
         /// Second filled OCO leg.
         leg_b: OrderKey,
     },
+    /// An OTO or Bracket entry recorded fills and terminated without submitting protective
+    /// child leg(s). The host/risk engine must manage the resulting open position.
+    UnprotectedPosition {
+        /// Affected group.
+        group_id: GroupId,
+        /// Entry order key that recorded fills.
+        entry_key: OrderKey,
+        /// Cumulative executed quantity on the entry order.
+        executed_qty: Qty,
+    },
+    /// A previously requested cancel on an open leg is no longer in flight (rejected or
+    /// failed to send); the orchestrator cleared the cancel latch and re-emitted a cancel.
+    CancelRejected {
+        /// Affected group.
+        group_id: GroupId,
+        /// Role of the leg whose cancel was rejected.
+        role: LegRole,
+        /// Order key of the leg whose cancel was rejected.
+        order_key: OrderKey,
+    },
+}
+
+/// Configuration and persistable counter state for [`crate::ContingentOrchestrator`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OrchestratorConfig {
+    /// Prefix used when formatting deterministic cancel/replace `ClOrdId`s (default: `"cxl"`).
+    pub id_prefix: String,
+    /// Next `GroupId` sequence number to allocate (clamped to `>= 1`, default: `1`).
+    pub next_group_id: u64,
+    /// Next cancel/replace request sequence number to allocate (clamped to `>= 1`, default: `1`).
+    pub next_cancel_seq: u64,
+}
+
+impl Default for OrchestratorConfig {
+    fn default() -> Self {
+        Self {
+            id_prefix: String::from("cxl"),
+            next_group_id: 1,
+            next_cancel_seq: 1,
+        }
+    }
 }
 
 /// Output returned by orchestrator state-update and cancel calls.
