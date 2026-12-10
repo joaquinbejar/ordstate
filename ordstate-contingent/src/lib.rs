@@ -21,11 +21,11 @@ pub mod types;
 
 pub use error::ContingentError;
 pub use multileg::{
-    LegId, MultiLegError, MultiLegEvent, MultiLegId, MultiLegLegSpec, MultiLegLegState,
-    MultiLegOrder, MultiLegStatus, MultiLegTracker,
+    LegId, MultiLegAction, MultiLegConfig, MultiLegError, MultiLegEvent, MultiLegId,
+    MultiLegLegSpec, MultiLegLegState, MultiLegOrder, MultiLegStatus, MultiLegTracker,
 };
 pub use orchestrator::ContingentOrchestrator;
 pub use types::{
     ChildOrderSpec, ContingentAction, ContingentEvent, ContingentGroup, GroupId, GroupKind,
-    GroupStatus, LegRole, LegState, OcoCancelPolicy, StepOutput, TriggerPolicy,
+    GroupStatus, LegRole, LegState, OcoCancelPolicy, OrchestratorConfig, StepOutput, TriggerPolicy,
 };

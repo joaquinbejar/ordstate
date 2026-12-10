@@ -2,8 +2,8 @@
 //! (`ordstate_contingent::MultiLegTracker`) driven by `ordstate_core::ClientRegistry`.
 
 use ordstate_contingent::{
-    ContingentAction, LegId, MultiLegError, MultiLegEvent, MultiLegLegSpec, MultiLegStatus,
-    MultiLegTracker,
+    LegId, MultiLegAction, MultiLegConfig, MultiLegError, MultiLegEvent, MultiLegLegSpec,
+    MultiLegStatus, MultiLegTracker,
 };
 use ordstate_core::prelude::*;
 
@@ -385,15 +385,19 @@ fn legged_out_detection_and_cancel_remaining_legs() {
         .expect("cancel remaining");
     assert_eq!(actions.len(), 1);
     let req_id = match &actions[0] {
-        ContingentAction::CancelOrder {
+        MultiLegAction::CancelLeg {
+            multi_leg_id,
+            leg_id,
             order_key,
             req_cl_ord_id,
             ..
         } => {
+            assert_eq!(*multi_leg_id, ml_id);
+            assert_eq!(*leg_id, LegId(2));
             assert_eq!(*order_key, k2);
             *req_cl_ord_id
         }
-        other => panic!("expected CancelOrder, got {other:?}"),
+        other => panic!("expected CancelLeg, got {other:?}"),
     };
 
     cancel_order(&mut reg, k2, req_id, 35);
@@ -744,4 +748,336 @@ fn issue_20_unchanged_updates_are_no_op_and_preserve_equivalence() {
         tracker.get(ml_id).expect("ml").status,
         MultiLegStatus::Working
     );
+}
+
+#[test]
+fn issue_27_and_28_multileg_cancel_reject_and_config_persistence() {
+    let mut reg = ClientRegistry::try_new(RegistryConfig::for_orders(16, [0xA7; 16])).expect("reg");
+    let mut tracker1 = MultiLegTracker::with_id_prefix("ML1");
+    let mut buf = [None; MAX_OUTPUTS_PER_CALL];
+
+    let k0 = submit_and_ack(&mut reg, "M27-0", "SYM-A", Side::Buy, 10, 100, "V0", 1);
+    let k1 = submit_and_ack(&mut reg, "M27-1", "SYM-B", Side::Sell, 10, 100, "V1", 2);
+    let ml1 = tracker1
+        .register_multileg(&[
+            MultiLegLegSpec {
+                order_key: k0,
+                instrument_id: inst("SYM-A"),
+                side: Side::Buy,
+                ratio: 1,
+                target_qty: nz_qty(10),
+            },
+            MultiLegLegSpec {
+                order_key: k1,
+                instrument_id: inst("SYM-B"),
+                side: Side::Sell,
+                ratio: 1,
+                target_qty: nz_qty(10),
+            },
+        ])
+        .expect("register");
+
+    let acts1 = tracker1
+        .cancel_remaining_legs(ml1, Timestamp(10))
+        .expect("cancel 1");
+    assert_eq!(acts1.len(), 2);
+    let cxl_k0_1 = match &acts1[0] {
+        MultiLegAction::CancelLeg { req_cl_ord_id, .. } => *req_cl_ord_id,
+        other => panic!("expected CancelLeg, got {other:?}"),
+    };
+
+    // SendCancel then OnCancelReject on k0.
+    let _ = reg
+        .apply(
+            ClientInput::SendCancel {
+                req_cl_ord_id: cxl_k0_1,
+                target: OrderRef::Key(k0),
+                ts: Timestamp(11),
+            },
+            &mut buf,
+        )
+        .expect("send cancel");
+    let _ = reg
+        .apply(
+            ClientInput::OnCancelReject {
+                target: OrderRef::Key(k0),
+                cl_ord_id: None,
+                venue_order_id: None,
+                obs_boundary: None,
+                req_cl_ord_id: cxl_k0_1,
+                response_to: CxlRejResponseTo::Cancel,
+                reason: CxlRejReason::BrokerOption,
+                reported_status: None,
+                venue_code: 0,
+                ts: Timestamp(12),
+            },
+            &mut buf,
+        )
+        .expect("reject cancel");
+
+    // Feeding k0's view clears cancel_requested latch!
+    let _ = tracker1
+        .on_order_update(k0, &reg.get_order(k0).expect("v0"))
+        .expect("update after reject");
+    let acts2 = tracker1
+        .cancel_remaining_legs(ml1, Timestamp(13))
+        .expect("cancel retry");
+    assert_eq!(acts2.len(), 1);
+    let cxl_k0_2 = match &acts2[0] {
+        MultiLegAction::CancelLeg {
+            order_key,
+            req_cl_ord_id,
+            ..
+        } => {
+            assert_eq!(*order_key, k0);
+            assert_ne!(*req_cl_ord_id, cxl_k0_1);
+            *req_cl_ord_id
+        }
+        other => panic!("expected CancelLeg retry, got {other:?}"),
+    };
+    cancel_order(&mut reg, k0, cxl_k0_2, 14);
+
+    // Persisting config and restarting produces non-colliding IDs on the same registry.
+    let saved: MultiLegConfig = tracker1.config();
+    let mut tracker2 = MultiLegTracker::with_config(saved);
+    let k2 = submit_and_ack(&mut reg, "M28-2", "SYM-A", Side::Buy, 10, 100, "V2", 20);
+    let k3 = submit_and_ack(&mut reg, "M28-3", "SYM-B", Side::Sell, 10, 100, "V3", 21);
+    let ml2 = tracker2
+        .register_multileg(&[
+            MultiLegLegSpec {
+                order_key: k2,
+                instrument_id: inst("SYM-A"),
+                side: Side::Buy,
+                ratio: 1,
+                target_qty: nz_qty(10),
+            },
+            MultiLegLegSpec {
+                order_key: k3,
+                instrument_id: inst("SYM-B"),
+                side: Side::Sell,
+                ratio: 1,
+                target_qty: nz_qty(10),
+            },
+        ])
+        .expect("register 2");
+    assert_ne!(ml1, ml2);
+    let acts3 = tracker2
+        .cancel_remaining_legs(ml2, Timestamp(22))
+        .expect("cancel 3");
+    let cxl_k2 = match &acts3[0] {
+        MultiLegAction::CancelLeg { req_cl_ord_id, .. } => *req_cl_ord_id,
+        other => panic!("expected CancelLeg, got {other:?}"),
+    };
+    assert_ne!(cxl_k2, cxl_k0_1);
+    assert_ne!(cxl_k2, cxl_k0_2);
+    cancel_order(&mut reg, k2, cxl_k2, 23);
+}
+
+#[test]
+fn issue_29_balanced_partial_fill_closed_is_terminal_and_purgeable() {
+    let mut reg = ClientRegistry::try_new(RegistryConfig::for_orders(8, [0xA8; 16])).expect("reg");
+    let mut tracker = MultiLegTracker::new();
+
+    let k0 = submit_and_ack(&mut reg, "P0", "SYM-A", Side::Buy, 100, 100, "V0", 1);
+    let k1 = submit_and_ack(&mut reg, "P1", "SYM-B", Side::Sell, 100, 100, "V1", 2);
+    let ml_id = tracker
+        .register_multileg(&[
+            MultiLegLegSpec {
+                order_key: k0,
+                instrument_id: inst("SYM-A"),
+                side: Side::Buy,
+                ratio: 1,
+                target_qty: nz_qty(100),
+            },
+            MultiLegLegSpec {
+                order_key: k1,
+                instrument_id: inst("SYM-B"),
+                side: Side::Sell,
+                ratio: 1,
+                target_qty: nz_qty(100),
+            },
+        ])
+        .expect("register");
+
+    // Fill 50 on each leg, then cancel both.
+    fill(&mut reg, k0, "EP0", 50, 100, 10);
+    let _ = tracker
+        .on_order_update(k0, &reg.get_order(k0).expect("v0"))
+        .expect("u0");
+    fill(&mut reg, k1, "EP1", 50, 100, 11);
+    let _ = tracker
+        .on_order_update(k1, &reg.get_order(k1).expect("v1"))
+        .expect("u1");
+
+    cancel_order(&mut reg, k0, cl("CP0"), 20);
+    let _ = tracker
+        .on_order_update(k0, &reg.get_order(k0).expect("v0"))
+        .expect("u2");
+    cancel_order(&mut reg, k1, cl("CP1"), 22);
+    let ev = tracker
+        .on_order_update(k1, &reg.get_order(k1).expect("v1"))
+        .expect("u3");
+
+    assert_eq!(
+        ev,
+        vec![MultiLegEvent::MultiLegPartiallyFilledClosed {
+            multi_leg_id: ml_id
+        }]
+    );
+    let order = tracker.get(ml_id).expect("ml");
+    assert_eq!(order.status, MultiLegStatus::PartiallyFilledClosed);
+    assert!(order.status.is_terminal());
+    assert!(order.is_ratio_balanced());
+
+    tracker.purge_terminal(ml_id).expect("purge partial closed");
+    assert_eq!(tracker.active_count(), 0);
+}
+
+#[test]
+fn issue_30_scale_widening_and_exact_ratio_imbalance_detection() {
+    let mut reg = ClientRegistry::try_new(RegistryConfig::for_orders(16, [0xA9; 16])).expect("reg");
+    let mut tracker = MultiLegTracker::new();
+    let mut buf = [None; MAX_OUTPUTS_PER_CALL];
+
+    // Part 1: Quantity scale widens from 0 -> 2 on fractional fill of 0.50, then 99, then other leg cancels.
+    let ka = submit_and_ack(&mut reg, "S30-A", "SYM-A", Side::Buy, 100, 100, "VA", 1);
+    let kb = submit_and_ack(&mut reg, "S30-B", "SYM-B", Side::Sell, 100, 100, "VB", 2);
+    let ml1 = tracker
+        .register_multileg(&[
+            MultiLegLegSpec {
+                order_key: ka,
+                instrument_id: inst("SYM-A"),
+                side: Side::Buy,
+                ratio: 1,
+                target_qty: nz_qty(100),
+            },
+            MultiLegLegSpec {
+                order_key: kb,
+                instrument_id: inst("SYM-B"),
+                side: Side::Sell,
+                ratio: 1,
+                target_qty: nz_qty(100),
+            },
+        ])
+        .expect("register 1");
+
+    // Fractional fill 0.50 (scale 2) on leg A.
+    let _ = reg
+        .apply(
+            ClientInput::OnExecution {
+                target: OrderRef::Key(ka),
+                cl_ord_id: None,
+                venue_order_id: None,
+                obs_boundary: None,
+                exec_id: exec("E30-1"),
+                last_qty: NonZeroQty::try_new(50, 2).expect("0.50"),
+                last_px: px(100),
+                reported_cum: None,
+                reported_leaves: None,
+                reported_avg_px: None,
+                reported_status: None,
+                alias_segment: None,
+                freshness_proven: false,
+                ts: Timestamp(10),
+            },
+            &mut buf,
+        )
+        .expect("fill 0.50");
+    let ev1 = tracker
+        .on_order_update(ka, &reg.get_order(ka).expect("va"))
+        .expect("widened scale must not fail");
+    assert!(matches!(
+        ev1.first(),
+        Some(MultiLegEvent::LegFillProgress {
+            cum_qty_raw: 50,
+            target_qty_raw: 10_000,
+            ..
+        })
+    ));
+
+    // Additional fill of 99 -> cum = 99.50 (9950 at scale 2).
+    fill(&mut reg, ka, "E30-2", 99, 100, 11);
+    let ev2 = tracker
+        .on_order_update(ka, &reg.get_order(ka).expect("va"))
+        .expect("second fill after widening");
+    assert!(matches!(
+        ev2.first(),
+        Some(MultiLegEvent::LegFillProgress {
+            cum_qty_raw: 9950,
+            target_qty_raw: 10_000,
+            ..
+        })
+    ));
+
+    // Other leg cancels with 0 fills -> LeggedOut!
+    cancel_order(&mut reg, kb, cl("C30-B"), 12);
+    let ev3 = tracker
+        .on_order_update(kb, &reg.get_order(kb).expect("vb"))
+        .expect("legged out");
+    assert_eq!(
+        ev3,
+        vec![MultiLegEvent::LeggedOut {
+            multi_leg_id: ml1,
+            filled_legs: 1,
+            short_legs: 1,
+        }]
+    );
+    assert_eq!(
+        tracker.get(ml1).expect("ml1").status,
+        MultiLegStatus::LeggedOut
+    );
+
+    // Part 2: Legs 1:2, leg C fills 1 and cancels, leg D fills 3 and cancels -> NOT balanced, LeggedOut!
+    let kc = submit_and_ack(&mut reg, "S30-C", "SYM-C", Side::Buy, 5, 100, "VC", 20);
+    let kd = submit_and_ack(&mut reg, "S30-D", "SYM-D", Side::Sell, 10, 100, "VD", 21);
+    let ml2 = tracker
+        .register_multileg(&[
+            MultiLegLegSpec {
+                order_key: kc,
+                instrument_id: inst("SYM-C"),
+                side: Side::Buy,
+                ratio: 1,
+                target_qty: nz_qty(5),
+            },
+            MultiLegLegSpec {
+                order_key: kd,
+                instrument_id: inst("SYM-D"),
+                side: Side::Sell,
+                ratio: 2,
+                target_qty: nz_qty(10),
+            },
+        ])
+        .expect("register 2");
+
+    fill(&mut reg, kc, "E30-C", 1, 100, 30);
+    let _ = tracker
+        .on_order_update(kc, &reg.get_order(kc).expect("vc"))
+        .expect("uc");
+    cancel_order(&mut reg, kc, cl("C30-C"), 31);
+    let _ = tracker
+        .on_order_update(kc, &reg.get_order(kc).expect("vc"))
+        .expect("uc cxl");
+
+    fill(&mut reg, kd, "E30-D", 3, 100, 32);
+    let ev_d = tracker
+        .on_order_update(kd, &reg.get_order(kd).expect("vd"))
+        .expect("ud");
+    assert!(!tracker.get(ml2).expect("ml2").is_ratio_balanced());
+    assert_eq!(
+        ev_d.last(),
+        Some(&MultiLegEvent::LeggedOut {
+            multi_leg_id: ml2,
+            filled_legs: 2,
+            short_legs: 1,
+        })
+    );
+    cancel_order(&mut reg, kd, cl("C30-D"), 33);
+    let _ = tracker
+        .on_order_update(kd, &reg.get_order(kd).expect("vd"))
+        .expect("ud cxl");
+    assert_eq!(
+        tracker.get(ml2).expect("ml2").status,
+        MultiLegStatus::LeggedOut
+    );
+    tracker.purge_terminal(ml2).expect("purge ml2");
 }
