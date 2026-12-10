@@ -6,12 +6,12 @@ rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
-readme = "../README.md"
+readme = "README.md"
 documentation = "https://docs.rs/ordstate-contingent"
 keywords.workspace = true
 categories.workspace = true
-description = "Deterministic OCO, OTO, and Bracket (OTOCO) contingent order orchestration layered above ordstate-core"
+description = "Deterministic OCO, OTO, Bracket (OTOCO), and native Multi-Leg orchestration layered above ordstate-core"
 
 [dependencies]
-ordstate-core = { path = "../ordstate-core", version = "1.1.0" }
+ordstate-core = { path = "../ordstate-core", version = "1.2.0" }
 thiserror.workspace = true
