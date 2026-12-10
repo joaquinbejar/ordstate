@@ -12,12 +12,18 @@
 
 /// Error types for contingent order orchestration.
 pub mod error;
+/// Native multi-leg strategy tracking with per-leg fills, ratio checks, and legged-out detection.
+pub mod multileg;
 /// Deterministic contingent order orchestrator (`ContingentOrchestrator`).
 pub mod orchestrator;
 /// Group types, policies, blueprints, actions, and events.
 pub mod types;
 
 pub use error::ContingentError;
+pub use multileg::{
+    LegId, MultiLegError, MultiLegEvent, MultiLegId, MultiLegLegSpec, MultiLegLegState,
+    MultiLegOrder, MultiLegStatus, MultiLegTracker,
+};
 pub use orchestrator::ContingentOrchestrator;
 pub use types::{
     ChildOrderSpec, ContingentAction, ContingentEvent, ContingentGroup, GroupId, GroupKind,
