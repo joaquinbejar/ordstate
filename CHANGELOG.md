@@ -2,6 +2,11 @@
 
 All notable changes to `ordstate` are documented in this file.
 
+## [Unreleased]
+
+### Added
+- **`ordstate-contingent` crate**: Pure, deterministic (`#![forbid(unsafe_code)]`, `#![deny(missing_docs)]`) contingent order orchestration crate layered cleanly above `ordstate-core`, supporting **OCO** (One-Cancels-Other with `OcoCancelPolicy::{OnFirstFill, OnFullFill}` and simultaneous `DualFillAnomaly` detection), **OTO** (One-Triggers-Other with `TriggerPolicy::{OnFullFill, OnFirstFill}`), and **Bracket (OTOCO)** across both `ClientRegistry` and `VenueRegistry`.
+
 ## [1.1.0] - 2026-12-05
 
 Additive performance release on **C ABI `1.0`** and **Replay Schema `v3`** (100% backwards-compatible with `1.0.0`).

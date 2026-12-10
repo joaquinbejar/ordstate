@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "ordstate-core",
+    "ordstate-contingent",
     "ordstate-ffi",
     "examples",
 ]
