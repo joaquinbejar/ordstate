@@ -234,6 +234,7 @@ ordstate/
 │   ├── benches/            # Criterion latency benchmarks + p50/p99 percentile suite
 │   └── tests/              # Transition tables, property tests, trace replay harness
 ├── ordstate-contingent/    # Pure Rust orchestrator (OCO, OTO, Bracket, Multi-Leg per-leg fills)
+├── ordstate-orderbook/     # Integration bridge connecting VenueRegistry + contingent with orderbook-rs
 ├── ordstate-ffi/           # C11 FFI crate (65 exported symbols, panic-safe boundary)
 │   ├── include/ordstate.h  # cbindgen-generated C11 header
 │   └── tests/              # C11 (ASan/UBSan + layout canaries), Go (cgo -race), Java 22 (FFM), zero-alloc

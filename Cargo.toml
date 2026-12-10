@@ -9,6 +9,7 @@ members = [
 exclude = [
     "fuzz",
     "ordstate-py",
+    "ordstate-orderbook",
 ]
 
 [workspace.package]
