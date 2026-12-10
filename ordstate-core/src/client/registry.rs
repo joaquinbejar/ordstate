@@ -47,6 +47,8 @@ pub struct ClientRegistry {
     last_record_buf: [u8; MAX_RECORD_BYTES],
     last_record_len: usize,
     replay_recording: bool,
+    suppress_side_effects: bool,
+    arena_cap_limit: usize,
 }
 
 // Compile-time `Send` assertion.
@@ -82,6 +84,8 @@ impl ClientRegistry {
             last_record_buf: [0u8; MAX_RECORD_BYTES],
             last_record_len: 0,
             replay_recording: true,
+            suppress_side_effects: false,
+            arena_cap_limit: usize::MAX,
             config,
         })
     }
@@ -141,18 +145,71 @@ impl ClientRegistry {
         record: &[u8],
         out_buf: &mut [Option<ClientOutput>],
     ) -> Result<ApplyResult, OrdstateError> {
+        self.replay_record_with_arena_cap(record, out_buf, usize::MAX)
+    }
+
+    /// Decodes and replays a canonical binary input record while suppressing all side-effect
+    /// outputs and enforcing an FFI byte-arena budget (`arena_cap`) atomically before commit.
+    ///
+    /// # Errors
+    /// Returns [`OrdstateError::Replay`] on malformed/unsupported bytes, or any domain error
+    /// from `apply` (including [`StorageError::BufferTooSmall`] with zero state mutation).
+    #[must_use = "ignoring replay results is always a bug"]
+    pub fn replay_record_with_arena_cap(
+        &mut self,
+        record: &[u8],
+        out_buf: &mut [Option<ClientOutput>],
+        arena_cap: usize,
+    ) -> Result<ApplyResult, OrdstateError> {
         let input = decode_client_input(record)?;
-        let mut tmp = [None; crate::types::output_buf::MAX_OUTPUTS_PER_CALL];
-        let mut res = self.apply(input, &mut tmp)?;
-        let mut staged = StagedOutputs::new();
-        for out in tmp.iter().take(res.outputs_written).flatten() {
-            if !out.is_side_effect() {
-                staged.push(*out)?;
-            }
+        let prev_suppress = self.suppress_side_effects;
+        let prev_arena = self.arena_cap_limit;
+        self.suppress_side_effects = true;
+        self.arena_cap_limit = arena_cap;
+        let res = self.apply_inner(&input, out_buf, self.replay_recording);
+        self.suppress_side_effects = prev_suppress;
+        self.arena_cap_limit = prev_arena;
+        res
+    }
+
+    /// Applies one [`ClientInput`] by reference while enforcing an FFI byte-arena budget
+    /// (`arena_cap`) atomically before committing any state mutation.
+    ///
+    /// # Errors
+    /// Returns [`OrdstateError`] on invalid local commands, stale `OrderKey`,
+    /// capacity exhaustion on commands, or insufficient `out_buf` / `arena_cap` capacity.
+    #[inline]
+    #[must_use = "ignoring client apply results and outputs is always a bug"]
+    pub fn apply_ref_with_arena_cap(
+        &mut self,
+        input: &ClientInput,
+        out_buf: &mut [Option<ClientOutput>],
+        arena_cap: usize,
+    ) -> Result<ApplyResult, OrdstateError> {
+        let prev_arena = self.arena_cap_limit;
+        self.arena_cap_limit = arena_cap;
+        let res = self.apply_inner(input, out_buf, self.replay_recording);
+        self.arena_cap_limit = prev_arena;
+        res
+    }
+
+    #[inline]
+    fn flush_outputs(
+        &self,
+        staged: &StagedOutputs<ClientOutput>,
+        out_buf: &mut [Option<ClientOutput>],
+    ) -> Result<usize, StorageError> {
+        if !self.suppress_side_effects && self.arena_cap_limit == usize::MAX {
+            staged.flush_to(out_buf, ClientOutput::arena_bytes)
+        } else {
+            staged.flush_to_filtered(
+                out_buf,
+                self.arena_cap_limit,
+                self.suppress_side_effects,
+                ClientOutput::is_side_effect,
+                ClientOutput::arena_bytes,
+            )
         }
-        let written = staged.flush_to(out_buf, ClientOutput::arena_bytes)?;
-        res.outputs_written = written;
-        Ok(res)
     }
 
     /// Returns the number of currently live orders.
@@ -255,6 +312,12 @@ impl ClientRegistry {
     #[inline]
     pub fn iter_orders(&self) -> impl Iterator<Item = OrderKey> + '_ {
         self.slab.iter_keys()
+    }
+
+    /// Iterates over all live [`OrderKey`]s with `slot_index >= start_slot` in ascending order.
+    #[inline]
+    pub fn iter_orders_from(&self, start_slot: u32) -> impl Iterator<Item = OrderKey> + '_ {
+        self.slab.iter_keys_from(start_slot)
     }
 
     /// Exports an [`OrderSnapshot`] suitable for [`ClientInput::AdoptOrder`] in a fresh registry.
@@ -839,7 +902,7 @@ impl ClientRegistry {
             order_key: key,
             reason: QueryReason::ReconciliationRequired,
         })?;
-        let written = staged.flush_to(out_buf, ClientOutput::arena_bytes)?;
+        let written = self.flush_outputs(&staged, out_buf)?;
 
         if let Ok(o) = self.slab.get_mut(key) {
             o.needs_reconciliation = true;
@@ -852,33 +915,28 @@ impl ClientRegistry {
         }))
     }
 
-    fn bind_fact_aliases(
-        &mut self,
+    fn preflight_fact_aliases(
+        &self,
         key: OrderKey,
         order: &mut OrderState,
         cl_ord_id: Option<ClOrdId>,
         venue_order_id: Option<VenueOrderId>,
+        extra_venue_needed: usize,
         staged: &mut StagedOutputs<ClientOutput>,
     ) -> Result<(), OrdstateError> {
         let mut cap_hit = false;
         if let Some(vid) = venue_order_id
             && (order.active_venue_order_id.is_none() || order.active_venue_order_id != Some(vid))
+            && self.aliases.resolve_venue_order_id(&vid).is_none()
+            && !self
+                .aliases
+                .has_venue_capacity(1usize.saturating_add(extra_venue_needed))
         {
-            match self.aliases.bind_venue_order_id(key, vid) {
-                Ok(()) => {
-                    if order.active_venue_order_id.is_none() {
-                        order.active_venue_order_id = Some(vid);
-                    }
-                }
-                Err(StorageError::CapacityExceeded { .. }) => {
-                    cap_hit = true;
-                }
-                Err(_) => {}
-            }
+            cap_hit = true;
         }
         if let Some(cl) = cl_ord_id
-            && let Err(StorageError::CapacityExceeded { .. }) =
-                self.aliases.bind_extra_cl_ord_id(key, cl)
+            && self.aliases.resolve_cl_ord_id(&cl).is_none()
+            && !self.aliases.has_cl_capacity(1)
         {
             cap_hit = true;
         }
@@ -891,6 +949,25 @@ impl ClientRegistry {
             })?;
         }
         Ok(())
+    }
+
+    fn commit_fact_aliases(
+        &mut self,
+        key: OrderKey,
+        order: &mut OrderState,
+        cl_ord_id: Option<ClOrdId>,
+        venue_order_id: Option<VenueOrderId>,
+    ) {
+        if let Some(vid) = venue_order_id
+            && (order.active_venue_order_id.is_none() || order.active_venue_order_id != Some(vid))
+            && self.aliases.bind_venue_order_id(key, vid).is_ok()
+            && order.active_venue_order_id.is_none()
+        {
+            order.active_venue_order_id = Some(vid);
+        }
+        if let Some(cl) = cl_ord_id {
+            let _ = self.aliases.bind_extra_cl_ord_id(key, cl);
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -950,7 +1027,12 @@ impl ClientRegistry {
             false,
         )?;
 
-        if self.aliases.resolve_cl_ord_id(&cl_ord_id).is_some() {
+        let cl_hash = self.aliases.hash_cl_ord_id(&cl_ord_id);
+        if self
+            .aliases
+            .resolve_cl_ord_id_hashed(&cl_ord_id, cl_hash)
+            .is_some()
+        {
             return Err(StorageError::DuplicateClOrdId.into());
         }
         if !self.slab.has_capacity() {
@@ -966,13 +1048,20 @@ impl ClientRegistry {
             .into());
         }
 
-        let req_outputs = if expire_at.is_some() { 2 } else { 1 };
-        if out_buf.len() < req_outputs {
-            return Err(StorageError::BufferTooSmall {
-                outputs_required: req_outputs,
-                arena_required: cl_ord_id.len()
+        let (req_outputs, req_arena) = if self.suppress_side_effects {
+            (0usize, 0usize)
+        } else {
+            (
+                if expire_at.is_some() { 2 } else { 1 },
+                cl_ord_id.len()
                     + instrument_id.len()
                     + crate::client::outputs::CLIENT_EVENT_TERMS_ARENA_BYTES,
+            )
+        };
+        if out_buf.len() < req_outputs || req_arena > self.arena_cap_limit {
+            return Err(StorageError::BufferTooSmall {
+                outputs_required: req_outputs,
+                arena_required: req_arena,
             }
             .into());
         }
@@ -1014,6 +1103,8 @@ impl ClientRegistry {
             needs_reconciliation: false,
             history_incomplete: false,
             unbounded_anchor: false,
+            adopted: false,
+            exec_inst_conflict_reported: false,
             cutover: None,
             last_exec_boundary: None,
             last_lifecycle_boundary: None,
@@ -1027,7 +1118,8 @@ impl ClientRegistry {
 
         let event_terms = order.to_event_terms();
         let key = self.slab.alloc(order)?;
-        self.aliases.bind_initial_cl_ord_id(key, cl_ord_id)?;
+        self.aliases
+            .bind_initial_cl_ord_id_hashed(key, cl_ord_id, cl_hash)?;
 
         let mut staged = StagedOutputs::new();
         staged.push(ClientOutput::SendNewOrder {
@@ -1052,7 +1144,7 @@ impl ClientRegistry {
                 expire_at: exp,
             })?;
         }
-        let written = staged.flush_to(out_buf, ClientOutput::arena_bytes)?;
+        let written = self.flush_outputs(&staged, out_buf)?;
 
         Ok(ApplyResult {
             key: Some(key),
@@ -1109,7 +1201,7 @@ impl ClientRegistry {
             orig_cl_ord_id: order.active_cl_ord_id,
             venue_order_id: order.active_venue_order_id,
         })?;
-        let written = staged.flush_to(out_buf, ClientOutput::arena_bytes)?;
+        let written = self.flush_outputs(&staged, out_buf)?;
 
         self.aliases.pin_pending_cancel(key, req_cl_ord_id)?;
         self.slab.get_mut(key)?.pending_cancel = Some(PendingCancel { req_cl_ord_id });
@@ -1270,7 +1362,7 @@ impl ClientRegistry {
             new_qty: new_qty.as_qty(),
             replace_terms,
         })?;
-        let written = staged.flush_to(out_buf, ClientOutput::arena_bytes)?;
+        let written = self.flush_outputs(&staged, out_buf)?;
 
         self.aliases.pin_pending_replace(key, req_cl_ord_id)?;
         self.slab.get_mut(key)?.pending_replace = Some(PendingReplace {
@@ -1345,7 +1437,7 @@ impl ClientRegistry {
                 closure: ClosureState::Rejected,
                 closure_source: ClosureSource::LocalInference,
             })?;
-            let written = staged.flush_to(out_buf, ClientOutput::arena_bytes)?;
+            let written = self.flush_outputs(&staged, out_buf)?;
             *self.slab.get_mut(key)? = next;
             return Ok(ApplyResult {
                 key: Some(key),
@@ -1398,7 +1490,7 @@ impl ClientRegistry {
             order_key: key,
             reason: QueryReason::AmbiguousDelivery,
         })?;
-        let written = staged.flush_to(out_buf, ClientOutput::arena_bytes)?;
+        let written = self.flush_outputs(&staged, out_buf)?;
 
         self.slab.get_mut(key)?.needs_reconciliation = true;
         Ok(ApplyResult {
@@ -1455,7 +1547,7 @@ impl ClientRegistry {
                 closure: ClosureState::Rejected,
                 closure_source: ClosureSource::LocalInference,
             })?;
-            let written = staged.flush_to(out_buf, ClientOutput::arena_bytes)?;
+            let written = self.flush_outputs(&staged, out_buf)?;
             *self.slab.get_mut(key)? = next;
             return Ok(ApplyResult {
                 key: Some(key),
@@ -1473,7 +1565,7 @@ impl ClientRegistry {
             order_key: key,
             reason: QueryReason::ReconciliationRequired,
         })?;
-        let written = staged.flush_to(out_buf, ClientOutput::arena_bytes)?;
+        let written = self.flush_outputs(&staged, out_buf)?;
         self.slab.get_mut(key)?.needs_reconciliation = true;
 
         Ok(ApplyResult {
@@ -1558,8 +1650,9 @@ impl ClientRegistry {
         if wm == WatermarkOrder::ApplyFull {
             advance_watermark(&mut next.last_lifecycle_boundary, obs_boundary);
         }
-        self.bind_fact_aliases(key, &mut next, cl_ord_id, venue_order_id, &mut staged)?;
-        let written = staged.flush_to(out_buf, ClientOutput::arena_bytes)?;
+        self.preflight_fact_aliases(key, &mut next, cl_ord_id, venue_order_id, 0, &mut staged)?;
+        let written = self.flush_outputs(&staged, out_buf)?;
+        self.commit_fact_aliases(key, &mut next, cl_ord_id, venue_order_id);
         *self.slab.get_mut(key)? = next;
 
         Ok(ApplyResult {
@@ -1646,7 +1739,7 @@ impl ClientRegistry {
         if wm == WatermarkOrder::ApplyFull {
             advance_watermark(&mut next.last_lifecycle_boundary, obs_boundary);
         }
-        let written = staged.flush_to(out_buf, ClientOutput::arena_bytes)?;
+        let written = self.flush_outputs(&staged, out_buf)?;
 
         if had_pc {
             self.aliases.retire_pending_cancel(key);
@@ -1693,8 +1786,9 @@ impl ClientRegistry {
             return Ok(res);
         }
 
-        // 1. Seen-ID fingerprint check.
-        if let Some((_, seen)) = self.ledger.lookup_seen(key, exec_id) {
+        // 1. Seen-ID fingerprint check (reuse hash across lookup and allocation).
+        let exec_hash = self.ledger.hash_seen_key(key, exec_id);
+        if let Some((_, seen)) = self.ledger.lookup_seen_hashed(key, exec_id, exec_hash) {
             if seen.matches_fingerprint(
                 ReportKind::Execution,
                 None,
@@ -1717,7 +1811,7 @@ impl ClientRegistry {
             );
         }
 
-        let next = *self.slab.get(key)?;
+        let mut next = *self.slab.get(key)?;
 
         // 2. Pre-cutover check (zero mutation).
         if is_pre_cutover(next.cutover, obs_boundary) {
@@ -1738,39 +1832,39 @@ impl ClientRegistry {
             );
         }
 
-        // 4. All-or-nothing checked accounting scale widening.
+        // 4. All-or-nothing checked accounting scale widening (mutates local `next` in place;
+        //    discarded without writing back to slab if any step overflows).
         let target_q_scale = next.acct_qty_scale.max(last_qty.scale());
         let target_p_scale = next.acct_price_scale.max(last_px.scale());
         let q_delta = target_q_scale - next.acct_qty_scale;
         let p_delta = target_p_scale - next.acct_price_scale;
 
-        let widened_res = (|| -> Result<(OrderState, RawQty, RawPrice), MathError> {
-            let mut w = next;
+        let widened_res = (|| -> Result<(RawQty, RawPrice), MathError> {
             if q_delta > 0 || p_delta > 0 {
                 self.ledger
                     .preflight_widen_order_execs(key.slot_index(), q_delta)?;
-                w.cum_executed = w.cum_executed.checked_widen(q_delta)?;
-                w.cum_adjustments = RawQty(w.cum_adjustments).checked_widen(q_delta)?.get();
-                w.cum_accounted = w.cum_accounted.checked_widen(q_delta)?;
-                w.cum_reported = w.cum_reported.checked_widen(q_delta)?;
-                w.cum_baseline = w.cum_baseline.checked_widen(q_delta)?;
-                if let Some(rl) = w.reported_leaves {
-                    w.reported_leaves = Some(rl.checked_widen(q_delta)?);
+                next.cum_executed = next.cum_executed.checked_widen(q_delta)?;
+                next.cum_adjustments = RawQty(next.cum_adjustments).checked_widen(q_delta)?.get();
+                next.cum_accounted = next.cum_accounted.checked_widen(q_delta)?;
+                next.cum_reported = next.cum_reported.checked_widen(q_delta)?;
+                next.cum_baseline = next.cum_baseline.checked_widen(q_delta)?;
+                if let Some(rl) = next.reported_leaves {
+                    next.reported_leaves = Some(rl.checked_widen(q_delta)?);
                 }
-                w.notional = w.notional.checked_widen(q_delta + p_delta)?;
-                w.acct_qty_scale = target_q_scale;
-                w.acct_price_scale = target_p_scale;
+                next.notional = next.notional.checked_widen(q_delta + p_delta)?;
+                next.acct_qty_scale = target_q_scale;
+                next.acct_price_scale = target_p_scale;
             }
-            let rq = last_qty.widen_to(w.acct_qty_scale)?;
-            let rp = last_px.widen_to(w.acct_price_scale)?;
-            w.cum_executed = w.cum_executed.checked_add(rq)?;
-            w.cum_accounted = w.cum_accounted.checked_add(rq)?;
+            let rq = last_qty.widen_to(next.acct_qty_scale)?;
+            let rp = last_px.widen_to(next.acct_price_scale)?;
+            next.cum_executed = next.cum_executed.checked_add(rq)?;
+            next.cum_accounted = next.cum_accounted.checked_add(rq)?;
             let term = rq.checked_mul_price(rp)?;
-            w.notional = w.notional.checked_add(term)?;
-            Ok((w, rq, rp))
+            next.notional = next.notional.checked_add(term)?;
+            Ok((rq, rp))
         })();
 
-        let (mut next, raw_qty, raw_px) = match widened_res {
+        let (raw_qty, raw_px) = match widened_res {
             Ok(v) => v,
             Err(_) => {
                 let mut staged = StagedOutputs::new();
@@ -1783,7 +1877,7 @@ impl ClientRegistry {
                     order_key: key,
                     reason: QueryReason::ReconciliationRequired,
                 })?;
-                let written = staged.flush_to(out_buf, ClientOutput::arena_bytes)?;
+                let written = self.flush_outputs(&staged, out_buf)?;
                 self.slab.get_mut(key)?.needs_reconciliation = true;
                 return Ok(ApplyResult {
                     key: Some(key),
@@ -1892,15 +1986,16 @@ impl ClientRegistry {
             })?;
         }
 
-        self.bind_fact_aliases(key, &mut next, cl_ord_id, venue_order_id, &mut staged)?;
-        let written = staged.flush_to(out_buf, ClientOutput::arena_bytes)?;
+        self.preflight_fact_aliases(key, &mut next, cl_ord_id, venue_order_id, 0, &mut staged)?;
+        let written = self.flush_outputs(&staged, out_buf)?;
+        self.commit_fact_aliases(key, &mut next, cl_ord_id, venue_order_id);
 
         // Commit widening & ledger allocation (non-preflight fallback on client).
         if q_delta > 0 {
             self.ledger
                 .commit_widen_order_execs(key.slot_index(), q_delta);
         }
-        match self.ledger.alloc_seen_report(
+        match self.ledger.alloc_seen_report_hashed(
             SeenReportEntry {
                 order_key: key,
                 exec_id,
@@ -1913,12 +2008,15 @@ impl ClientRegistry {
                 pinned_refs: 0,
             },
             true,
+            exec_hash,
         ) {
             Ok(sr) => {
-                if let Some(ev_key) = sr.evicted_order
-                    && let Ok(ev_o) = self.slab.get_mut(ev_key)
-                {
-                    ev_o.history_incomplete = true;
+                if let Some(ev_key) = sr.evicted_order {
+                    if ev_key == key {
+                        next.history_incomplete = true;
+                    } else if let Ok(ev_o) = self.slab.get_mut(ev_key) {
+                        ev_o.history_incomplete = true;
+                    }
                 }
                 match self.ledger.alloc_exec_entry(
                     ExecEntry {
@@ -2080,8 +2178,9 @@ impl ClientRegistry {
             }
         }
 
-        self.bind_fact_aliases(key, &mut next, cl_ord_id, venue_order_id, &mut staged)?;
-        let written = staged.flush_to(out_buf, ClientOutput::arena_bytes)?;
+        self.preflight_fact_aliases(key, &mut next, cl_ord_id, venue_order_id, 0, &mut staged)?;
+        let written = self.flush_outputs(&staged, out_buf)?;
+        self.commit_fact_aliases(key, &mut next, cl_ord_id, venue_order_id);
 
         if had_pc {
             self.aliases.retire_pending_cancel(key);
@@ -2143,7 +2242,7 @@ impl ClientRegistry {
                 order_key: key,
                 reason: ReconcileReason::UnexpectedFactOnClosed,
             })?;
-            let written = staged.flush_to(out_buf, ClientOutput::arena_bytes)?;
+            let written = self.flush_outputs(&staged, out_buf)?;
             *self.slab.get_mut(key)? = next;
             return Ok(ApplyResult {
                 key: Some(key),
@@ -2205,10 +2304,15 @@ impl ClientRegistry {
         if matched_pending {
             next.pending_replace = None;
         }
+        let mut extra_venue_needed = 0usize;
         if let Some(vid) = new_venue_order_id {
-            let _ = self.aliases.bind_venue_order_id(key, vid);
+            if self.aliases.resolve_venue_order_id(&vid).is_none() {
+                extra_venue_needed = 1;
+            }
             next.active_venue_order_id = Some(vid);
         }
+        let mut rotate_req_cl: Option<ClOrdId> = None;
+        let mut retire_pr = false;
 
         // Apply terms & active ClOrdId rotation only if terms watermark permits.
         if terms_wm == WatermarkOrder::ApplyFull {
@@ -2300,7 +2404,7 @@ impl ClientRegistry {
                     next.min_qty = rm;
                     next.price_spec = res_spec;
                     if let Some(req) = req_cl_ord_id {
-                        let _ = self.aliases.rotate_active_cl_ord_id(key, req);
+                        rotate_req_cl = Some(req);
                         next.active_cl_ord_id = req;
                     }
                     if resets_cum_baseline {
@@ -2356,7 +2460,7 @@ impl ClientRegistry {
                 }
             }
         } else if matched_pending {
-            self.aliases.retire_pending_replace(key);
+            retire_pr = true;
             next.needs_reconciliation = true;
             staged.push(ClientOutput::QueryOrder {
                 order_key: key,
@@ -2364,8 +2468,25 @@ impl ClientRegistry {
             })?;
         }
 
-        self.bind_fact_aliases(key, &mut next, cl_ord_id, venue_order_id, &mut staged)?;
-        let written = staged.flush_to(out_buf, ClientOutput::arena_bytes)?;
+        self.preflight_fact_aliases(
+            key,
+            &mut next,
+            cl_ord_id,
+            venue_order_id,
+            extra_venue_needed,
+            &mut staged,
+        )?;
+        let written = self.flush_outputs(&staged, out_buf)?;
+        if let Some(vid) = new_venue_order_id {
+            let _ = self.aliases.bind_venue_order_id(key, vid);
+        }
+        if let Some(req) = rotate_req_cl {
+            let _ = self.aliases.rotate_active_cl_ord_id(key, req);
+        }
+        if retire_pr {
+            self.aliases.retire_pending_replace(key);
+        }
+        self.commit_fact_aliases(key, &mut next, cl_ord_id, venue_order_id);
         *self.slab.get_mut(key)? = next;
 
         Ok(ApplyResult {
@@ -2483,8 +2604,9 @@ impl ClientRegistry {
                 })?;
             }
         }
-        self.bind_fact_aliases(key, &mut next, cl_ord_id, venue_order_id, &mut staged)?;
-        let written = staged.flush_to(out_buf, ClientOutput::arena_bytes)?;
+        self.preflight_fact_aliases(key, &mut next, cl_ord_id, venue_order_id, 0, &mut staged)?;
+        let written = self.flush_outputs(&staged, out_buf)?;
+        self.commit_fact_aliases(key, &mut next, cl_ord_id, venue_order_id);
 
         if had_pc {
             self.aliases.retire_pending_cancel(key);
@@ -2577,7 +2699,7 @@ impl ClientRegistry {
             })?;
         }
 
-        let written = staged.flush_to(out_buf, ClientOutput::arena_bytes)?;
+        let written = self.flush_outputs(&staged, out_buf)?;
         match response_to {
             CxlRejResponseTo::Cancel => self.aliases.retire_pending_cancel(key),
             CxlRejResponseTo::CancelReplace => self.aliases.retire_pending_replace(key),
@@ -2638,7 +2760,7 @@ impl ClientRegistry {
                 order_key: key,
                 reason: ReconcileReason::UnexpectedFactOnClosed,
             })?;
-            let written = staged.flush_to(out_buf, ClientOutput::arena_bytes)?;
+            let written = self.flush_outputs(&staged, out_buf)?;
             *self.slab.get_mut(key)? = next;
             return Ok(ApplyResult {
                 key: Some(key),
@@ -2792,8 +2914,9 @@ impl ClientRegistry {
         if life_wm == WatermarkOrder::ApplyFull {
             advance_watermark(&mut next.last_lifecycle_boundary, obs_boundary);
         }
-        self.bind_fact_aliases(key, &mut next, cl_ord_id, venue_order_id, &mut staged)?;
-        let written = staged.flush_to(out_buf, ClientOutput::arena_bytes)?;
+        self.preflight_fact_aliases(key, &mut next, cl_ord_id, venue_order_id, 0, &mut staged)?;
+        let written = self.flush_outputs(&staged, out_buf)?;
+        self.commit_fact_aliases(key, &mut next, cl_ord_id, venue_order_id);
         *self.slab.get_mut(key)? = next;
 
         Ok(ApplyResult {
@@ -2886,7 +3009,7 @@ impl ClientRegistry {
             .get_exec(exec_slot)
             .ok_or(TransitionError::UnknownExecRef)?;
 
-        if entry.pre_anchor_untrusted && !predecessor_proven {
+        if self.ledger.is_exec_pre_anchor_untrusted(exec_slot) && !predecessor_proven {
             return self.emit_uncertain(
                 key,
                 UncertainReason::UntrustedCorrectionBase,
@@ -2980,8 +3103,9 @@ impl ClientRegistry {
             reported_leaves,
             &mut staged,
         )?;
-        self.bind_fact_aliases(key, &mut next, cl_ord_id, venue_order_id, &mut staged)?;
-        let written = staged.flush_to(out_buf, ClientOutput::arena_bytes)?;
+        self.preflight_fact_aliases(key, &mut next, cl_ord_id, venue_order_id, 0, &mut staged)?;
+        let written = self.flush_outputs(&staged, out_buf)?;
+        self.commit_fact_aliases(key, &mut next, cl_ord_id, venue_order_id);
         if had_pc {
             self.aliases.retire_pending_cancel(key);
         }
@@ -3003,10 +3127,12 @@ impl ClientRegistry {
             },
             true,
         ) {
-            if let Some(ev_key) = sr.evicted_order
-                && let Ok(ev_o) = self.slab.get_mut(ev_key)
-            {
-                ev_o.history_incomplete = true;
+            if let Some(ev_key) = sr.evicted_order {
+                if ev_key == key {
+                    next.history_incomplete = true;
+                } else if let Ok(ev_o) = self.slab.get_mut(ev_key) {
+                    ev_o.history_incomplete = true;
+                }
             }
             self.ledger.update_exec_curr_report(exec_slot, sr.slot);
         } else {
@@ -3114,7 +3240,7 @@ impl ClientRegistry {
             .get_exec(exec_slot)
             .ok_or(TransitionError::UnknownExecRef)?;
 
-        if entry.pre_anchor_untrusted && !predecessor_proven {
+        if self.ledger.is_exec_pre_anchor_untrusted(exec_slot) && !predecessor_proven {
             return self.emit_uncertain(
                 key,
                 UncertainReason::UntrustedCorrectionBase,
@@ -3158,61 +3284,61 @@ impl ClientRegistry {
             && reported_cum.is_none())
             || wm == WatermarkOrder::ForwardOnly;
 
-        let widen_res = (|| -> Result<(OrderState, RawQty, RawPrice), MathError> {
-            let mut w = next_orig;
+        let mut next = next_orig;
+        let widen_res = (|| -> Result<(RawQty, RawPrice), MathError> {
             if q_delta > 0 || p_delta > 0 {
                 self.ledger
                     .preflight_widen_order_execs(key.slot_index(), q_delta)?;
-                w.cum_executed = w.cum_executed.checked_widen(q_delta)?;
-                w.cum_adjustments = RawQty(w.cum_adjustments).checked_widen(q_delta)?.get();
-                w.cum_accounted = w.cum_accounted.checked_widen(q_delta)?;
-                w.cum_reported = w.cum_reported.checked_widen(q_delta)?;
-                w.cum_baseline = w.cum_baseline.checked_widen(q_delta)?;
-                if let Some(rl) = w.reported_leaves {
-                    w.reported_leaves = Some(rl.checked_widen(q_delta)?);
+                next.cum_executed = next.cum_executed.checked_widen(q_delta)?;
+                next.cum_adjustments = RawQty(next.cum_adjustments).checked_widen(q_delta)?.get();
+                next.cum_accounted = next.cum_accounted.checked_widen(q_delta)?;
+                next.cum_reported = next.cum_reported.checked_widen(q_delta)?;
+                next.cum_baseline = next.cum_baseline.checked_widen(q_delta)?;
+                if let Some(rl) = next.reported_leaves {
+                    next.reported_leaves = Some(rl.checked_widen(q_delta)?);
                 }
-                w.notional = w.notional.checked_widen(q_delta + p_delta)?;
-                w.acct_qty_scale = target_q_scale;
-                w.acct_price_scale = target_p_scale;
+                next.notional = next.notional.checked_widen(q_delta + p_delta)?;
+                next.acct_qty_scale = target_q_scale;
+                next.acct_price_scale = target_p_scale;
             }
             let old_q = entry.qty.checked_widen(q_delta)?;
             let old_p = entry
                 .px
-                .checked_widen(w.acct_price_scale.saturating_sub(entry.px_scale))?;
+                .checked_widen(next.acct_price_scale.saturating_sub(entry.px_scale))?;
             let old_term = old_q.checked_mul_price(old_p)?;
-            let rq = new_qty.widen_to(w.acct_qty_scale)?;
-            let rp = new_px.widen_to(w.acct_price_scale)?;
+            let rq = new_qty.widen_to(next.acct_qty_scale)?;
+            let rp = new_px.widen_to(next.acct_price_scale)?;
             let new_term = rq.checked_mul_price(rp)?;
 
-            let new_exec =
-                i128::from(w.cum_executed.get()) - i128::from(old_q.get()) + i128::from(rq.get());
-            let new_acct =
-                i128::from(w.cum_accounted.get()) - i128::from(old_q.get()) + i128::from(rq.get());
-            w.cum_executed =
+            let new_exec = i128::from(next.cum_executed.get()) - i128::from(old_q.get())
+                + i128::from(rq.get());
+            let new_acct = i128::from(next.cum_accounted.get()) - i128::from(old_q.get())
+                + i128::from(rq.get());
+            next.cum_executed =
                 RawQty(
                     i64::try_from(new_exec).map_err(|_| MathError::ArithmeticOverflow {
                         op: "cum_executed correct",
                     })?,
                 );
-            w.cum_accounted =
+            next.cum_accounted =
                 RawQty(
                     i64::try_from(new_acct).map_err(|_| MathError::ArithmeticOverflow {
                         op: "cum_accounted correct",
                     })?,
                 );
-            w.notional = w.notional.checked_sub(old_term)?.checked_add(new_term)?;
+            next.notional = next.notional.checked_sub(old_term)?.checked_add(new_term)?;
             if apply_delta_to_cum_reported {
                 let delta = i128::from(rq.get()) - i128::from(old_q.get());
-                let next_val = (i128::from(w.cum_reported.get()) + delta).max(0);
+                let next_val = (i128::from(next.cum_reported.get()) + delta).max(0);
                 let adj = i64::try_from(next_val).map_err(|_| MathError::ArithmeticOverflow {
                     op: "cum_reported delta",
                 })?;
-                w.cum_reported = RawQty(adj);
+                next.cum_reported = RawQty(adj);
             }
-            Ok((w, rq, rp))
+            Ok((rq, rp))
         })();
 
-        let (mut next, raw_qty, raw_px) = match widen_res {
+        let (raw_qty, raw_px) = match widen_res {
             Ok(v) => v,
             Err(_) => {
                 let mut staged = StagedOutputs::new();
@@ -3225,7 +3351,7 @@ impl ClientRegistry {
                     order_key: key,
                     reason: QueryReason::ReconciliationRequired,
                 })?;
-                let written = staged.flush_to(out_buf, ClientOutput::arena_bytes)?;
+                let written = self.flush_outputs(&staged, out_buf)?;
                 self.slab.get_mut(key)?.needs_reconciliation = true;
                 return Ok(ApplyResult {
                     key: Some(key),
@@ -3277,8 +3403,9 @@ impl ClientRegistry {
             reported_leaves,
             &mut staged,
         )?;
-        self.bind_fact_aliases(key, &mut next, cl_ord_id, venue_order_id, &mut staged)?;
-        let written = staged.flush_to(out_buf, ClientOutput::arena_bytes)?;
+        self.preflight_fact_aliases(key, &mut next, cl_ord_id, venue_order_id, 0, &mut staged)?;
+        let written = self.flush_outputs(&staged, out_buf)?;
+        self.commit_fact_aliases(key, &mut next, cl_ord_id, venue_order_id);
         if had_pc {
             self.aliases.retire_pending_cancel(key);
         }
@@ -3304,10 +3431,12 @@ impl ClientRegistry {
             },
             true,
         ) {
-            if let Some(ev_key) = sr.evicted_order
-                && let Ok(ev_o) = self.slab.get_mut(ev_key)
-            {
-                ev_o.history_incomplete = true;
+            if let Some(ev_key) = sr.evicted_order {
+                if ev_key == key {
+                    next.history_incomplete = true;
+                } else if let Ok(ev_o) = self.slab.get_mut(ev_key) {
+                    ev_o.history_incomplete = true;
+                }
             }
             self.ledger.update_exec_curr_report(exec_slot, sr.slot);
         } else {
@@ -3456,7 +3585,7 @@ impl ClientRegistry {
                     order_key: key,
                     reason: ReconcileReason::NumericOverflow,
                 })?;
-                let written = staged.flush_to(out_buf, ClientOutput::arena_bytes)?;
+                let written = self.flush_outputs(&staged, out_buf)?;
                 self.slab.get_mut(key)?.needs_reconciliation = true;
                 return Ok(ApplyResult {
                     key: Some(key),
@@ -3584,13 +3713,20 @@ impl ClientRegistry {
                 raw_bits: snapshot.exec_inst.bits(),
             })?;
         }
-        // `exec_inst` is immutable for the order's life; preserve the stored flags
-        // and surface `InvalidTermsForOrdType` if a snapshot reports conflicting known bits.
+        // `exec_inst` is immutable for the order's life; for an adopted order whose initial
+        // flags were unknown (`NONE`), accept the first reported known flags. Otherwise preserve
+        // the stored flags and report a conflict once.
         let snap_known_exec_inst = snapshot.exec_inst.bits() & ExecInstFlags::KNOWN_MASK;
         let cur_known_exec_inst = next.exec_inst.bits() & ExecInstFlags::KNOWN_MASK;
         if snap_known_exec_inst != 0 && snap_known_exec_inst != cur_known_exec_inst {
-            staged.push(ClientOutput::InvalidTermsForOrdType { order_key: key })?;
-            invalid_terms_emitted = true;
+            if next.adopted && cur_known_exec_inst == 0 {
+                next.exec_inst =
+                    ExecInstFlags::from_bits(next.exec_inst.bits() | snap_known_exec_inst);
+            } else if !next.exec_inst_conflict_reported {
+                next.exec_inst_conflict_reported = true;
+                staged.push(ClientOutput::InvalidTermsForOrdType { order_key: key })?;
+                invalid_terms_emitted = true;
+            }
         }
         // Likewise, a snapshot with `PriceSpec::None` preserves an existing trailing/peg spec
         // when the broker status query omits it.
@@ -3712,7 +3848,9 @@ impl ClientRegistry {
             })?;
         }
 
-        self.bind_fact_aliases(key, &mut next, cl_ord_id, venue_order_id, &mut staged)?;
+        self.preflight_fact_aliases(key, &mut next, cl_ord_id, venue_order_id, 0, &mut staged)?;
+        let written = self.flush_outputs(&staged, out_buf)?;
+        self.commit_fact_aliases(key, &mut next, cl_ord_id, venue_order_id);
         if has_proven_inclusion {
             if let Some(vid) = venue_order_id
                 && self.aliases.resolve_venue_order_id(&vid) == Some(key)
@@ -3727,7 +3865,6 @@ impl ClientRegistry {
                 next.active_cl_ord_id = cid;
             }
         }
-        let written = staged.flush_to(out_buf, ClientOutput::arena_bytes)?;
 
         // Commit widening, pending alias updates, and mark ALL existing ExecEntry rows untrusted!
         if q_delta > 0 {
@@ -3842,7 +3979,7 @@ impl ClientRegistry {
         )
         .is_err();
         let req_outputs = 1
-            + usize::from(needs_timer)
+            + usize::from(needs_timer && !self.suppress_side_effects)
             + usize::from(has_unknown_exec_inst)
             + usize::from(has_invalid_terms);
         if out_buf.len() < req_outputs {
@@ -3900,6 +4037,8 @@ impl ClientRegistry {
             needs_reconciliation: false,
             history_incomplete: true,
             unbounded_anchor: snapshot.obs_boundary.is_none(),
+            adopted: true,
+            exec_inst_conflict_reported: false,
             cutover: snapshot.obs_boundary,
             last_exec_boundary: snapshot.obs_boundary,
             last_lifecycle_boundary: snapshot.obs_boundary,
@@ -3937,7 +4076,7 @@ impl ClientRegistry {
                 expire_at: exp,
             })?;
         }
-        let written = staged.flush_to(out_buf, ClientOutput::arena_bytes)?;
+        let written = self.flush_outputs(&staged, out_buf)?;
 
         Ok(ApplyResult {
             key: Some(key),
@@ -3996,7 +4135,7 @@ impl ClientRegistry {
             order_key: key,
             reason: QueryReason::ExpiryOverdue,
         })?;
-        let written = staged.flush_to(out_buf, ClientOutput::arena_bytes)?;
+        let written = self.flush_outputs(&staged, out_buf)?;
 
         Ok(ApplyResult {
             key: Some(key),
@@ -4022,7 +4161,7 @@ impl ClientRegistry {
 
         let mut staged = StagedOutputs::new();
         staged.push(ClientOutput::OrderPurged { order_key: key })?;
-        let written = staged.flush_to(out_buf, ClientOutput::arena_bytes)?;
+        let written = self.flush_outputs(&staged, out_buf)?;
 
         self.slab.remove(key)?;
         self.aliases.purge_order(key);
@@ -4051,7 +4190,7 @@ impl ClientRegistry {
             order_key: key,
             reason: QueryReason::ReconciliationRequired,
         })?;
-        let written = staged.flush_to(out_buf, ClientOutput::arena_bytes)?;
+        let written = self.flush_outputs(&staged, out_buf)?;
 
         if let Ok(o) = self.slab.get_mut(key) {
             o.needs_reconciliation = true;

@@ -757,6 +757,163 @@ fn bench_client_4apply_no_record() -> BenchStats {
     })
 }
 
+fn make_id(prefix: u8, n: u64) -> ExtId {
+    let mut buf = [0u8; 24];
+    buf[0] = prefix;
+    buf[1] = b'-';
+    let mut x = n;
+    let mut len = 2usize;
+    let mut digits = [0u8; 20];
+    let mut dlen = 0usize;
+    loop {
+        digits[dlen] = b'0' + (x % 10) as u8;
+        dlen += 1;
+        x /= 10;
+        if x == 0 {
+            break;
+        }
+    }
+    for i in (0..dlen).rev() {
+        buf[len] = digits[i];
+        len += 1;
+    }
+    ExtId::try_from_bytes(&buf[..len]).expect("id")
+}
+
+fn bench_venue_large_population_random_access() -> BenchStats {
+    const LIVE: usize = 10_000;
+    let mut cfg = RegistryConfig::for_orders(LIVE as u32 + 64, [0x71; 16]);
+    cfg.allow_venue_ledger_eviction = true;
+    let mut reg = VenueRegistry::try_new(cfg).expect("venue");
+    let mut buf = [None; MAX_OUTPUTS_PER_CALL];
+    let inst = InstrumentId::try_new(b"ES-202606").expect("inst");
+    let qty = Qty::try_new(100, 0).expect("qty");
+    let nz_qty = NonZeroQty::try_new(100, 0).expect("nz_qty");
+    let px = Price::try_new(500_000, 2).expect("px");
+
+    let mut keys = Vec::with_capacity(LIVE);
+    let mut seq = 1u64;
+    for _ in 0..LIVE {
+        let cl = ClOrdId::from_ext_id(make_id(b'C', seq));
+        let rej = ExecId::from_ext_id(make_id(b'R', seq));
+        let ack_ex = ExecId::from_ext_id(make_id(b'A', seq));
+        let vid = VenueOrderId::from_ext_id(make_id(b'V', seq));
+        let k = reg
+            .apply_ref(
+                &VenueInput::ClientNewOrder {
+                    cl_ord_id: cl,
+                    instrument_id: inst,
+                    side: Side::Buy,
+                    ord_type: OrdType::Limit,
+                    tif: TimeInForce::Gtc,
+                    exec_inst: ExecInstFlags::NONE,
+                    term_price_scale: 2,
+                    term_qty_scale: 0,
+                    qty,
+                    limit_px: Some(px),
+                    stop_px: None,
+                    display_qty: None,
+                    min_qty: None,
+                    price_spec: PriceSpec::None,
+                    expire_at: None,
+                    user_data: UserData(seq),
+                    report_exec_id: rej,
+                    ts: Timestamp(seq),
+                },
+                &mut buf,
+            )
+            .expect("new")
+            .key
+            .expect("key");
+        let _ = reg
+            .apply_ref(
+                &VenueInput::EngineAcceptNew {
+                    key: k,
+                    exec_id: ack_ex,
+                    venue_order_id: vid,
+                    ts: Timestamp(seq),
+                },
+                &mut buf,
+            )
+            .expect("ack");
+        keys.push(k);
+        seq += 1;
+    }
+
+    let mut rng = 0x9E37_79B9_7F4A_7C15u64;
+    measure("Venue 10k-live random (fill+purge+new+ack)", 4, || {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        let idx = (rng as usize) % LIVE;
+        let k = keys[idx];
+        seq += 1;
+
+        let _ = reg
+            .apply_ref(
+                &VenueInput::EngineFill {
+                    key: k,
+                    exec_id: ExecId::from_ext_id(make_id(b'F', seq)),
+                    last_qty: nz_qty,
+                    last_px: px,
+                    ts: Timestamp(seq),
+                },
+                &mut buf,
+            )
+            .expect("fill");
+        let _ = reg
+            .apply_ref(
+                &VenueInput::VenuePurge {
+                    key: k,
+                    confirm_discard_history: true,
+                    ts: Timestamp(seq),
+                },
+                &mut buf,
+            )
+            .expect("purge");
+        let new_k = reg
+            .apply_ref(
+                &VenueInput::ClientNewOrder {
+                    cl_ord_id: ClOrdId::from_ext_id(make_id(b'C', seq)),
+                    instrument_id: inst,
+                    side: Side::Buy,
+                    ord_type: OrdType::Limit,
+                    tif: TimeInForce::Gtc,
+                    exec_inst: ExecInstFlags::NONE,
+                    term_price_scale: 2,
+                    term_qty_scale: 0,
+                    qty,
+                    limit_px: Some(px),
+                    stop_px: None,
+                    display_qty: None,
+                    min_qty: None,
+                    price_spec: PriceSpec::None,
+                    expire_at: None,
+                    user_data: UserData(seq),
+                    report_exec_id: ExecId::from_ext_id(make_id(b'R', seq)),
+                    ts: Timestamp(seq),
+                },
+                &mut buf,
+            )
+            .expect("new")
+            .key
+            .expect("key");
+        let res = reg
+            .apply_ref(
+                &VenueInput::EngineAcceptNew {
+                    key: new_k,
+                    exec_id: ExecId::from_ext_id(make_id(b'A', seq)),
+                    venue_order_id: VenueOrderId::from_ext_id(make_id(b'V', seq)),
+                    ts: Timestamp(seq),
+                },
+                &mut buf,
+            )
+            .expect("ack");
+        keys[idx] = new_k;
+        let _ = black_box(res);
+    })
+}
+
 fn main() {
     let results = [
         bench_venue_4apply_lifecycle(),
@@ -767,6 +924,7 @@ fn main() {
         bench_venue_10_partial_fills_vwap(),
         bench_replay_v3_replace_cycle(),
         bench_hot_read_lookup(),
+        bench_venue_large_population_random_access(),
     ];
 
     println!(

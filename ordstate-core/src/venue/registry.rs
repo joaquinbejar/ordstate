@@ -38,6 +38,8 @@ pub struct VenueRegistry {
     last_record_buf: [u8; MAX_RECORD_BYTES],
     last_record_len: usize,
     replay_recording: bool,
+    suppress_side_effects: bool,
+    arena_cap_limit: usize,
 }
 
 // Compile-time `Send` assertion (no OS thread affinity; safe to move across threads).
@@ -73,6 +75,8 @@ impl VenueRegistry {
             last_record_buf: [0u8; MAX_RECORD_BYTES],
             last_record_len: 0,
             replay_recording: true,
+            suppress_side_effects: false,
+            arena_cap_limit: usize::MAX,
             config,
         })
     }
@@ -132,18 +136,91 @@ impl VenueRegistry {
         record: &[u8],
         out_buf: &mut [Option<VenueOutput>],
     ) -> Result<ApplyResult, OrdstateError> {
+        self.replay_record_with_arena_cap(record, out_buf, usize::MAX)
+    }
+
+    /// Decodes and replays a canonical binary input record while suppressing all side-effect
+    /// outputs and enforcing an FFI byte-arena budget (`arena_cap`) atomically before commit.
+    ///
+    /// # Errors
+    /// Returns [`OrdstateError::Replay`] on malformed/unsupported bytes, or any domain error
+    /// from `apply` (including [`StorageError::BufferTooSmall`] with zero state mutation).
+    #[must_use = "ignoring replay results is always a bug"]
+    pub fn replay_record_with_arena_cap(
+        &mut self,
+        record: &[u8],
+        out_buf: &mut [Option<VenueOutput>],
+        arena_cap: usize,
+    ) -> Result<ApplyResult, OrdstateError> {
         let input = decode_venue_input(record)?;
-        let mut tmp = [None; crate::types::output_buf::MAX_OUTPUTS_PER_CALL];
-        let mut res = self.apply(input, &mut tmp)?;
-        let mut staged = StagedOutputs::new();
-        for out in tmp.iter().take(res.outputs_written).flatten() {
-            if !out.is_side_effect() {
-                staged.push(*out)?;
-            }
+        let prev_suppress = self.suppress_side_effects;
+        let prev_arena = self.arena_cap_limit;
+        self.suppress_side_effects = true;
+        self.arena_cap_limit = arena_cap;
+        let res = self.apply_inner(&input, out_buf, self.replay_recording);
+        self.suppress_side_effects = prev_suppress;
+        self.arena_cap_limit = prev_arena;
+        res
+    }
+
+    /// Applies one [`VenueInput`] by reference while enforcing an FFI byte-arena budget
+    /// (`arena_cap`) atomically before committing any state mutation.
+    ///
+    /// # Errors
+    /// Returns [`OrdstateError`] on invalid inputs, stale `OrderKey`, capacity exhaustion,
+    /// or insufficient `out_buf` / `arena_cap` capacity.
+    #[inline]
+    #[must_use = "ignoring venue apply results and outputs is always a bug"]
+    pub fn apply_ref_with_arena_cap(
+        &mut self,
+        input: &VenueInput,
+        out_buf: &mut [Option<VenueOutput>],
+        arena_cap: usize,
+    ) -> Result<ApplyResult, OrdstateError> {
+        let prev_arena = self.arena_cap_limit;
+        self.arena_cap_limit = arena_cap;
+        let res = self.apply_inner(input, out_buf, self.replay_recording);
+        self.arena_cap_limit = prev_arena;
+        res
+    }
+
+    #[inline]
+    fn flush_outputs(
+        &self,
+        staged: &StagedOutputs<VenueOutput>,
+        out_buf: &mut [Option<VenueOutput>],
+    ) -> Result<usize, StorageError> {
+        if !self.suppress_side_effects && self.arena_cap_limit == usize::MAX {
+            staged.flush_to(out_buf, VenueOutput::arena_bytes)
+        } else {
+            staged.flush_to_filtered(
+                out_buf,
+                self.arena_cap_limit,
+                self.suppress_side_effects,
+                VenueOutput::is_side_effect,
+                VenueOutput::arena_bytes,
+            )
         }
-        let written = staged.flush_to(out_buf, VenueOutput::arena_bytes)?;
-        res.outputs_written = written;
-        Ok(res)
+    }
+
+    #[inline]
+    fn flush_one_output(
+        &self,
+        item: VenueOutput,
+        out_buf: &mut [Option<VenueOutput>],
+    ) -> Result<usize, StorageError> {
+        if !self.suppress_side_effects && self.arena_cap_limit == usize::MAX {
+            StagedOutputs::flush_one(item, out_buf, VenueOutput::arena_bytes)
+        } else {
+            StagedOutputs::flush_one_filtered(
+                item,
+                out_buf,
+                self.arena_cap_limit,
+                self.suppress_side_effects,
+                VenueOutput::is_side_effect,
+                VenueOutput::arena_bytes,
+            )
+        }
     }
 
     /// Returns the number of currently live orders.
@@ -228,6 +305,12 @@ impl VenueRegistry {
     #[inline]
     pub fn iter_orders(&self) -> impl Iterator<Item = OrderKey> + '_ {
         self.slab.iter_keys()
+    }
+
+    /// Iterates over all live [`OrderKey`]s with `slot_index >= start_slot` in ascending order.
+    #[inline]
+    pub fn iter_orders_from(&self, start_slot: u32) -> impl Iterator<Item = OrderKey> + '_ {
+        self.slab.iter_keys_from(start_slot)
     }
 
     /// Exports a complete [`VenueOrderSnapshot`] for quiesced host handoff.
@@ -648,7 +731,12 @@ impl VenueRegistry {
         out_buf: &mut [Option<VenueOutput>],
     ) -> Result<ApplyResult, OrdstateError> {
         // Check duplicate ClOrdId -> wire reject (Applied, no slot allocated).
-        if self.aliases.resolve_cl_ord_id(&cl_ord_id).is_some() {
+        let cl_hash = self.aliases.hash_cl_ord_id(&cl_ord_id);
+        if self
+            .aliases
+            .resolve_cl_ord_id_hashed(&cl_ord_id, cl_hash)
+            .is_some()
+        {
             return self.emit_wire_new_reject(
                 cl_ord_id,
                 report_exec_id,
@@ -740,6 +828,8 @@ impl VenueRegistry {
             needs_reconciliation: false,
             history_incomplete: false,
             unbounded_anchor: false,
+            adopted: false,
+            exec_inst_conflict_reported: false,
             cutover: None,
             last_exec_boundary: None,
             last_lifecycle_boundary: None,
@@ -752,13 +842,11 @@ impl VenueRegistry {
         };
 
         let key = self.slab.alloc(order)?;
-        self.aliases.bind_initial_cl_ord_id(key, cl_ord_id)?;
+        self.aliases
+            .bind_initial_cl_ord_id_hashed(key, cl_ord_id, cl_hash)?;
 
-        let written = StagedOutputs::flush_one(
-            VenueOutput::OrderStaged { order_key: key },
-            out_buf,
-            VenueOutput::arena_bytes,
-        )?;
+        let written =
+            self.flush_one_output(VenueOutput::OrderStaged { order_key: key }, out_buf)?;
 
         Ok(ApplyResult {
             key: Some(key),
@@ -794,7 +882,7 @@ impl VenueRegistry {
             venue_order_id: None,
             event_terms: None,
         })?;
-        let written = staged.flush_to(out_buf, VenueOutput::arena_bytes)?;
+        let written = self.flush_outputs(&staged, out_buf)?;
         Ok(ApplyResult {
             key: None,
             outcome: Outcome::Applied,
@@ -811,7 +899,7 @@ impl VenueRegistry {
         out_buf: &mut [Option<VenueOutput>],
     ) -> Result<ApplyResult, OrdstateError> {
         let Some(key) = self.aliases.resolve_cl_ord_id(&orig_cl_ord_id) else {
-            return emit_cancel_reject_only(
+            return self.emit_cancel_reject_only(
                 None,
                 OrdStatus::Rejected,
                 0,
@@ -828,7 +916,7 @@ impl VenueRegistry {
         let cur_status = order.project_venue_ord_status();
 
         if self.aliases.resolve_cl_ord_id(&cl_ord_id).is_some() {
-            return emit_cancel_reject_only(
+            return self.emit_cancel_reject_only(
                 Some(key),
                 cur_status,
                 0,
@@ -842,7 +930,7 @@ impl VenueRegistry {
         }
 
         if order.closure.is_closed() || order.cum_executed >= order.order_qty {
-            return emit_cancel_reject_only(
+            return self.emit_cancel_reject_only(
                 Some(key),
                 cur_status,
                 0,
@@ -856,7 +944,7 @@ impl VenueRegistry {
         }
 
         if order.pending_cancel.is_some() {
-            return emit_cancel_reject_only(
+            return self.emit_cancel_reject_only(
                 Some(key),
                 cur_status,
                 0,
@@ -901,7 +989,7 @@ impl VenueRegistry {
                 Some(orig_cl_ord_id),
             )?)?;
         }
-        let written = staged.flush_to(out_buf, VenueOutput::arena_bytes)?;
+        let written = self.flush_outputs(&staged, out_buf)?;
 
         // Commit.
         self.aliases.pin_pending_cancel(key, cl_ord_id)?;
@@ -934,7 +1022,7 @@ impl VenueRegistry {
         out_buf: &mut [Option<VenueOutput>],
     ) -> Result<ApplyResult, OrdstateError> {
         let Some(key) = self.aliases.resolve_cl_ord_id(&orig_cl_ord_id) else {
-            return emit_cancel_reject_only(
+            return self.emit_cancel_reject_only(
                 None,
                 OrdStatus::Rejected,
                 0,
@@ -951,7 +1039,7 @@ impl VenueRegistry {
         let cur_status = order.project_venue_ord_status();
 
         if self.aliases.resolve_cl_ord_id(&cl_ord_id).is_some() {
-            return emit_cancel_reject_only(
+            return self.emit_cancel_reject_only(
                 Some(key),
                 cur_status,
                 0,
@@ -965,7 +1053,7 @@ impl VenueRegistry {
         }
 
         if order.closure.is_closed() || order.cum_executed >= order.order_qty {
-            return emit_cancel_reject_only(
+            return self.emit_cancel_reject_only(
                 Some(key),
                 cur_status,
                 0,
@@ -979,7 +1067,7 @@ impl VenueRegistry {
         }
 
         if order.pending_replace.is_some() || order.pending_cancel.is_some() {
-            return emit_cancel_reject_only(
+            return self.emit_cancel_reject_only(
                 Some(key),
                 cur_status,
                 0,
@@ -993,7 +1081,7 @@ impl VenueRegistry {
         }
 
         if order.ack == AckState::Unacknowledged {
-            return emit_cancel_reject_only(
+            return self.emit_cancel_reject_only(
                 Some(key),
                 cur_status,
                 0,
@@ -1030,7 +1118,7 @@ impl VenueRegistry {
         })();
 
         let Ok(pr) = stage_res else {
-            return emit_cancel_reject_only(
+            return self.emit_cancel_reject_only(
                 Some(key),
                 cur_status,
                 0,
@@ -1056,7 +1144,7 @@ impl VenueRegistry {
             req_cl_ord_id: cl_ord_id,
             req_kind: RequestKind::Replace,
         })?;
-        let written = staged.flush_to(out_buf, VenueOutput::arena_bytes)?;
+        let written = self.flush_outputs(&staged, out_buf)?;
 
         // Commit.
         self.aliases.pin_pending_replace(key, cl_ord_id)?;
@@ -1078,15 +1166,45 @@ impl VenueRegistry {
         _ts: Timestamp,
         out_buf: &mut [Option<VenueOutput>],
     ) -> Result<ApplyResult, OrdstateError> {
-        let mut next = *self.slab.get(key)?;
-        if next.ack != AckState::Unacknowledged || next.closure.is_closed() {
+        let (
+            ack,
+            closure,
+            has_pc,
+            has_pr,
+            cum_executed,
+            order_qty,
+            acct_qty_scale,
+            avg_px,
+            active_cl_ord_id,
+            expire_at,
+            deadline_rev,
+            event_terms,
+        ) = {
+            let order = self.slab.get(key)?;
+            (
+                order.ack,
+                order.closure,
+                order.pending_cancel.is_some(),
+                order.pending_replace.is_some(),
+                order.cum_executed,
+                order.order_qty,
+                order.acct_qty_scale,
+                order.avg_px()?,
+                order.active_cl_ord_id,
+                order.expire_at,
+                order.deadline_rev,
+                order.to_event_terms(),
+            )
+        };
+        if ack != AckState::Unacknowledged || closure.is_closed() {
             return Err(OrdstateError::invalid_transition(
                 "engine accept_new requires unacknowledged open order",
             ));
         }
+        let vid_hash = self.aliases.hash_venue_order_id(&venue_order_id);
         if self
             .aliases
-            .resolve_venue_order_id(&venue_order_id)
+            .resolve_venue_order_id_hashed(&venue_order_id, vid_hash)
             .is_some()
         {
             return Err(StorageError::DuplicateVenueOrderId.into());
@@ -1098,38 +1216,53 @@ impl VenueRegistry {
             .into());
         }
 
-        next.ack = AckState::Acknowledged;
-        next.active_venue_order_id = Some(venue_order_id);
-
-        let report = build_exec_report(
-            key,
-            &next,
-            ExecType::New,
-            0,
-            None,
-            Qty::ZERO,
-            Price::try_new(0, 0)?,
+        let leaves = order_qty.checked_sub(cum_executed).unwrap_or(RawQty::ZERO);
+        let ord_status = crate::state::order::project_ord_status(
+            AckState::Acknowledged,
+            closure,
+            has_pc,
+            has_pr,
+            cum_executed,
+            leaves,
+        );
+        let report = VenueOutput::EmitExecReport {
+            order_key: Some(key),
+            ord_status,
+            exec_type: ExecType::New,
+            venue_code: 0,
+            ord_rej_reason: None,
+            restatement_reason: None,
+            last_qty: Qty::ZERO,
+            last_px: Price::try_new(0, 0)?,
+            cum_qty: Qty::try_new(cum_executed.get(), acct_qty_scale)?,
+            leaves_qty: Qty::try_new(leaves.get(), acct_qty_scale)?,
+            avg_px,
             exec_id,
-            None,
-            next.active_cl_ord_id,
-            None,
-        )?;
-        let written = if let Some(exp) = next.expire_at {
+            exec_ref_id: None,
+            cl_ord_id: active_cl_ord_id,
+            orig_cl_ord_id: None,
+            venue_order_id: Some(venue_order_id),
+            event_terms: Some(event_terms),
+        };
+        let written = if let Some(exp) = expire_at {
             let mut staged = StagedOutputs::new();
             staged.push(report)?;
             staged.push(VenueOutput::ScheduleTimer {
                 order_key: key,
-                deadline_rev: next.deadline_rev,
+                deadline_rev,
                 expire_at: exp,
             })?;
-            staged.flush_to(out_buf, VenueOutput::arena_bytes)?
+            self.flush_outputs(&staged, out_buf)?
         } else {
-            StagedOutputs::flush_one(report, out_buf, VenueOutput::arena_bytes)?
+            self.flush_one_output(report, out_buf)?
         };
 
-        // Commit.
-        self.aliases.bind_venue_order_id(key, venue_order_id)?;
-        *self.slab.get_mut(key)? = next;
+        // Commit only the changed fields in place (no 832-byte copy).
+        self.aliases
+            .bind_venue_order_id_hashed(key, venue_order_id, vid_hash)?;
+        let o = self.slab.get_mut(key)?;
+        o.ack = AckState::Acknowledged;
+        o.active_venue_order_id = Some(venue_order_id);
 
         Ok(ApplyResult {
             key: Some(key),
@@ -1184,7 +1317,7 @@ impl VenueRegistry {
             next.active_cl_ord_id,
             None,
         )?)?;
-        let written = staged.flush_to(out_buf, VenueOutput::arena_bytes)?;
+        let written = self.flush_outputs(&staged, out_buf)?;
 
         // Commit.
         if dropped_pc.is_some() {
@@ -1281,7 +1414,7 @@ impl VenueRegistry {
             report_cl,
             report_orig,
         )?)?;
-        let written = staged.flush_to(out_buf, VenueOutput::arena_bytes)?;
+        let written = self.flush_outputs(&staged, out_buf)?;
 
         // Commit.
         if prev_pc.is_some() {
@@ -1326,7 +1459,7 @@ impl VenueRegistry {
             response_to: CxlRejResponseTo::Cancel,
             cxl_rej_reason: reason,
         })?;
-        let written = staged.flush_to(out_buf, VenueOutput::arena_bytes)?;
+        let written = self.flush_outputs(&staged, out_buf)?;
 
         self.aliases.retire_pending_cancel(key);
         *self.slab.get_mut(key)? = next;
@@ -1470,7 +1603,7 @@ impl VenueRegistry {
             next.active_cl_ord_id,
             Some(orig_cl),
         )?)?;
-        let written = staged.flush_to(out_buf, VenueOutput::arena_bytes)?;
+        let written = self.flush_outputs(&staged, out_buf)?;
 
         // Commit.
         self.aliases.rotate_active_cl_ord_id(key, req_cl_ord_id)?;
@@ -1516,7 +1649,7 @@ impl VenueRegistry {
             response_to: CxlRejResponseTo::CancelReplace,
             cxl_rej_reason: reason,
         })?;
-        let written = staged.flush_to(out_buf, VenueOutput::arena_bytes)?;
+        let written = self.flush_outputs(&staged, out_buf)?;
 
         self.aliases.retire_pending_replace(key);
         *self.slab.get_mut(key)? = next;
@@ -1537,27 +1670,77 @@ impl VenueRegistry {
         _ts: Timestamp,
         out_buf: &mut [Option<VenueOutput>],
     ) -> Result<ApplyResult, OrdstateError> {
-        let mut next = *self.slab.get(key)?;
-        if next.ack != AckState::Acknowledged || next.closure.is_closed() {
+        let (
+            ack,
+            closure,
+            ord_type,
+            is_triggered,
+            term_qty_scale,
+            term_price_scale,
+            acct_qty_scale,
+            acct_price_scale,
+            cum_executed,
+            cum_adjustments,
+            order_qty,
+            notional,
+            reported_avg_px,
+            expire_at,
+            deadline_rev,
+            pending_cancel,
+            pending_replace,
+            active_cl_ord_id,
+            active_venue_order_id,
+            event_terms,
+        ) = {
+            let order = self.slab.get(key)?;
+            (
+                order.ack,
+                order.closure,
+                order.ord_type,
+                order.is_triggered,
+                order.term_qty_scale,
+                order.term_price_scale,
+                order.acct_qty_scale,
+                order.acct_price_scale,
+                order.cum_executed,
+                order.cum_adjustments,
+                order.order_qty,
+                order.notional,
+                order.reported_avg_px,
+                order.expire_at,
+                order.deadline_rev,
+                order.pending_cancel,
+                order.pending_replace,
+                order.active_cl_ord_id,
+                order.active_venue_order_id,
+                order.to_event_terms(),
+            )
+        };
+        if ack != AckState::Acknowledged || closure.is_closed() {
             return Err(OrdstateError::invalid_transition(
                 "engine fill requires acknowledged open order",
             ));
         }
-        if next.ord_type.is_stop_like() && !next.is_triggered {
+        if ord_type.is_stop_like() && !is_triggered {
             return Err(TransitionError::StopNotTriggered.into());
         }
-        if self.ledger.lookup_seen(key, exec_id).is_some() {
+        let exec_hash = self.ledger.hash_seen_key(key, exec_id);
+        if self
+            .ledger
+            .lookup_seen_hashed(key, exec_id, exec_hash)
+            .is_some()
+        {
             return Err(StorageError::DuplicateExecId.into());
         }
 
-        let raw_qty = last_qty.rescale_to_command_scale(next.term_qty_scale)?;
-        let raw_px = last_px.rescale_to_command_scale(next.term_price_scale)?;
-        let new_cum = next.cum_executed.checked_add(raw_qty)?;
-        if new_cum > next.order_qty {
+        let raw_qty = last_qty.rescale_to_command_scale(term_qty_scale)?;
+        let raw_px = last_px.rescale_to_command_scale(term_price_scale)?;
+        let new_cum = cum_executed.checked_add(raw_qty)?;
+        if new_cum > order_qty {
             return Err(TransitionError::Overfill.into());
         }
         let delta_notional = raw_qty.checked_mul_price(raw_px)?;
-        let new_notional = next.notional.checked_add(delta_notional)?;
+        let new_notional = notional.checked_add(delta_notional)?;
 
         // Preflight ledger & seen-report capacity (reject by default unless eviction opted in).
         if !self.config.allow_venue_ledger_eviction {
@@ -1575,86 +1758,108 @@ impl VenueRegistry {
             }
         }
 
-        next.cum_executed = new_cum;
-        next.cum_accounted = new_cum;
-        next.notional = new_notional;
-
-        let mut staged = StagedOutputs::new();
-        let mut drop_pc = None;
-        let mut drop_pr = None;
-
-        if next.cum_executed == next.order_qty {
-            if next.expire_at.is_some() {
-                staged.push(VenueOutput::CancelTimer {
-                    order_key: key,
-                    deadline_rev: next.deadline_rev,
-                })?;
-            }
-            if let Some(pc) = next.pending_cancel.take() {
-                drop_pc = Some(pc);
-                staged.push(VenueOutput::EmitCancelReject {
-                    order_key: Some(key),
-                    ord_status: OrdStatus::Filled,
-                    venue_code: 0,
-                    cl_ord_id: pc.req_cl_ord_id,
-                    orig_cl_ord_id: next.active_cl_ord_id,
-                    venue_order_id: next.active_venue_order_id,
-                    response_to: CxlRejResponseTo::Cancel,
-                    cxl_rej_reason: CxlRejReason::TooLateToCancel,
-                })?;
-            }
-            if let Some(pr) = next.pending_replace.take() {
-                drop_pr = Some(pr);
-                staged.push(VenueOutput::EmitCancelReject {
-                    order_key: Some(key),
-                    ord_status: OrdStatus::Filled,
-                    venue_code: 0,
-                    cl_ord_id: pr.req_cl_ord_id,
-                    orig_cl_ord_id: next.active_cl_ord_id,
-                    venue_order_id: next.active_venue_order_id,
-                    response_to: CxlRejResponseTo::CancelReplace,
-                    cxl_rej_reason: CxlRejReason::TooLateToCancel,
-                })?;
-            }
-        }
-
-        staged.push(build_exec_report(
-            key,
-            &next,
-            ExecType::Trade,
-            0,
-            None,
-            last_qty.as_qty(),
+        let is_filled = new_cum == order_qty;
+        let drop_pc = if is_filled { pending_cancel } else { None };
+        let drop_pr = if is_filled { pending_replace } else { None };
+        let leaves = order_qty.checked_sub(new_cum).unwrap_or(RawQty::ZERO);
+        let ord_status = crate::state::order::project_ord_status(
+            ack,
+            closure,
+            pending_cancel.is_some() && drop_pc.is_none(),
+            pending_replace.is_some() && drop_pr.is_none(),
+            new_cum,
+            leaves,
+        );
+        let avg_px = if cum_adjustments == 0 {
+            crate::types::fixed::avg_px_half_even(new_notional, new_cum, acct_price_scale)?
+        } else {
+            reported_avg_px
+        };
+        let report = VenueOutput::EmitExecReport {
+            order_key: Some(key),
+            ord_status,
+            exec_type: ExecType::Trade,
+            venue_code: 0,
+            ord_rej_reason: None,
+            restatement_reason: None,
+            last_qty: last_qty.as_qty(),
             last_px,
+            cum_qty: Qty::try_new(new_cum.get(), acct_qty_scale)?,
+            leaves_qty: Qty::try_new(leaves.get(), acct_qty_scale)?,
+            avg_px,
             exec_id,
-            None,
-            next.active_cl_ord_id,
-            None,
-        )?)?;
-        let written = staged.flush_to(out_buf, VenueOutput::arena_bytes)?;
+            exec_ref_id: None,
+            cl_ord_id: active_cl_ord_id,
+            orig_cl_ord_id: None,
+            venue_order_id: active_venue_order_id,
+            event_terms: Some(event_terms),
+        };
 
-        // Commit ledger & seen report.
+        let written =
+            if is_filled && (expire_at.is_some() || drop_pc.is_some() || drop_pr.is_some()) {
+                let mut staged = StagedOutputs::new();
+                if expire_at.is_some() {
+                    staged.push(VenueOutput::CancelTimer {
+                        order_key: key,
+                        deadline_rev,
+                    })?;
+                }
+                if let Some(pc) = drop_pc {
+                    staged.push(VenueOutput::EmitCancelReject {
+                        order_key: Some(key),
+                        ord_status: OrdStatus::Filled,
+                        venue_code: 0,
+                        cl_ord_id: pc.req_cl_ord_id,
+                        orig_cl_ord_id: active_cl_ord_id,
+                        venue_order_id: active_venue_order_id,
+                        response_to: CxlRejResponseTo::Cancel,
+                        cxl_rej_reason: CxlRejReason::TooLateToCancel,
+                    })?;
+                }
+                if let Some(pr) = drop_pr {
+                    staged.push(VenueOutput::EmitCancelReject {
+                        order_key: Some(key),
+                        ord_status: OrdStatus::Filled,
+                        venue_code: 0,
+                        cl_ord_id: pr.req_cl_ord_id,
+                        orig_cl_ord_id: active_cl_ord_id,
+                        venue_order_id: active_venue_order_id,
+                        response_to: CxlRejResponseTo::CancelReplace,
+                        cxl_rej_reason: CxlRejReason::TooLateToCancel,
+                    })?;
+                }
+                staged.push(report)?;
+                self.flush_outputs(&staged, out_buf)?
+            } else {
+                self.flush_one_output(report, out_buf)?
+            };
+
+        // Commit ledger & seen report (reusing precomputed hash).
         let allow_evict = self.config.allow_venue_ledger_eviction;
-        let seen_res = self.ledger.alloc_seen_report(
+        let mut mark_history_incomplete = false;
+        let seen_res = self.ledger.alloc_seen_report_hashed(
             SeenReportEntry {
                 order_key: key,
                 exec_id,
                 kind: ReportKind::Execution,
                 ref_exec_id: None,
                 qty: raw_qty,
-                qty_scale: next.term_qty_scale,
+                qty_scale: term_qty_scale,
                 px: raw_px,
-                px_scale: next.term_price_scale,
+                px_scale: term_price_scale,
                 pinned_refs: 0,
             },
             allow_evict,
+            exec_hash,
         );
         match seen_res {
             Ok(sr) => {
-                if let Some(evicted_key) = sr.evicted_order
-                    && let Ok(ev_o) = self.slab.get_mut(evicted_key)
-                {
-                    ev_o.history_incomplete = true;
+                if let Some(evicted_key) = sr.evicted_order {
+                    if evicted_key == key {
+                        mark_history_incomplete = true;
+                    } else if let Ok(ev_o) = self.slab.get_mut(evicted_key) {
+                        ev_o.history_incomplete = true;
+                    }
                 }
                 match self.ledger.alloc_exec_entry(
                     ExecEntry {
@@ -1663,7 +1868,7 @@ impl VenueRegistry {
                         curr_report_slot: sr.slot,
                         qty: raw_qty,
                         px: raw_px,
-                        px_scale: next.term_price_scale,
+                        px_scale: term_price_scale,
                         rev_count: 0,
                         last_rev_num: None,
                         pre_anchor_untrusted: false,
@@ -1673,14 +1878,14 @@ impl VenueRegistry {
                 ) {
                     Ok(er) => {
                         if er.evicted_self {
-                            next.history_incomplete = true;
+                            mark_history_incomplete = true;
                         }
                     }
                     Err(e) => {
                         if !allow_evict {
                             return Err(e.into());
                         }
-                        next.history_incomplete = true;
+                        mark_history_incomplete = true;
                     }
                 }
             }
@@ -1688,7 +1893,7 @@ impl VenueRegistry {
                 if !allow_evict {
                     return Err(e.into());
                 }
-                next.history_incomplete = true;
+                mark_history_incomplete = true;
             }
         }
 
@@ -1698,7 +1903,20 @@ impl VenueRegistry {
         if drop_pr.is_some() {
             self.aliases.retire_pending_replace(key);
         }
-        *self.slab.get_mut(key)? = next;
+        // Commit only the changed fields in place (no 832-byte copy).
+        let o = self.slab.get_mut(key)?;
+        o.cum_executed = new_cum;
+        o.cum_accounted = new_cum;
+        o.notional = new_notional;
+        if drop_pc.is_some() {
+            o.pending_cancel = None;
+        }
+        if drop_pr.is_some() {
+            o.pending_replace = None;
+        }
+        if mark_history_incomplete {
+            o.history_incomplete = true;
+        }
 
         Ok(ApplyResult {
             key: Some(key),
@@ -1785,7 +2003,7 @@ impl VenueRegistry {
             next.active_cl_ord_id,
             None,
         )?)?;
-        let written = staged.flush_to(out_buf, VenueOutput::arena_bytes)?;
+        let written = self.flush_outputs(&staged, out_buf)?;
 
         // Commit.
         let allow_evict = self.config.allow_venue_ledger_eviction;
@@ -1803,10 +2021,12 @@ impl VenueRegistry {
             },
             allow_evict,
         )?;
-        if let Some(evicted_key) = sr.evicted_order
-            && let Ok(ev_o) = self.slab.get_mut(evicted_key)
-        {
-            ev_o.history_incomplete = true;
+        if let Some(evicted_key) = sr.evicted_order {
+            if evicted_key == key {
+                next.history_incomplete = true;
+            } else if let Ok(ev_o) = self.slab.get_mut(evicted_key) {
+                ev_o.history_incomplete = true;
+            }
         }
         self.ledger.update_exec_curr_report(exec_slot, sr.slot);
         if let Some(e) = self.ledger.get_exec_mut(exec_slot) {
@@ -1948,7 +2168,7 @@ impl VenueRegistry {
             next.active_cl_ord_id,
             None,
         )?)?;
-        let written = staged.flush_to(out_buf, VenueOutput::arena_bytes)?;
+        let written = self.flush_outputs(&staged, out_buf)?;
 
         // Commit.
         let allow_evict = self.config.allow_venue_ledger_eviction;
@@ -1966,10 +2186,12 @@ impl VenueRegistry {
             },
             allow_evict,
         )?;
-        if let Some(evicted_key) = sr.evicted_order
-            && let Ok(ev_o) = self.slab.get_mut(evicted_key)
-        {
-            ev_o.history_incomplete = true;
+        if let Some(evicted_key) = sr.evicted_order {
+            if evicted_key == key {
+                next.history_incomplete = true;
+            } else if let Ok(ev_o) = self.slab.get_mut(evicted_key) {
+                ev_o.history_incomplete = true;
+            }
         }
         self.ledger.update_exec_curr_report(exec_slot, sr.slot);
         if let Some(e) = self.ledger.get_exec_mut(exec_slot) {
@@ -2086,7 +2308,7 @@ impl VenueRegistry {
                 None,
             )?)?;
         }
-        let written = staged.flush_to(out_buf, VenueOutput::arena_bytes)?;
+        let written = self.flush_outputs(&staged, out_buf)?;
 
         *self.slab.get_mut(key)? = next;
 
@@ -2155,7 +2377,7 @@ impl VenueRegistry {
             next.active_cl_ord_id,
             None,
         )?)?;
-        let written = staged.flush_to(out_buf, VenueOutput::arena_bytes)?;
+        let written = self.flush_outputs(&staged, out_buf)?;
 
         *self.slab.get_mut(key)? = next;
 
@@ -2239,7 +2461,7 @@ impl VenueRegistry {
             next.active_cl_ord_id,
             None,
         )?)?;
-        let written = staged.flush_to(out_buf, VenueOutput::arena_bytes)?;
+        let written = self.flush_outputs(&staged, out_buf)?;
 
         if prev_pc.is_some() {
             self.aliases.retire_pending_cancel(key);
@@ -2298,7 +2520,7 @@ impl VenueRegistry {
             order_key: key,
             deadline_rev,
         })?;
-        let written = staged.flush_to(out_buf, VenueOutput::arena_bytes)?;
+        let written = self.flush_outputs(&staged, out_buf)?;
 
         Ok(ApplyResult {
             key: Some(key),
@@ -2376,6 +2598,8 @@ impl VenueRegistry {
             needs_reconciliation: false,
             history_incomplete: true,
             unbounded_anchor: false,
+            adopted: false,
+            exec_inst_conflict_reported: false,
             cutover: None,
             last_exec_boundary: None,
             last_lifecycle_boundary: None,
@@ -2445,7 +2669,9 @@ impl VenueRegistry {
             && order.cum_executed < order.order_qty
             && order.ack == AckState::Acknowledged
             && order.expire_at.is_some();
-        let req_outputs = if needs_timer { 2 } else { 1 };
+        let timer_emitted = needs_timer
+            && (!self.suppress_side_effects || order.expire_at.is_some_and(|exp| ts >= exp));
+        let req_outputs = if timer_emitted { 2 } else { 1 };
         if out_buf.len() < req_outputs {
             return Err(StorageError::BufferTooSmall {
                 outputs_required: req_outputs,
@@ -2484,7 +2710,7 @@ impl VenueRegistry {
                 })?;
             }
         }
-        let written = staged.flush_to(out_buf, VenueOutput::arena_bytes)?;
+        let written = self.flush_outputs(&staged, out_buf)?;
 
         Ok(ApplyResult {
             key: Some(key),
@@ -2508,11 +2734,8 @@ impl VenueRegistry {
             return Err(TransitionError::PurgeUnconfirmed.into());
         }
 
-        let written = StagedOutputs::flush_one(
-            VenueOutput::OrderPurged { order_key: key },
-            out_buf,
-            VenueOutput::arena_bytes,
-        )?;
+        let written =
+            self.flush_one_output(VenueOutput::OrderPurged { order_key: key }, out_buf)?;
 
         self.slab.remove(key)?;
         self.aliases.purge_order(key);
@@ -2520,6 +2743,38 @@ impl VenueRegistry {
 
         Ok(ApplyResult {
             key: Some(key),
+            outcome: Outcome::Applied,
+            outputs_written: written,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_cancel_reject_only(
+        &self,
+        order_key: Option<OrderKey>,
+        ord_status: OrdStatus,
+        venue_code: i32,
+        cl_ord_id: ClOrdId,
+        orig_cl_ord_id: ClOrdId,
+        venue_order_id: Option<VenueOrderId>,
+        response_to: CxlRejResponseTo,
+        cxl_rej_reason: CxlRejReason,
+        out_buf: &mut [Option<VenueOutput>],
+    ) -> Result<ApplyResult, OrdstateError> {
+        let mut staged = StagedOutputs::new();
+        staged.push(VenueOutput::EmitCancelReject {
+            order_key,
+            ord_status,
+            venue_code,
+            cl_ord_id,
+            orig_cl_ord_id,
+            venue_order_id,
+            response_to,
+            cxl_rej_reason,
+        })?;
+        let written = self.flush_outputs(&staged, out_buf)?;
+        Ok(ApplyResult {
+            key: order_key,
             outcome: Outcome::Applied,
             outputs_written: written,
         })
@@ -2755,36 +3010,5 @@ fn build_exec_report_with_reason(
         orig_cl_ord_id,
         venue_order_id: order.active_venue_order_id,
         event_terms: Some(order.to_event_terms()),
-    })
-}
-
-#[allow(clippy::too_many_arguments)]
-fn emit_cancel_reject_only(
-    order_key: Option<OrderKey>,
-    ord_status: OrdStatus,
-    venue_code: i32,
-    cl_ord_id: ClOrdId,
-    orig_cl_ord_id: ClOrdId,
-    venue_order_id: Option<VenueOrderId>,
-    response_to: CxlRejResponseTo,
-    cxl_rej_reason: CxlRejReason,
-    out_buf: &mut [Option<VenueOutput>],
-) -> Result<ApplyResult, OrdstateError> {
-    let mut staged = StagedOutputs::new();
-    staged.push(VenueOutput::EmitCancelReject {
-        order_key,
-        ord_status,
-        venue_code,
-        cl_ord_id,
-        orig_cl_ord_id,
-        venue_order_id,
-        response_to,
-        cxl_rej_reason,
-    })?;
-    let written = staged.flush_to(out_buf, VenueOutput::arena_bytes)?;
-    Ok(ApplyResult {
-        key: order_key,
-        outcome: Outcome::Applied,
-        outputs_written: written,
     })
 }

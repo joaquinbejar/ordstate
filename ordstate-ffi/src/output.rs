@@ -462,7 +462,10 @@ pub fn encode_venue_output(
                 None => ordstate_span_t { offset: 0, len: 0 },
             };
 
-            rec.put_i64(0, last_qty.mantissa());
+            let last_qty_scaled = last_qty
+                .rescale_to_command_scale(cum_qty.scale())
+                .map_or(last_qty.mantissa(), |r| r.get());
+            rec.put_i64(0, last_qty_scaled);
             rec.put_i64(8, last_px.mantissa());
             rec.put_i64(16, cum_qty.mantissa());
             rec.put_i64(24, leaves_qty.mantissa());
@@ -622,9 +625,20 @@ pub fn encode_client_output(
             let c_terms = event_terms_to_c(event_terms);
             // SAFETY: `ordstate_event_terms_t` has explicit zero-initialized padding fields.
             let s_terms = unsafe { arena.push_struct(&c_terms)? };
-            rec.put_i64(0, qty.mantissa());
-            rec.put_i64(8, limit_px.map_or(0, |p| p.mantissa()));
-            rec.put_i64(16, stop_px.map_or(0, |p| p.mantissa()));
+            let qty_scaled = qty
+                .rescale_to_command_scale(term_qty_scale)
+                .map_or(qty.mantissa(), |r| r.get());
+            let limit_px_scaled = limit_px.map_or(0, |p| {
+                p.rescale_to_command_scale(term_price_scale)
+                    .map_or(p.mantissa(), |r| r.get())
+            });
+            let stop_px_scaled = stop_px.map_or(0, |p| {
+                p.rescale_to_command_scale(term_price_scale)
+                    .map_or(p.mantissa(), |r| r.get())
+            });
+            rec.put_i64(0, qty_scaled);
+            rec.put_i64(8, limit_px_scaled);
+            rec.put_i64(16, stop_px_scaled);
             rec.put_u64(24, expire_at.map_or(0, |t| t.as_nanos()));
             rec.put_span(32, s_cl);
             rec.put_span(40, s_inst);
@@ -673,7 +687,10 @@ pub fn encode_client_output(
             let c_rpl = replace_terms_to_c(replace_terms);
             // SAFETY: `ordstate_replace_terms_t` has explicit zero-initialized padding fields.
             let s_terms = unsafe { arena.push_struct(&c_rpl)? };
-            rec.put_i64(0, new_qty.mantissa());
+            let new_qty_scaled = new_qty
+                .rescale_to_command_scale(term_qty_scale)
+                .map_or(new_qty.mantissa(), |r| r.get());
+            rec.put_i64(0, new_qty_scaled);
             let set_lp = match replace_terms.new_limit_px {
                 FieldUpdate::Set(p) => Some(p),
                 _ => None,
@@ -686,8 +703,16 @@ pub fn encode_client_output(
                 FieldUpdate::Set(t) => Some(t),
                 _ => None,
             };
-            rec.put_i64(8, set_lp.map_or(0, |p| p.mantissa()));
-            rec.put_i64(16, set_sp.map_or(0, |p| p.mantissa()));
+            let set_lp_scaled = set_lp.map_or(0, |p| {
+                p.rescale_to_command_scale(term_price_scale)
+                    .map_or(p.mantissa(), |r| r.get())
+            });
+            let set_sp_scaled = set_sp.map_or(0, |p| {
+                p.rescale_to_command_scale(term_price_scale)
+                    .map_or(p.mantissa(), |r| r.get())
+            });
+            rec.put_i64(8, set_lp_scaled);
+            rec.put_i64(16, set_sp_scaled);
             rec.put_u64(24, set_exp.map_or(0, |t| t.as_nanos()));
             rec.put_span(32, s_req);
             rec.put_span(40, s_orig);

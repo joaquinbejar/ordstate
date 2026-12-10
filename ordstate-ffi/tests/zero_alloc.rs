@@ -969,4 +969,247 @@ fn test_all_38_inputs_zero_allocations() {
         client_allocs, 0,
         "all 20 ClientInput variants must perform 0 heap allocations"
     );
+
+    verify_issue39_small_buffers_zero_alloc_and_atomic();
+}
+
+fn verify_issue39_small_buffers_zero_alloc_and_atomic() {
+    use ordstate::abi_types::{
+        ordstate_bytes_t, ordstate_client_send_new_t, ordstate_config_t, ordstate_opt_price_t,
+        ordstate_outcome_t, ordstate_qty_t, ordstate_venue_client_new_t,
+    };
+    use ordstate::client_ffi::{
+        ordstate_client_create, ordstate_client_free, ordstate_client_iter_orders,
+        ordstate_client_send_new,
+    };
+    use ordstate::guard::{ordstate_client_t, ordstate_venue_t};
+    use ordstate::output::ordstate_output_t;
+    use ordstate::status::{ORDSTATE_STATUS_BUFFER_TOO_SMALL, ORDSTATE_STATUS_OK};
+    use ordstate::venue_ffi::{
+        ordstate_venue_create, ordstate_venue_free, ordstate_venue_iter_orders,
+        ordstate_venue_on_client_new,
+    };
+
+    let cfg = ordstate_config_t {
+        struct_size: core::mem::size_of::<ordstate_config_t>() as u32,
+        max_orders: 64,
+        max_aliases: 256,
+        max_aliases_per_order: 4,
+        max_ledger_entries: 256,
+        max_execs_per_order: 8,
+        max_seen_reports: 256,
+        allow_venue_ledger_eviction: 0,
+        emit_pending_cancel_report: 0,
+        _reserved: [0; 6],
+        hash_seed: [0x39; 16],
+    };
+
+    let mut vh: *mut ordstate_venue_t = core::ptr::null_mut();
+    let mut ch: *mut ordstate_client_t = core::ptr::null_mut();
+    unsafe {
+        assert_eq!(
+            ordstate_venue_create(&cfg, &mut vh, core::ptr::null_mut()),
+            ORDSTATE_STATUS_OK
+        );
+        assert_eq!(
+            ordstate_client_create(&cfg, &mut ch, core::ptr::null_mut()),
+            ORDSTATE_STATUS_OK
+        );
+    }
+
+    let cl = b"SMALL-BUF-1";
+    let inst = b"AAPL";
+    let rej = b"REJ-1";
+    let mut v_in: ordstate_venue_client_new_t = unsafe { core::mem::zeroed() };
+    v_in.struct_size = core::mem::size_of::<ordstate_venue_client_new_t>() as u32;
+    v_in.cl_ord_id = ordstate_bytes_t {
+        ptr: cl.as_ptr(),
+        len: cl.len(),
+    };
+    v_in.report_exec_id = ordstate_bytes_t {
+        ptr: rej.as_ptr(),
+        len: rej.len(),
+    };
+    v_in.instrument_id = ordstate_bytes_t {
+        ptr: inst.as_ptr(),
+        len: inst.len(),
+    };
+    v_in.side = 0;
+    v_in.ord_type = 1;
+    v_in.tif = 1;
+    v_in.term_price_scale = 2;
+    v_in.term_qty_scale = 0;
+    v_in.qty = ordstate_qty_t {
+        mantissa: 100,
+        scale: 0,
+        _pad: [0; 7],
+    };
+    v_in.limit_px = ordstate_opt_price_t {
+        mantissa: 15000,
+        scale: 2,
+        is_some: 1,
+        _pad: [0; 6],
+    };
+    v_in.ts = 1;
+
+    let mut c_in: ordstate_client_send_new_t = unsafe { core::mem::zeroed() };
+    c_in.struct_size = core::mem::size_of::<ordstate_client_send_new_t>() as u32;
+    c_in.cl_ord_id = ordstate_bytes_t {
+        ptr: cl.as_ptr(),
+        len: cl.len(),
+    };
+    c_in.instrument_id = ordstate_bytes_t {
+        ptr: inst.as_ptr(),
+        len: inst.len(),
+    };
+    c_in.side = 0;
+    c_in.ord_type = 1;
+    c_in.tif = 1;
+    c_in.term_price_scale = 2;
+    c_in.term_qty_scale = 0;
+    c_in.qty = ordstate_qty_t {
+        mantissa: 100,
+        scale: 0,
+        _pad: [0; 7],
+    };
+    c_in.limit_px = ordstate_opt_price_t {
+        mantissa: 15000,
+        scale: 2,
+        is_some: 1,
+        _pad: [0; 6],
+    };
+    c_in.ts = 1;
+
+    let allocs = count_allocs(|| unsafe {
+        let mut small_buf = [ordstate_output_t::zeroed(); 2];
+        let mut small_arena = [0u8; 256];
+        let mut tiny_arena = [0u8; 4];
+        let mut outcome = ordstate_outcome_t {
+            struct_size: core::mem::size_of::<ordstate_outcome_t>() as u32,
+            ..Default::default()
+        };
+        let mut cursor = 0u32;
+        let mut keys = [0u64; 4];
+        let mut n = 0usize;
+
+        // 1. Venue with out_buf_cap = 0 -> BUFFER_TOO_SMALL, 0 allocs, 0 orders.
+        let st = ordstate_venue_on_client_new(
+            vh,
+            &v_in,
+            core::ptr::null_mut(),
+            0,
+            core::mem::size_of::<ordstate_output_t>(),
+            small_arena.as_mut_ptr(),
+            small_arena.len(),
+            &mut outcome,
+            core::ptr::null_mut(),
+        );
+        assert_eq!(st, ORDSTATE_STATUS_BUFFER_TOO_SMALL);
+        assert_eq!(outcome.outputs_required, 1);
+        assert_eq!(
+            ordstate_venue_iter_orders(
+                vh,
+                &mut cursor,
+                keys.as_mut_ptr(),
+                4,
+                &mut n,
+                core::ptr::null_mut()
+            ),
+            ORDSTATE_STATUS_OK
+        );
+        assert_eq!(n, 0);
+
+        // 2. Venue retry with small buffer (cap=2 < 8, arena=256 < 1024) -> OK, 0 allocs!
+        let st = ordstate_venue_on_client_new(
+            vh,
+            &v_in,
+            small_buf.as_mut_ptr(),
+            small_buf.len(),
+            core::mem::size_of::<ordstate_output_t>(),
+            small_arena.as_mut_ptr(),
+            small_arena.len(),
+            &mut outcome,
+            core::ptr::null_mut(),
+        );
+        assert_eq!(st, ORDSTATE_STATUS_OK);
+        cursor = 0;
+        assert_eq!(
+            ordstate_venue_iter_orders(
+                vh,
+                &mut cursor,
+                keys.as_mut_ptr(),
+                4,
+                &mut n,
+                core::ptr::null_mut()
+            ),
+            ORDSTATE_STATUS_OK
+        );
+        assert_eq!(n, 1);
+
+        // 3. Client with tiny arena (4 bytes < 159 required) -> BUFFER_TOO_SMALL, 0 allocs, 0 orders!
+        let st = ordstate_client_send_new(
+            ch,
+            &c_in,
+            small_buf.as_mut_ptr(),
+            small_buf.len(),
+            core::mem::size_of::<ordstate_output_t>(),
+            tiny_arena.as_mut_ptr(),
+            tiny_arena.len(),
+            &mut outcome,
+            core::ptr::null_mut(),
+        );
+        assert_eq!(st, ORDSTATE_STATUS_BUFFER_TOO_SMALL);
+        assert_eq!(outcome.outputs_required, 1);
+        assert_eq!(outcome.arena_required, (cl.len() + inst.len() + 144) as u32);
+        cursor = 0;
+        assert_eq!(
+            ordstate_client_iter_orders(
+                ch,
+                &mut cursor,
+                keys.as_mut_ptr(),
+                4,
+                &mut n,
+                core::ptr::null_mut()
+            ),
+            ORDSTATE_STATUS_OK
+        );
+        assert_eq!(n, 0);
+
+        // 4. Client retry with exact small buffer (cap=2 < 8, arena=256 < 1024) -> OK, 0 allocs!
+        let st = ordstate_client_send_new(
+            ch,
+            &c_in,
+            small_buf.as_mut_ptr(),
+            small_buf.len(),
+            core::mem::size_of::<ordstate_output_t>(),
+            small_arena.as_mut_ptr(),
+            small_arena.len(),
+            &mut outcome,
+            core::ptr::null_mut(),
+        );
+        assert_eq!(st, ORDSTATE_STATUS_OK);
+        cursor = 0;
+        assert_eq!(
+            ordstate_client_iter_orders(
+                ch,
+                &mut cursor,
+                keys.as_mut_ptr(),
+                4,
+                &mut n,
+                core::ptr::null_mut()
+            ),
+            ORDSTATE_STATUS_OK
+        );
+        assert_eq!(n, 1);
+    });
+
+    unsafe {
+        ordstate_venue_free(vh);
+        ordstate_client_free(ch);
+    }
+
+    assert_eq!(
+        allocs, 0,
+        "small output/arena buffers (< 8 records / < 1024 arena bytes) must perform 0 heap allocations"
+    );
 }

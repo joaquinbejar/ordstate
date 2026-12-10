@@ -185,6 +185,30 @@ impl<T> Slab<T> {
         self.iter().map(|(k, _)| k)
     }
 
+    /// Iterates over all live `(OrderKey, &T)` pairs with `slot_index >= start_slot`
+    /// in ascending `slot_index` order, starting directly at `start_slot`.
+    #[inline]
+    pub fn iter_from(&self, start_slot: u32) -> impl Iterator<Item = (OrderKey, &T)> {
+        let start = (start_slot as usize).min(self.slots.len());
+        self.slots
+            .get(start..)
+            .unwrap_or(&[])
+            .iter()
+            .enumerate()
+            .filter_map(move |(offset, slot)| {
+                let val = slot.value.as_ref()?;
+                #[allow(clippy::cast_possible_truncation)]
+                let key = OrderKey::try_new((start + offset) as u32, slot.generation).ok()?;
+                Some((key, val))
+            })
+    }
+
+    /// Iterates over all live [`OrderKey`]s with `slot_index >= start_slot` in ascending order.
+    #[inline]
+    pub fn iter_keys_from(&self, start_slot: u32) -> impl Iterator<Item = OrderKey> + '_ {
+        self.iter_from(start_slot).map(|(k, _)| k)
+    }
+
     /// Test-only helper to set a slot's generation near `u32::MAX` for retirement tests.
     #[cfg(test)]
     pub(crate) fn set_slot_generation_for_test(&mut self, slot_index: u32, generation: u32) {
