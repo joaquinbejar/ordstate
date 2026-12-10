@@ -17,8 +17,9 @@ import (
 
 // Sentinel errors returned by ordstate registries.
 var (
-	ErrABIMismatch = errors.New("ordstate: incompatible C ABI major version")
-	ErrClosed      = errors.New("ordstate: registry handle is closed")
+	ErrABIMismatch   = errors.New("ordstate: incompatible C ABI major version")
+	ErrClosed        = errors.New("ordstate: registry handle is closed")
+	ErrOrderRejected = errors.New("ordstate: order rejected by venue")
 )
 
 // StatusError represents a non-OK status code returned by libordstate.
@@ -29,6 +30,22 @@ type StatusError struct {
 
 func (e *StatusError) Error() string {
 	return fmt.Sprintf("ordstate: %s failed with status=%d", e.Op, e.Status)
+}
+
+// RejectError represents a venue wire-level order rejection (Applied with OrderKey == 0).
+type RejectError struct {
+	Op         string
+	ReasonCode uint8
+	VenueCode  int32
+}
+
+func (e *RejectError) Error() string {
+	return fmt.Sprintf("ordstate: %s rejected (reason_code=%d venue_code=%d)", e.Op, e.ReasonCode, e.VenueCode)
+}
+
+// Unwrap allows errors.Is(err, ErrOrderRejected).
+func (e *RejectError) Unwrap() error {
+	return ErrOrderRejected
 }
 
 func checkStatus(op string, st C.ordstate_status_t) error {
@@ -165,21 +182,80 @@ func (c Config) toC() C.ordstate_config_t {
 	return out
 }
 
+// Outcome kind constants matching ordstate_outcome_t.kind.
+const (
+	OutcomeApplied   uint8 = 0
+	OutcomeIgnored   uint8 = 1
+	OutcomeUncertain uint8 = 2
+)
+
+// Output kind constants matching ordstate_output_t.kind.
+const (
+	OutputKindEffect       uint8 = C.ORDSTATE_OUTPUT_KIND_EFFECT
+	OutputKindNotification uint8 = C.ORDSTATE_OUTPUT_KIND_NOTIFICATION
+	OutputKindAnomaly      uint8 = C.ORDSTATE_OUTPUT_KIND_ANOMALY
+)
+
+// Output is a decoded header from a C ABI ordstate_output_t record.
+type Output struct {
+	Kind       uint8
+	SubKind    uint8
+	OrdStatus  OrdStatus
+	ExecType   uint8
+	OrderKey   uint64
+	VenueCode  int32
+	ReasonCode uint8
+}
+
 // ApplyOutcome summarizes the result of a transition call.
 type ApplyOutcome struct {
 	Kind           uint8
 	Reason         uint8
 	OutputsWritten uint32
 	OrderKey       uint64
+	Outputs        []Output
 }
 
-func outcomeFromC(o C.ordstate_outcome_t) ApplyOutcome {
+func outcomeFromC(o C.ordstate_outcome_t, outBuf *[C.ORDSTATE_MAX_OUTPUTS_PER_CALL]C.ordstate_output_t) ApplyOutcome {
+	n := uint32(o.outputs_written)
+	if n > C.ORDSTATE_MAX_OUTPUTS_PER_CALL {
+		n = C.ORDSTATE_MAX_OUTPUTS_PER_CALL
+	}
+	var outputs []Output
+	if n > 0 && outBuf != nil {
+		outputs = make([]Output, n)
+		for i := uint32(0); i < n; i++ {
+			rec := outBuf[i]
+			outputs[i] = Output{
+				Kind:       uint8(rec.kind),
+				SubKind:    uint8(rec.sub_kind),
+				OrdStatus:  OrdStatus(rec.ord_status),
+				ExecType:   uint8(rec.exec_type),
+				OrderKey:   uint64(rec.order_key),
+				VenueCode:  int32(rec.venue_code),
+				ReasonCode: uint8(rec.reason_code),
+			}
+		}
+	}
 	return ApplyOutcome{
 		Kind:           uint8(o.kind),
 		Reason:         uint8(o.reason),
-		OutputsWritten: uint32(o.outputs_written),
+		OutputsWritten: n,
 		OrderKey:       uint64(o.order_key),
+		Outputs:        outputs,
 	}
+}
+
+func rejectErrorFromOutputs(op string, outputs []Output) *RejectError {
+	rej := &RejectError{Op: op}
+	for _, out := range outputs {
+		if out.Kind == OutputKindEffect && out.SubKind == 0 && out.OrdStatus == OrdStatusRejected {
+			rej.ReasonCode = out.ReasonCode
+			rej.VenueCode = out.VenueCode
+			break
+		}
+	}
+	return rej
 }
 
 // OrderView is a read-only snapshot of an order's state.
@@ -252,6 +328,7 @@ type VenueNewOrder struct {
 	LimitPx        *Price
 	StopPx         *Price
 	ExpireAt       uint64
+	HasExpireAt    bool
 	UserData       uint64
 	TS             uint64
 }
@@ -401,7 +478,7 @@ func (r *VenueRegistry) ReplayRecord(record []byte) (ApplyOutcome, error) {
 	if err := checkStatus("ordstate_venue_replay_record", st); err != nil {
 		return ApplyOutcome{}, err
 	}
-	return outcomeFromC(outcome), nil
+	return outcomeFromC(outcome, &outBuf), nil
 }
 
 // GetOrder returns a read-only view of the live order identified by orderKey.
@@ -454,7 +531,10 @@ func (r *VenueRegistry) ClientNewOrder(req VenueNewOrder) (ApplyOutcome, error) 
 		creq.stop_px.scale = C.uint8_t(req.StopPx.Scale)
 		creq.stop_px.is_some = 1
 	}
-	creq.expire_at = C.uint64_t(req.ExpireAt)
+	if req.HasExpireAt || req.ExpireAt != 0 {
+		creq.has_expire_at = 1
+		creq.expire_at = C.uint64_t(req.ExpireAt)
+	}
 	creq.user_data = C.uint64_t(req.UserData)
 	creq.ts = C.uint64_t(req.TS)
 
@@ -469,7 +549,11 @@ func (r *VenueRegistry) ClientNewOrder(req VenueNewOrder) (ApplyOutcome, error) 
 	if err := checkStatus("ordstate_venue_on_client_new", st); err != nil {
 		return ApplyOutcome{}, err
 	}
-	return outcomeFromC(r.sc.outcome), nil
+	out := outcomeFromC(r.sc.outcome, &r.sc.outBuf)
+	if out.Kind == OutcomeApplied && out.OrderKey == 0 {
+		return out, rejectErrorFromOutputs("ordstate_venue_on_client_new", out.Outputs)
+	}
+	return out, nil
 }
 
 // EngineAcceptNew acknowledges a staged new order.
@@ -500,7 +584,7 @@ func (r *VenueRegistry) EngineAcceptNew(orderKey uint64, execID, venueOrderID st
 	if err := checkStatus("ordstate_venue_on_engine_accept_new", st); err != nil {
 		return ApplyOutcome{}, err
 	}
-	return outcomeFromC(r.sc.outcome), nil
+	return outcomeFromC(r.sc.outcome, &r.sc.outBuf), nil
 }
 
 // EngineFill records an authoritative execution fill print.
@@ -532,7 +616,7 @@ func (r *VenueRegistry) EngineFill(orderKey uint64, execID string, lastQty Qty, 
 	if err := checkStatus("ordstate_venue_on_engine_fill", st); err != nil {
 		return ApplyOutcome{}, err
 	}
-	return outcomeFromC(r.sc.outcome), nil
+	return outcomeFromC(r.sc.outcome, &r.sc.outBuf), nil
 }
 
 // ClientCancelRequest stages a client cancel request.
@@ -569,7 +653,7 @@ func (r *VenueRegistry) ClientCancelRequest(clOrdID, origClOrdID, reportExecID s
 	if err := checkStatus("ordstate_venue_on_client_cancel", st); err != nil {
 		return ApplyOutcome{}, err
 	}
-	return outcomeFromC(outcome), nil
+	return outcomeFromC(outcome, &outBuf), nil
 }
 
 // EngineAcceptCancel accepts a pending cancel (or unsolicited cancel when reqClOrdID == "").
@@ -604,7 +688,7 @@ func (r *VenueRegistry) EngineAcceptCancel(orderKey uint64, execID, reqClOrdID s
 	if err := checkStatus("ordstate_venue_on_engine_accept_cancel", st); err != nil {
 		return ApplyOutcome{}, err
 	}
-	return outcomeFromC(outcome), nil
+	return outcomeFromC(outcome, &outBuf), nil
 }
 
 // PurgeOrder purges a terminal order and releases its slot and history.
@@ -629,7 +713,7 @@ func (r *VenueRegistry) PurgeOrder(orderKey, ts uint64) (ApplyOutcome, error) {
 	if err := checkStatus("ordstate_venue_purge", st); err != nil {
 		return ApplyOutcome{}, err
 	}
-	return outcomeFromC(r.sc.outcome), nil
+	return outcomeFromC(r.sc.outcome, &r.sc.outBuf), nil
 }
 
 // ClientNewOrder describes a SendNew input for ClientRegistry.
@@ -646,6 +730,7 @@ type ClientNewOrder struct {
 	LimitPx        *Price
 	StopPx         *Price
 	ExpireAt       uint64
+	HasExpireAt    bool
 	UserData       uint64
 	TS             uint64
 }
@@ -755,7 +840,7 @@ func (r *ClientRegistry) ReplayRecord(record []byte) (ApplyOutcome, error) {
 	if err := checkStatus("ordstate_client_replay_record", st); err != nil {
 		return ApplyOutcome{}, err
 	}
-	return outcomeFromC(outcome), nil
+	return outcomeFromC(outcome, &outBuf), nil
 }
 
 // GetOrder returns a read-only view of the live order identified by orderKey.
@@ -805,7 +890,10 @@ func (r *ClientRegistry) SendNew(req ClientNewOrder) (ApplyOutcome, error) {
 		creq.stop_px.scale = C.uint8_t(req.StopPx.Scale)
 		creq.stop_px.is_some = 1
 	}
-	creq.expire_at = C.uint64_t(req.ExpireAt)
+	if req.HasExpireAt || req.ExpireAt != 0 {
+		creq.has_expire_at = 1
+		creq.expire_at = C.uint64_t(req.ExpireAt)
+	}
 	creq.user_data = C.uint64_t(req.UserData)
 	creq.ts = C.uint64_t(req.TS)
 
@@ -820,7 +908,7 @@ func (r *ClientRegistry) SendNew(req ClientNewOrder) (ApplyOutcome, error) {
 	if err := checkStatus("ordstate_client_send_new", st); err != nil {
 		return ApplyOutcome{}, err
 	}
-	return outcomeFromC(r.sc.outcome), nil
+	return outcomeFromC(r.sc.outcome, &r.sc.outBuf), nil
 }
 
 func keyTarget(orderKey uint64) C.ordstate_order_ref_t {
@@ -859,7 +947,7 @@ func (r *ClientRegistry) OnAckNew(orderKey uint64, clOrdID, venueOrderID string,
 	if err := checkStatus("ordstate_client_on_ack_new", st); err != nil {
 		return ApplyOutcome{}, err
 	}
-	return outcomeFromC(r.sc.outcome), nil
+	return outcomeFromC(r.sc.outcome, &r.sc.outBuf), nil
 }
 
 // OnExecution applies a counterparty fill report.
@@ -891,7 +979,7 @@ func (r *ClientRegistry) OnExecution(orderKey uint64, execID string, lastQty Qty
 	if err := checkStatus("ordstate_client_on_execution", st); err != nil {
 		return ApplyOutcome{}, err
 	}
-	return outcomeFromC(r.sc.outcome), nil
+	return outcomeFromC(r.sc.outcome, &r.sc.outBuf), nil
 }
 
 // SendCancel registers local intent to cancel an order.
@@ -923,7 +1011,7 @@ func (r *ClientRegistry) SendCancel(reqClOrdID string, orderKey, ts uint64) (App
 	if err := checkStatus("ordstate_client_send_cancel", st); err != nil {
 		return ApplyOutcome{}, err
 	}
-	return outcomeFromC(outcome), nil
+	return outcomeFromC(outcome, &outBuf), nil
 }
 
 // OnCanceled applies a counterparty cancellation report.
@@ -958,7 +1046,7 @@ func (r *ClientRegistry) OnCanceled(orderKey uint64, clOrdID, venueOrderID strin
 	if err := checkStatus("ordstate_client_on_canceled", st); err != nil {
 		return ApplyOutcome{}, err
 	}
-	return outcomeFromC(outcome), nil
+	return outcomeFromC(outcome, &outBuf), nil
 }
 
 // PurgeOrder purges a terminal order and releases its slot and history.
@@ -983,5 +1071,5 @@ func (r *ClientRegistry) PurgeOrder(orderKey, ts uint64) (ApplyOutcome, error) {
 	if err := checkStatus("ordstate_client_purge", st); err != nil {
 		return ApplyOutcome{}, err
 	}
-	return outcomeFromC(r.sc.outcome), nil
+	return outcomeFromC(r.sc.outcome, &r.sc.outBuf), nil
 }

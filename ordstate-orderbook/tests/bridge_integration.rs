@@ -480,3 +480,255 @@ fn issue_19_day_orders_require_explicit_expiry_and_succeed_with_submit_limit_wit
     );
     assert_eq!(venue.book().best_bid(), Some(100));
 }
+
+#[test]
+fn issue_22_duplicate_cancel_request_id_preserves_order_on_book_and_registry() {
+    let mut v = OrderBookVenue::try_new("AAPL", 2, 0, RegistryConfig::for_orders(16, [0x11; 16]))
+        .expect("venue");
+
+    let a = v
+        .submit_limit("A", Side::Sell, 10, 10_000, TimeInForce::Gtc, Timestamp(1))
+        .expect("a");
+    let b = v
+        .submit_limit("B", Side::Sell, 10, 10_100, TimeInForce::Gtc, Timestamp(2))
+        .expect("b");
+
+    // Cancel A with request id "C1".
+    let _ = v
+        .cancel_order(a.order_key, "C1", Timestamp(3))
+        .expect("cxl a");
+
+    // Attempt to cancel B with already-used request id "C1" -> must return CancelRejected
+    // BEFORE removing B from the book!
+    let err = v
+        .cancel_order(b.order_key, "C1", Timestamp(4))
+        .expect_err("duplicate cancel id must be rejected");
+    assert!(matches!(err, BridgeError::CancelRejected(_)));
+
+    // B is STILL New in the registry AND STILL resting at 10_100 on the book!
+    assert_eq!(v.view(b.order_key).expect("b").ord_status, OrdStatus::New);
+    assert_eq!(v.book().best_ask(), Some(10_100));
+
+    // A crossing buyer at 10_100 fills B cleanly!
+    let t = v
+        .submit_limit("T", Side::Buy, 10, 10_100, TimeInForce::Gtc, Timestamp(5))
+        .expect("t");
+    assert_eq!(t.trade_count, 1);
+    assert_eq!(
+        v.view(b.order_key).expect("b").ord_status,
+        OrdStatus::Filled
+    );
+    assert_eq!(v.book().best_ask(), None);
+}
+
+#[test]
+fn issue_23_stop_limit_and_stop_child_orders_wait_for_trigger_and_unsupported_rejected_at_registration()
+ {
+    // 1. StopLimit stop-loss does NOT execute immediately against resting bid above stop_px.
+    let mut venue =
+        OrderBookVenue::try_new("AAPL", 2, 0, RegistryConfig::for_orders(32, [0x23; 16]))
+            .expect("venue");
+
+    let entry = venue
+        .submit_limit(
+            "E-SL",
+            Side::Buy,
+            100,
+            10_000,
+            TimeInForce::Gtc,
+            Timestamp(10),
+        )
+        .expect("entry");
+    let _resting_bid = venue
+        .submit_limit(
+            "BID-96",
+            Side::Buy,
+            100,
+            9_600,
+            TimeInForce::Gtc,
+            Timestamp(11),
+        )
+        .expect("bid");
+
+    let tp_spec = child_limit("TP-110", "AAPL", Side::Sell, 100, 11_000);
+    let sl_spec = ChildOrderSpec {
+        cl_ord_id: ClOrdId::try_new(b"SL-95-94").expect("cl"),
+        instrument_id: InstrumentId::try_new(b"AAPL").expect("inst"),
+        side: Side::Sell,
+        ord_type: OrdType::StopLimit,
+        tif: TimeInForce::Gtc,
+        term_price_scale: 2,
+        term_qty_scale: 0,
+        qty: NonZeroQty::try_new(100, 0).expect("qty"),
+        limit_px: Some(Price::try_new(9_400, 2).expect("lim")),
+        stop_px: Some(Price::try_new(9_500, 2).expect("stop")),
+        expire_at: None,
+        exec_inst: ExecInstFlags::NONE,
+        display_qty: None,
+        min_qty: None,
+        price_spec: PriceSpec::None,
+        user_data: UserData(0),
+    };
+
+    let gid = venue
+        .register_bracket(
+            entry.order_key,
+            tp_spec,
+            sl_spec,
+            TriggerPolicy::OnFullFill,
+            OcoCancelPolicy::OnFirstFill,
+        )
+        .expect("register stop-limit bracket");
+
+    // Seller fills the entry at 100.00 -> TP rests at 110.00, SL is held untriggered outside the book!
+    let sell_fill = venue
+        .submit_limit(
+            "SELL-100",
+            Side::Sell,
+            100,
+            10_000,
+            TimeInForce::Gtc,
+            Timestamp(20),
+        )
+        .expect("fill entry");
+    assert_eq!(sell_fill.trade_count, 1);
+    assert!(
+        sell_fill
+            .contingent_events
+            .contains(&ContingentEvent::GroupTriggered {
+                group_id: gid,
+                entry_key: entry.order_key,
+            })
+    );
+    assert!(
+        !sell_fill
+            .contingent_events
+            .contains(&ContingentEvent::GroupCompleted { group_id: gid })
+    );
+    assert_eq!(
+        venue.contingent().get_group(gid).expect("g").status,
+        GroupStatus::Active
+    );
+    assert_eq!(venue.pending_stop_count(), 1);
+    assert_eq!(venue.book().best_bid(), Some(9_600));
+    assert_eq!(venue.book().best_ask(), Some(11_000));
+
+    let sl_key = venue
+        .registry()
+        .resolve_cl_ord_id(&ClOrdId::try_new(b"SL-95-94").expect("cl"))
+        .expect("sl key");
+    let sl_view = venue.view(sl_key).expect("sl view");
+    assert_eq!(sl_view.ord_type, OrdType::StopLimit);
+    assert_eq!(sl_view.stop_px, Some(Price::try_new(9_500, 2).expect("s")));
+    assert_eq!(sl_view.ord_status, OrdStatus::New);
+    assert!(!sl_view.is_triggered);
+
+    // When market drops to 95.00, evaluate_stops triggers SL via EngineTriggerStop -> matches 96.00 bid and cancels TP!
+    let (c_ev, _) = venue.evaluate_stops(9_500, Timestamp(30)).expect("trigger");
+    assert!(c_ev.contains(&ContingentEvent::GroupCompleted { group_id: gid }));
+    assert_eq!(venue.pending_stop_count(), 0);
+    let sl_after = venue.view(sl_key).expect("sl after");
+    assert!(sl_after.is_triggered);
+    assert_eq!(sl_after.ord_status, OrdStatus::Filled);
+    assert_eq!(venue.book().best_ask(), None);
+
+    // 2. Plain OrdType::Stop child works cleanly without aborting the cascade!
+    let entry2 = venue
+        .submit_limit(
+            "E-STOP",
+            Side::Buy,
+            50,
+            10_000,
+            TimeInForce::Gtc,
+            Timestamp(40),
+        )
+        .expect("entry2");
+    let plain_stop = ChildOrderSpec {
+        cl_ord_id: ClOrdId::try_new(b"SL-MKT-95").expect("cl"),
+        instrument_id: InstrumentId::try_new(b"AAPL").expect("inst"),
+        side: Side::Sell,
+        ord_type: OrdType::Stop,
+        tif: TimeInForce::Gtc,
+        term_price_scale: 2,
+        term_qty_scale: 0,
+        qty: NonZeroQty::try_new(50, 0).expect("qty"),
+        limit_px: None,
+        stop_px: Some(Price::try_new(9_500, 2).expect("stop")),
+        expire_at: None,
+        exec_inst: ExecInstFlags::NONE,
+        display_qty: None,
+        min_qty: None,
+        price_spec: PriceSpec::None,
+        user_data: UserData(0),
+    };
+    let gid2 = venue
+        .register_bracket(
+            entry2.order_key,
+            child_limit("TP2-110", "AAPL", Side::Sell, 50, 11_000),
+            plain_stop,
+            TriggerPolicy::OnFullFill,
+            OcoCancelPolicy::OnFirstFill,
+        )
+        .expect("register plain stop bracket");
+
+    let fill2 = venue
+        .submit_limit(
+            "SELL-100-2",
+            Side::Sell,
+            50,
+            10_000,
+            TimeInForce::Gtc,
+            Timestamp(50),
+        )
+        .expect("fill entry2 must not fail");
+    assert!(
+        fill2
+            .contingent_events
+            .contains(&ContingentEvent::GroupTriggered {
+                group_id: gid2,
+                entry_key: entry2.order_key,
+            })
+    );
+    assert_eq!(venue.pending_stop_count(), 1);
+
+    // If TP fills, the untriggered plain Stop SL is cleanly canceled from `stop_orders` and registry!
+    let lift = venue
+        .submit_market("BUY-TP2", Side::Buy, 50, Timestamp(60))
+        .expect("lift tp2");
+    assert!(
+        lift.contingent_events
+            .contains(&ContingentEvent::GroupCompleted { group_id: gid2 })
+    );
+    assert_eq!(venue.pending_stop_count(), 0);
+    let sl2_key = venue
+        .registry()
+        .resolve_cl_ord_id(&ClOrdId::try_new(b"SL-MKT-95").expect("cl"))
+        .expect("sl2 key");
+    assert_eq!(
+        venue.view(sl2_key).expect("sl2").ord_status,
+        OrdStatus::Canceled
+    );
+
+    // 3. Unsupported child specs (e.g. wrong symbol, TrailingStop, min_qty) are rejected at registration!
+    let entry3 = venue
+        .submit_limit(
+            "E-BAD",
+            Side::Buy,
+            10,
+            10_000,
+            TimeInForce::Gtc,
+            Timestamp(70),
+        )
+        .expect("entry3");
+    let bad_symbol = child_limit("BAD-SYM", "MSFT", Side::Sell, 10, 11_000);
+    assert!(matches!(
+        venue.register_oto(entry3.order_key, bad_symbol, TriggerPolicy::OnFullFill),
+        Err(BridgeError::Unsupported(_))
+    ));
+    let mut bad_min_qty = child_limit("BAD-MIN", "AAPL", Side::Sell, 10, 11_000);
+    bad_min_qty.min_qty = Some(NonZeroQty::try_new(5, 0).expect("min"));
+    assert!(matches!(
+        venue.register_oto(entry3.order_key, bad_min_qty, TriggerPolicy::OnFullFill),
+        Err(BridgeError::Unsupported(_))
+    ));
+}
