@@ -10,6 +10,7 @@ package ordstate
 import "C"
 
 import (
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"unsafe"
@@ -151,6 +152,22 @@ func (p PriceSpec) toC() C.ordstate_price_spec_t {
 	return c
 }
 
+func priceSpecFromC(c C.ordstate_price_spec_t) PriceSpec {
+	ps := PriceSpec{
+		Kind:            PriceSpecKind(c.kind),
+		TrailOffsetKind: TrailOffsetKind(c.trail_offset_kind),
+		PegRefPrice:     PegRefPrice(c.peg_ref_price),
+		TrailBps:        uint32(c.trail_bps),
+	}
+	if c.offset_px.is_some != 0 {
+		ps.OffsetPx = &Price{Mantissa: int64(c.offset_px.mantissa), Scale: uint8(c.offset_px.scale)}
+	}
+	if c.limit_offset_px.is_some != 0 {
+		ps.LimitOffsetPx = &Price{Mantissa: int64(c.limit_offset_px.mantissa), Scale: uint8(c.limit_offset_px.scale)}
+	}
+	return ps
+}
+
 // TimeInForce is the order time-in-force (FIX tag 59).
 type TimeInForce uint8
 
@@ -253,7 +270,53 @@ const (
 	OutputKindAnomaly      uint8 = C.ORDSTATE_OUTPUT_KIND_ANOMALY
 )
 
-// Output is a decoded header from a C ABI ordstate_output_t record.
+// Effect sub-kind discriminants (when Output.Kind == OutputKindEffect).
+const (
+	EffectEmitExecReport     uint8 = 0
+	EffectEmitCancelReject   uint8 = 1
+	EffectScheduleTimer      uint8 = 2
+	EffectCancelTimer        uint8 = 3
+	EffectSendNewOrder       uint8 = 4
+	EffectSendCancelRequest  uint8 = 5
+	EffectSendReplaceRequest uint8 = 6
+	EffectQueryOrder         uint8 = 7
+)
+
+// Notification sub-kind discriminants (when Output.Kind == OutputKindNotification).
+const (
+	NotifyOrderStaged          uint8 = 0
+	NotifyRequestStaged        uint8 = 1
+	NotifyStopTriggered        uint8 = 2
+	NotifyExpiryDue            uint8 = 3
+	NotifyOrderAcked           uint8 = 4
+	NotifyExecutionApplied     uint8 = 5
+	NotifyExecutionBusted      uint8 = 6
+	NotifyExecutionCorrected   uint8 = 7
+	NotifyLevelAdjusted        uint8 = 8
+	NotifyTermsConverged       uint8 = 9
+	NotifyLocalClosureReversed uint8 = 10
+	NotifyOrderClosed          uint8 = 11
+	NotifyOrderAdopted         uint8 = 12
+	NotifyOrderImported        uint8 = 13
+	NotifyOrderPurged          uint8 = 14
+)
+
+// Anomaly sub-kind discriminants (when Output.Kind == OutputKindAnomaly).
+const (
+	AnomalyOverfill                uint8 = 0
+	AnomalyGap                     uint8 = 1
+	AnomalyUnsupportedStatus       uint8 = 2
+	AnomalyNumericOverflow         uint8 = 3
+	AnomalyReconciliationRequired  uint8 = 4
+	AnomalyLateFillAfterClose      uint8 = 5
+	AnomalyAliasCapacityExceeded   uint8 = 6
+	AnomalyAliasCollision          uint8 = 7
+	AnomalyUnknownExecInst         uint8 = 8
+	AnomalyAllOrNonePartialClosure uint8 = 9
+	AnomalyInvalidTermsForOrdType  uint8 = 10
+)
+
+// Output is a decoded C ABI ordstate_output_t record (header + decoded payload).
 type Output struct {
 	Kind       uint8
 	SubKind    uint8
@@ -262,6 +325,33 @@ type Output struct {
 	OrderKey   uint64
 	VenueCode  int32
 	ReasonCode uint8
+
+	// Decoded payload fields (populated according to Kind / SubKind).
+	DeadlineRev          uint64
+	ExpireAt             uint64
+	HasExpireAt          bool
+	ExecID               string
+	ExecRefID            string
+	ClOrdID              string
+	OrigClOrdID          string
+	VenueOrderID         string
+	InstrumentID         string
+	ResponseTo           CxlRejResponseTo
+	CxlRejReason         CxlRejReason
+	RestatementReason    ExecRestatementReason
+	HasRestatementReason bool
+	LastQty              Qty
+	LastPx               Price
+	CumQty               Qty
+	LeavesQty            Qty
+	AvgPx                *Price
+	NewQty               Qty
+	NewLimitPx           *Price
+	NewStopPx            *Price
+	DeltaQty             int64
+	QtyScale             uint8
+	Closure              ClosureState
+	ClosureSource        uint8
 }
 
 // ApplyOutcome summarizes the result of a transition call.
@@ -273,17 +363,173 @@ type ApplyOutcome struct {
 	Outputs        []Output
 }
 
-func outcomeFromC(o C.ordstate_outcome_t, outBuf *[C.ORDSTATE_MAX_OUTPUTS_PER_CALL]C.ordstate_output_t) ApplyOutcome {
+func payloadU64(p *[104]byte, off int) uint64 {
+	return binary.LittleEndian.Uint64(p[off : off+8])
+}
+
+func payloadI64(p *[104]byte, off int) int64 {
+	return int64(binary.LittleEndian.Uint64(p[off : off+8]))
+}
+
+func payloadSpanStr(p *[104]byte, off int, arena []byte) string {
+	start := binary.LittleEndian.Uint32(p[off : off+4])
+	length := binary.LittleEndian.Uint32(p[off+4 : off+8])
+	if length == 0 {
+		return ""
+	}
+	end := uint64(start) + uint64(length)
+	if end > uint64(len(arena)) {
+		return ""
+	}
+	return string(arena[start:end])
+}
+
+func decodeOutputPayload(out *Output, p *[104]byte, arena []byte) {
+	switch out.Kind {
+	case OutputKindEffect:
+		switch out.SubKind {
+		case EffectEmitExecReport:
+			qtyScale := p[80]
+			pxScale := p[81]
+			out.LastQty = Qty{Mantissa: payloadI64(p, 0), Scale: qtyScale}
+			out.LastPx = Price{Mantissa: payloadI64(p, 8), Scale: pxScale}
+			out.CumQty = Qty{Mantissa: payloadI64(p, 16), Scale: qtyScale}
+			out.LeavesQty = Qty{Mantissa: payloadI64(p, 24), Scale: qtyScale}
+			if p[83] != 0 {
+				out.AvgPx = &Price{Mantissa: payloadI64(p, 32), Scale: p[82]}
+			}
+			out.ExecID = payloadSpanStr(p, 40, arena)
+			out.ExecRefID = payloadSpanStr(p, 48, arena)
+			out.ClOrdID = payloadSpanStr(p, 56, arena)
+			out.OrigClOrdID = payloadSpanStr(p, 64, arena)
+			out.VenueOrderID = payloadSpanStr(p, 72, arena)
+			if p[85] != 0 {
+				out.HasRestatementReason = true
+				out.RestatementReason = ExecRestatementReason(p[84])
+			}
+		case EffectEmitCancelReject:
+			out.ClOrdID = payloadSpanStr(p, 0, arena)
+			out.OrigClOrdID = payloadSpanStr(p, 8, arena)
+			out.VenueOrderID = payloadSpanStr(p, 16, arena)
+			out.ResponseTo = CxlRejResponseTo(p[24])
+			out.CxlRejReason = CxlRejReason(p[25])
+		case EffectScheduleTimer:
+			out.DeadlineRev = payloadU64(p, 0)
+			out.ExpireAt = payloadU64(p, 8)
+			out.HasExpireAt = true
+		case EffectCancelTimer:
+			out.DeadlineRev = payloadU64(p, 0)
+		case EffectSendNewOrder:
+			pxScale := p[51]
+			qtyScale := p[52]
+			out.NewQty = Qty{Mantissa: payloadI64(p, 0), Scale: qtyScale}
+			if p[53] != 0 {
+				out.NewLimitPx = &Price{Mantissa: payloadI64(p, 8), Scale: pxScale}
+			}
+			if p[54] != 0 {
+				out.NewStopPx = &Price{Mantissa: payloadI64(p, 16), Scale: pxScale}
+			}
+			if p[55] != 0 {
+				out.HasExpireAt = true
+				out.ExpireAt = payloadU64(p, 24)
+			}
+			out.ClOrdID = payloadSpanStr(p, 32, arena)
+			out.InstrumentID = payloadSpanStr(p, 40, arena)
+		case EffectSendCancelRequest:
+			out.ClOrdID = payloadSpanStr(p, 0, arena)
+			out.OrigClOrdID = payloadSpanStr(p, 8, arena)
+			out.VenueOrderID = payloadSpanStr(p, 16, arena)
+		case EffectSendReplaceRequest:
+			pxScale := p[56]
+			qtyScale := p[57]
+			out.NewQty = Qty{Mantissa: payloadI64(p, 0), Scale: qtyScale}
+			if p[58] != 0 {
+				out.NewLimitPx = &Price{Mantissa: payloadI64(p, 8), Scale: pxScale}
+			}
+			if p[59] != 0 {
+				out.NewStopPx = &Price{Mantissa: payloadI64(p, 16), Scale: pxScale}
+			}
+			if p[60] != 0 {
+				out.HasExpireAt = true
+				out.ExpireAt = payloadU64(p, 24)
+			}
+			out.ClOrdID = payloadSpanStr(p, 32, arena)
+			out.OrigClOrdID = payloadSpanStr(p, 40, arena)
+			out.VenueOrderID = payloadSpanStr(p, 48, arena)
+		}
+	case OutputKindNotification:
+		switch out.SubKind {
+		case NotifyRequestStaged:
+			out.ClOrdID = payloadSpanStr(p, 0, arena)
+		case NotifyExpiryDue:
+			out.DeadlineRev = payloadU64(p, 0)
+		case NotifyOrderAcked:
+			out.VenueOrderID = payloadSpanStr(p, 0, arena)
+		case NotifyExecutionApplied:
+			out.LastQty = Qty{Mantissa: payloadI64(p, 0), Scale: p[24]}
+			out.LastPx = Price{Mantissa: payloadI64(p, 8), Scale: p[25]}
+			out.ExecID = payloadSpanStr(p, 16, arena)
+		case NotifyExecutionBusted:
+			out.ExecID = payloadSpanStr(p, 0, arena)
+			out.ExecRefID = payloadSpanStr(p, 8, arena)
+		case NotifyExecutionCorrected:
+			out.NewQty = Qty{Mantissa: payloadI64(p, 0), Scale: p[32]}
+			out.LastPx = Price{Mantissa: payloadI64(p, 8), Scale: p[33]}
+			out.ExecID = payloadSpanStr(p, 16, arena)
+			out.ExecRefID = payloadSpanStr(p, 24, arena)
+		case NotifyLevelAdjusted:
+			out.DeltaQty = payloadI64(p, 0)
+			out.QtyScale = p[16]
+			if p[18] != 0 {
+				out.AvgPx = &Price{Mantissa: payloadI64(p, 8), Scale: p[17]}
+			}
+		case NotifyTermsConverged:
+			out.NewQty = Qty{Mantissa: payloadI64(p, 0), Scale: p[32]}
+			if p[34] != 0 {
+				out.NewLimitPx = &Price{Mantissa: payloadI64(p, 8), Scale: p[33]}
+			}
+			if p[35] != 0 {
+				out.NewStopPx = &Price{Mantissa: payloadI64(p, 16), Scale: p[33]}
+			}
+			if p[36] != 0 {
+				out.HasExpireAt = true
+				out.ExpireAt = payloadU64(p, 24)
+			}
+		case NotifyOrderClosed:
+			out.Closure = ClosureState(p[0])
+			out.ClosureSource = p[1]
+		}
+	case OutputKindAnomaly:
+		switch out.SubKind {
+		case AnomalyLateFillAfterClose:
+			out.ExecID = payloadSpanStr(p, 0, arena)
+		}
+	}
+}
+
+func outcomeFromC(
+	o C.ordstate_outcome_t,
+	outBuf *[C.ORDSTATE_MAX_OUTPUTS_PER_CALL]C.ordstate_output_t,
+	arenaBuf *[C.ORDSTATE_MAX_ARENA_BYTES_PER_CALL]C.uint8_t,
+) ApplyOutcome {
 	n := uint32(o.outputs_written)
 	if n > C.ORDSTATE_MAX_OUTPUTS_PER_CALL {
 		n = C.ORDSTATE_MAX_OUTPUTS_PER_CALL
+	}
+	var arena []byte
+	if arenaBuf != nil && o.arena_written > 0 {
+		aw := uint32(o.arena_written)
+		if aw > C.ORDSTATE_MAX_ARENA_BYTES_PER_CALL {
+			aw = C.ORDSTATE_MAX_ARENA_BYTES_PER_CALL
+		}
+		arena = unsafe.Slice((*byte)(unsafe.Pointer(&arenaBuf[0])), aw)
 	}
 	var outputs []Output
 	if n > 0 && outBuf != nil {
 		outputs = make([]Output, n)
 		for i := uint32(0); i < n; i++ {
 			rec := outBuf[i]
-			outputs[i] = Output{
+			out := Output{
 				Kind:       uint8(rec.kind),
 				SubKind:    uint8(rec.sub_kind),
 				OrdStatus:  OrdStatus(rec.ord_status),
@@ -292,6 +538,12 @@ func outcomeFromC(o C.ordstate_outcome_t, outBuf *[C.ORDSTATE_MAX_OUTPUTS_PER_CA
 				VenueCode:  int32(rec.venue_code),
 				ReasonCode: uint8(rec.reason_code),
 			}
+			var payload [104]byte
+			for j := 0; j < 104; j++ {
+				payload[j] = byte(rec.payload[j])
+			}
+			decodeOutputPayload(&out, &payload, arena)
+			outputs[i] = out
 		}
 	}
 	return ApplyOutcome{
@@ -317,41 +569,69 @@ func rejectErrorFromOutputs(op string, outputs []Output) *RejectError {
 
 // OrderView is a read-only snapshot of an order's state.
 type OrderView struct {
-	OrdStatus    OrdStatus
-	Side         Side
-	OrdType      OrdType
-	TIF          TimeInForce
-	IsTriggered  bool
-	OrderQty     Qty
-	LimitPx      *Price
-	StopPx       *Price
-	CumExecuted  Qty
-	CumAccounted Qty
-	CumReported  Qty
-	LeavesQty    Qty
-	AvgPx        *Price
-	UserData     uint64
+	OrdStatus           OrdStatus
+	Ack                 AckState
+	Closure             ClosureState
+	Side                Side
+	OrdType             OrdType
+	TIF                 TimeInForce
+	IsTriggered         bool
+	NeedsReconciliation bool
+	HasPendingCancel    bool
+	HasPendingReplace   bool
+	OrderQty            Qty
+	LimitPx             *Price
+	StopPx              *Price
+	DisplayQty          *Qty
+	MinQty              *Qty
+	PriceSpec           PriceSpec
+	CumExecuted         Qty
+	CumAccounted        Qty
+	CumReported         Qty
+	LeavesQty           Qty
+	AvgPx               *Price
+	ExpireAt            uint64
+	HasExpireAt         bool
+	DeadlineRev         uint64
+	LastRestateRev      uint64
+	UserData            uint64
 }
 
 func viewFromC(v C.ordstate_order_view_t) OrderView {
 	ov := OrderView{
-		OrdStatus:    OrdStatus(v.ord_status),
-		Side:         Side(v.side),
-		OrdType:      OrdType(v.ord_type),
-		TIF:          TimeInForce(v.tif),
-		IsTriggered:  v.is_triggered != 0,
-		OrderQty:     Qty{Mantissa: int64(v.order_qty.mantissa), Scale: uint8(v.order_qty.scale)},
-		CumExecuted:  Qty{Mantissa: int64(v.cum_executed.mantissa), Scale: uint8(v.cum_executed.scale)},
-		CumAccounted: Qty{Mantissa: int64(v.cum_accounted.mantissa), Scale: uint8(v.cum_accounted.scale)},
-		CumReported:  Qty{Mantissa: int64(v.cum_reported.mantissa), Scale: uint8(v.cum_reported.scale)},
-		LeavesQty:    Qty{Mantissa: int64(v.leaves_qty.mantissa), Scale: uint8(v.leaves_qty.scale)},
-		UserData:     uint64(v.user_data),
+		OrdStatus:           OrdStatus(v.ord_status),
+		Ack:                 AckState(v.ack),
+		Closure:             ClosureState(v.closure),
+		Side:                Side(v.side),
+		OrdType:             OrdType(v.ord_type),
+		TIF:                 TimeInForce(v.tif),
+		IsTriggered:         v.is_triggered != 0,
+		NeedsReconciliation: v.needs_reconciliation != 0,
+		HasPendingCancel:    v.has_pending_cancel != 0,
+		HasPendingReplace:   v.has_pending_replace != 0,
+		OrderQty:            Qty{Mantissa: int64(v.order_qty.mantissa), Scale: uint8(v.order_qty.scale)},
+		PriceSpec:           priceSpecFromC(v.price_spec),
+		CumExecuted:         Qty{Mantissa: int64(v.cum_executed.mantissa), Scale: uint8(v.cum_executed.scale)},
+		CumAccounted:        Qty{Mantissa: int64(v.cum_accounted.mantissa), Scale: uint8(v.cum_accounted.scale)},
+		CumReported:         Qty{Mantissa: int64(v.cum_reported.mantissa), Scale: uint8(v.cum_reported.scale)},
+		LeavesQty:           Qty{Mantissa: int64(v.leaves_qty.mantissa), Scale: uint8(v.leaves_qty.scale)},
+		ExpireAt:            uint64(v.expire_at),
+		HasExpireAt:         v.has_expire_at != 0,
+		DeadlineRev:         uint64(v.deadline_rev),
+		LastRestateRev:      uint64(v.last_restate_rev),
+		UserData:            uint64(v.user_data),
 	}
 	if v.limit_px.is_some != 0 {
 		ov.LimitPx = &Price{Mantissa: int64(v.limit_px.mantissa), Scale: uint8(v.limit_px.scale)}
 	}
 	if v.stop_px.is_some != 0 {
 		ov.StopPx = &Price{Mantissa: int64(v.stop_px.mantissa), Scale: uint8(v.stop_px.scale)}
+	}
+	if v.display_qty.is_some != 0 {
+		ov.DisplayQty = &Qty{Mantissa: int64(v.display_qty.mantissa), Scale: uint8(v.display_qty.scale)}
+	}
+	if v.min_qty.is_some != 0 {
+		ov.MinQty = &Qty{Mantissa: int64(v.min_qty.mantissa), Scale: uint8(v.min_qty.scale)}
 	}
 	if v.avg_px.is_some != 0 {
 		ov.AvgPx = &Price{Mantissa: int64(v.avg_px.mantissa), Scale: uint8(v.avg_px.scale)}
@@ -384,6 +664,8 @@ type VenueNewOrder struct {
 	Qty            Qty
 	LimitPx        *Price
 	StopPx         *Price
+	DisplayQty     *Qty
+	MinQty         *Qty
 	PriceSpec      PriceSpec
 	ExpireAt       uint64
 	HasExpireAt    bool
@@ -536,7 +818,7 @@ func (r *VenueRegistry) ReplayRecord(record []byte) (ApplyOutcome, error) {
 	if err := checkStatus("ordstate_venue_replay_record", st); err != nil {
 		return ApplyOutcome{}, err
 	}
-	return outcomeFromC(outcome, &outBuf), nil
+	return outcomeFromC(outcome, &outBuf, &arena), nil
 }
 
 // GetOrder returns a read-only view of the live order identified by orderKey.
@@ -589,6 +871,16 @@ func (r *VenueRegistry) ClientNewOrder(req VenueNewOrder) (ApplyOutcome, error) 
 		creq.stop_px.scale = C.uint8_t(req.StopPx.Scale)
 		creq.stop_px.is_some = 1
 	}
+	if req.DisplayQty != nil {
+		creq.display_qty.mantissa = C.int64_t(req.DisplayQty.Mantissa)
+		creq.display_qty.scale = C.uint8_t(req.DisplayQty.Scale)
+		creq.display_qty.is_some = 1
+	}
+	if req.MinQty != nil {
+		creq.min_qty.mantissa = C.int64_t(req.MinQty.Mantissa)
+		creq.min_qty.scale = C.uint8_t(req.MinQty.Scale)
+		creq.min_qty.is_some = 1
+	}
 	creq.price_spec = req.PriceSpec.toC()
 	if req.HasExpireAt || req.ExpireAt != 0 {
 		creq.has_expire_at = 1
@@ -608,7 +900,7 @@ func (r *VenueRegistry) ClientNewOrder(req VenueNewOrder) (ApplyOutcome, error) 
 	if err := checkStatus("ordstate_venue_on_client_new", st); err != nil {
 		return ApplyOutcome{}, err
 	}
-	out := outcomeFromC(r.sc.outcome, &r.sc.outBuf)
+	out := outcomeFromC(r.sc.outcome, &r.sc.outBuf, &r.sc.arena)
 	if out.Kind == OutcomeApplied && out.OrderKey == 0 {
 		return out, rejectErrorFromOutputs("ordstate_venue_on_client_new", out.Outputs)
 	}
@@ -643,7 +935,7 @@ func (r *VenueRegistry) EngineAcceptNew(orderKey uint64, execID, venueOrderID st
 	if err := checkStatus("ordstate_venue_on_engine_accept_new", st); err != nil {
 		return ApplyOutcome{}, err
 	}
-	return outcomeFromC(r.sc.outcome, &r.sc.outBuf), nil
+	return outcomeFromC(r.sc.outcome, &r.sc.outBuf, &r.sc.arena), nil
 }
 
 // EngineFill records an authoritative execution fill print.
@@ -675,7 +967,7 @@ func (r *VenueRegistry) EngineFill(orderKey uint64, execID string, lastQty Qty, 
 	if err := checkStatus("ordstate_venue_on_engine_fill", st); err != nil {
 		return ApplyOutcome{}, err
 	}
-	return outcomeFromC(r.sc.outcome, &r.sc.outBuf), nil
+	return outcomeFromC(r.sc.outcome, &r.sc.outBuf, &r.sc.arena), nil
 }
 
 // ClientCancelRequest stages a client cancel request.
@@ -712,7 +1004,7 @@ func (r *VenueRegistry) ClientCancelRequest(clOrdID, origClOrdID, reportExecID s
 	if err := checkStatus("ordstate_venue_on_client_cancel", st); err != nil {
 		return ApplyOutcome{}, err
 	}
-	return outcomeFromC(outcome, &outBuf), nil
+	return outcomeFromC(outcome, &outBuf, &arena), nil
 }
 
 // EngineAcceptCancel accepts a pending cancel (or unsolicited cancel when reqClOrdID == "").
@@ -747,7 +1039,7 @@ func (r *VenueRegistry) EngineAcceptCancel(orderKey uint64, execID, reqClOrdID s
 	if err := checkStatus("ordstate_venue_on_engine_accept_cancel", st); err != nil {
 		return ApplyOutcome{}, err
 	}
-	return outcomeFromC(outcome, &outBuf), nil
+	return outcomeFromC(outcome, &outBuf, &arena), nil
 }
 
 // PurgeOrder purges a terminal order and releases its slot and history.
@@ -772,7 +1064,7 @@ func (r *VenueRegistry) PurgeOrder(orderKey, ts uint64) (ApplyOutcome, error) {
 	if err := checkStatus("ordstate_venue_purge", st); err != nil {
 		return ApplyOutcome{}, err
 	}
-	return outcomeFromC(r.sc.outcome, &r.sc.outBuf), nil
+	return outcomeFromC(r.sc.outcome, &r.sc.outBuf, &r.sc.arena), nil
 }
 
 // ClientNewOrder describes a SendNew input for ClientRegistry.
@@ -788,6 +1080,8 @@ type ClientNewOrder struct {
 	Qty            Qty
 	LimitPx        *Price
 	StopPx         *Price
+	DisplayQty     *Qty
+	MinQty         *Qty
 	PriceSpec      PriceSpec
 	ExpireAt       uint64
 	HasExpireAt    bool
@@ -900,7 +1194,7 @@ func (r *ClientRegistry) ReplayRecord(record []byte) (ApplyOutcome, error) {
 	if err := checkStatus("ordstate_client_replay_record", st); err != nil {
 		return ApplyOutcome{}, err
 	}
-	return outcomeFromC(outcome, &outBuf), nil
+	return outcomeFromC(outcome, &outBuf, &arena), nil
 }
 
 // GetOrder returns a read-only view of the live order identified by orderKey.
@@ -950,6 +1244,16 @@ func (r *ClientRegistry) SendNew(req ClientNewOrder) (ApplyOutcome, error) {
 		creq.stop_px.scale = C.uint8_t(req.StopPx.Scale)
 		creq.stop_px.is_some = 1
 	}
+	if req.DisplayQty != nil {
+		creq.display_qty.mantissa = C.int64_t(req.DisplayQty.Mantissa)
+		creq.display_qty.scale = C.uint8_t(req.DisplayQty.Scale)
+		creq.display_qty.is_some = 1
+	}
+	if req.MinQty != nil {
+		creq.min_qty.mantissa = C.int64_t(req.MinQty.Mantissa)
+		creq.min_qty.scale = C.uint8_t(req.MinQty.Scale)
+		creq.min_qty.is_some = 1
+	}
 	creq.price_spec = req.PriceSpec.toC()
 	if req.HasExpireAt || req.ExpireAt != 0 {
 		creq.has_expire_at = 1
@@ -969,7 +1273,7 @@ func (r *ClientRegistry) SendNew(req ClientNewOrder) (ApplyOutcome, error) {
 	if err := checkStatus("ordstate_client_send_new", st); err != nil {
 		return ApplyOutcome{}, err
 	}
-	return outcomeFromC(r.sc.outcome, &r.sc.outBuf), nil
+	return outcomeFromC(r.sc.outcome, &r.sc.outBuf, &r.sc.arena), nil
 }
 
 func keyTarget(orderKey uint64) C.ordstate_order_ref_t {
@@ -1008,7 +1312,7 @@ func (r *ClientRegistry) OnAckNew(orderKey uint64, clOrdID, venueOrderID string,
 	if err := checkStatus("ordstate_client_on_ack_new", st); err != nil {
 		return ApplyOutcome{}, err
 	}
-	return outcomeFromC(r.sc.outcome, &r.sc.outBuf), nil
+	return outcomeFromC(r.sc.outcome, &r.sc.outBuf, &r.sc.arena), nil
 }
 
 // OnExecution applies a counterparty fill report.
@@ -1040,7 +1344,7 @@ func (r *ClientRegistry) OnExecution(orderKey uint64, execID string, lastQty Qty
 	if err := checkStatus("ordstate_client_on_execution", st); err != nil {
 		return ApplyOutcome{}, err
 	}
-	return outcomeFromC(r.sc.outcome, &r.sc.outBuf), nil
+	return outcomeFromC(r.sc.outcome, &r.sc.outBuf, &r.sc.arena), nil
 }
 
 // SendCancel registers local intent to cancel an order.
@@ -1072,7 +1376,7 @@ func (r *ClientRegistry) SendCancel(reqClOrdID string, orderKey, ts uint64) (App
 	if err := checkStatus("ordstate_client_send_cancel", st); err != nil {
 		return ApplyOutcome{}, err
 	}
-	return outcomeFromC(outcome, &outBuf), nil
+	return outcomeFromC(outcome, &outBuf, &arena), nil
 }
 
 // OnCanceled applies a counterparty cancellation report.
@@ -1107,7 +1411,7 @@ func (r *ClientRegistry) OnCanceled(orderKey uint64, clOrdID, venueOrderID strin
 	if err := checkStatus("ordstate_client_on_canceled", st); err != nil {
 		return ApplyOutcome{}, err
 	}
-	return outcomeFromC(outcome, &outBuf), nil
+	return outcomeFromC(outcome, &outBuf, &arena), nil
 }
 
 // PurgeOrder purges a terminal order and releases its slot and history.
@@ -1132,5 +1436,5 @@ func (r *ClientRegistry) PurgeOrder(orderKey, ts uint64) (ApplyOutcome, error) {
 	if err := checkStatus("ordstate_client_purge", st); err != nil {
 		return ApplyOutcome{}, err
 	}
-	return outcomeFromC(r.sc.outcome, &r.sc.outBuf), nil
+	return outcomeFromC(r.sc.outcome, &r.sc.outBuf, &r.sc.arena), nil
 }
