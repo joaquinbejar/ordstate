@@ -252,12 +252,15 @@ impl ContingentOrchestrator {
             .groups
             .get_mut(&group_id)
             .ok_or(ContingentError::UnknownGroup(group_id))?;
+        if group.status == GroupStatus::CancelingGroup || group.status.is_terminal() {
+            return Err(ContingentError::InvalidLegBinding { group_id, role });
+        }
         let leg = group
             .legs
             .iter_mut()
             .find(|l| l.role == role)
             .ok_or(ContingentError::InvalidLegBinding { group_id, role })?;
-        if leg.order_key.is_some() {
+        if leg.order_key.is_some() || leg.is_terminal() {
             return Err(ContingentError::InvalidLegBinding { group_id, role });
         }
         leg.order_key = Some(order_key);
@@ -270,6 +273,12 @@ impl ContingentOrchestrator {
     /// actions and events produced by the group.
     ///
     /// If `order_key` does not belong to any contingent group, returns an empty [`StepOutput`].
+    ///
+    /// Automatic cancel-rejection detection via `on_order_update` observes transitions where
+    /// `view.has_pending_cancel` is first seen as `true` and later clears to `false` while the
+    /// leg remains open. Hosts that only feed views on venue reports (without feeding the
+    /// intermediate `PendingCancel` view after sending a cancel) must call
+    /// [`Self::on_cancel_rejected`] explicitly when a cancel is rejected or fails to send.
     ///
     /// # Errors
     /// Returns [`ContingentError::Id`] if a deterministic cancel `ClOrdId` cannot be formatted.
@@ -294,14 +303,7 @@ impl ContingentOrchestrator {
 
         // Update tracked leg state from the authoritative OrderView.
         if let Some(leg) = group.legs.iter_mut().find(|l| l.role == role) {
-            let prev_cum = leg.cum_executed;
             leg.cum_executed = view.cum_executed;
-            let fill_advanced = qty_gt_raw(
-                view.cum_executed.mantissa(),
-                view.cum_executed.scale(),
-                prev_cum.mantissa(),
-                prev_cum.scale(),
-            );
             leg.has_fill = view.cum_executed.mantissa() > 0
                 || view.cum_accounted.mantissa() > 0
                 || matches!(view.ord_status, OrdStatus::Filled);
@@ -325,11 +327,12 @@ impl ContingentOrchestrator {
             }
             // Clear the cancel latch only after a pending cancel has actually been observed
             // in flight for this request and has then disappeared (e.g. CancelReject or
-            // SendFailed), and respect the configured retry cap.
+            // SendFailed), even if a partial fill coalesced into the same update, and respect
+            // the configured retry cap.
             if leg.cancel_requested && !leg.is_terminal() {
                 if view.has_pending_cancel {
                     leg.cancel_pending_observed = true;
-                } else if leg.cancel_pending_observed && !fill_advanced {
+                } else if leg.cancel_pending_observed {
                     leg.cancel_pending_observed = false;
                     if leg.cancel_retry_count < max_cancel_retries {
                         leg.cancel_retry_count = leg.cancel_retry_count.saturating_add(1);
@@ -496,8 +499,43 @@ impl ContingentOrchestrator {
         }
 
         if to_cancel.is_empty() && group.legs.iter().all(LegState::is_terminal) {
-            group.status = GroupStatus::Canceled;
-            out.events.push(ContingentEvent::GroupCanceled { group_id });
+            let unprotected_entry = match group.kind {
+                GroupKind::Oco => None,
+                GroupKind::Oto => {
+                    let entry = group.legs[0];
+                    let child = group.legs[1];
+                    if entry.has_fill && child.order_key.is_none() {
+                        entry.order_key.map(|k| (k, entry.cum_executed))
+                    } else {
+                        None
+                    }
+                }
+                GroupKind::Bracket => {
+                    let entry = group.legs[0];
+                    let tp = group.legs[1];
+                    let sl = group.legs[2];
+                    if entry.has_fill
+                        && (tp.order_key.is_none() || sl.order_key.is_none())
+                        && !tp.has_fill
+                        && !sl.has_fill
+                    {
+                        entry.order_key.map(|k| (k, entry.cum_executed))
+                    } else {
+                        None
+                    }
+                }
+            };
+            if let Some((entry_key, executed_qty)) = unprotected_entry {
+                group.status = GroupStatus::UnprotectedPosition;
+                out.events.push(ContingentEvent::UnprotectedPosition {
+                    group_id,
+                    entry_key,
+                    executed_qty,
+                });
+            } else {
+                group.status = GroupStatus::Canceled;
+                out.events.push(ContingentEvent::GroupCanceled { group_id });
+            }
             return Ok(out);
         }
 
@@ -772,9 +810,9 @@ impl ContingentOrchestrator {
         let lb = group.legs[b_idx];
 
         if kind == GroupKind::Bracket && group.status == GroupStatus::Active {
-            let a_closed_unfilled = la.is_closed && !la.has_fill && !la.cancel_requested;
-            let b_closed_unfilled = lb.is_closed && !lb.has_fill && !lb.cancel_requested;
-            if a_closed_unfilled && !lb.is_terminal() {
+            let a_closed_short = la.is_closed && !la.cancel_requested;
+            let b_closed_short = lb.is_closed && !lb.cancel_requested;
+            if a_closed_short && !lb.is_terminal() {
                 group.status = GroupStatus::Degraded;
                 if let Some(ka) = la.order_key {
                     out.events.push(ContingentEvent::ProtectiveLegClosed {
@@ -783,7 +821,7 @@ impl ContingentOrchestrator {
                         order_key: ka,
                     });
                 }
-            } else if b_closed_unfilled && !la.is_terminal() {
+            } else if b_closed_short && !la.is_terminal() {
                 group.status = GroupStatus::Degraded;
                 if let Some(kb) = lb.order_key {
                     out.events.push(ContingentEvent::ProtectiveLegClosed {
@@ -948,20 +986,61 @@ impl ContingentOrchestrator {
         if group.status == GroupStatus::Active {
             // Under OnFirstFill, emit ResizeOrder if the entry's executed quantity changes
             // (up on additional fills, or down on trade busts) while the child leg is open.
+            // If an entry bust drops the desired size at or below what the child already
+            // executed, cancel the open child remainder and emit UnprotectedPosition when
+            // over-executed.
             if trigger_policy == TriggerPolicy::OnFirstFill
-                && entry.cum_executed.mantissa() > 0
                 && !child.is_terminal()
+                && !child.cancel_requested
                 && let (Some(child_key), Some(blueprint_qty)) =
                     (child.order_key, child.blueprint_qty)
             {
-                let desired = sized_child_qty(entry.cum_executed, blueprint_qty);
-                let above_child_cum = !qty_gt_raw(
-                    child.cum_executed.mantissa(),
-                    child.cum_executed.scale(),
-                    desired.mantissa(),
-                    desired.scale(),
-                );
-                let should_resize = above_child_cum
+                let (over_executed, cancel_child, desired_opt) =
+                    if entry.cum_executed.mantissa() <= 0 {
+                        (
+                            child.cum_executed.mantissa() > 0,
+                            child.cum_executed.mantissa() > 0,
+                            None,
+                        )
+                    } else {
+                        let desired = sized_child_qty(entry.cum_executed, blueprint_qty);
+                        match qty_cmp_raw(
+                            child.cum_executed.mantissa(),
+                            child.cum_executed.scale(),
+                            desired.mantissa(),
+                            desired.scale(),
+                        ) {
+                            std::cmp::Ordering::Greater => (true, true, None),
+                            std::cmp::Ordering::Equal => (false, true, None),
+                            std::cmp::Ordering::Less => (false, false, Some(desired)),
+                        }
+                    };
+                if cancel_child {
+                    let req_cl_ord_id = self.next_cancel_cl_ord_id(group_id)?;
+                    if let Some(g) = self.groups.get_mut(&group_id) {
+                        g.legs[1].cancel_requested = true;
+                        g.legs[1].cancel_pending_observed = false;
+                        if g.legs[1].cum_at_cancel_request.is_none() {
+                            g.legs[1].cum_at_cancel_request = Some(g.legs[1].cum_executed);
+                        }
+                    }
+                    out.actions.push(ContingentAction::CancelOrder {
+                        group_id,
+                        role: LegRole::Child,
+                        order_key: child_key,
+                        req_cl_ord_id,
+                        ts,
+                    });
+                    if over_executed && let Some(entry_key) = entry.order_key {
+                        out.events.push(ContingentEvent::UnprotectedPosition {
+                            group_id,
+                            entry_key,
+                            executed_qty: entry.cum_executed,
+                        });
+                    }
+                    return Ok(());
+                }
+                if let Some(desired) = desired_opt
                     && child.synced_qty.is_none_or(|prev| {
                         qty_ne_raw(
                             desired.mantissa(),
@@ -969,8 +1048,8 @@ impl ContingentOrchestrator {
                             prev.mantissa(),
                             prev.scale(),
                         )
-                    });
-                if should_resize {
+                    })
+                {
                     // Build ClOrdId BEFORE mutating leg state.
                     let req_cl_ord_id = self.next_replace_cl_ord_id(group_id)?;
                     if let Some(g) = self.groups.get_mut(&group_id) {
@@ -1058,7 +1137,11 @@ impl ContingentOrchestrator {
 
         if group.status == GroupStatus::CancelingGroup {
             if group.legs.iter().all(LegState::is_terminal) {
-                if entry.has_fill && tp.order_key.is_none() && sl.order_key.is_none() {
+                if entry.has_fill
+                    && (tp.order_key.is_none() || sl.order_key.is_none())
+                    && !tp.has_fill
+                    && !sl.has_fill
+                {
                     group.status = GroupStatus::UnprotectedPosition;
                     if let Some(entry_key) = entry.order_key {
                         out.events.push(ContingentEvent::UnprotectedPosition {
@@ -1143,37 +1226,82 @@ impl ContingentOrchestrator {
 
         // Under OnFirstFill, emit ResizeOrder for open exit legs when the entry's executed
         // quantity changes (up on additional fills, or down on trade busts) while the bracket
-        // is Active or Degraded.
+        // is Active or Degraded. If an entry bust drops the desired size at or below what an
+        // open exit already executed, cancel that exit and emit UnprotectedPosition on
+        // over-execution.
         if matches!(group.status, GroupStatus::Active | GroupStatus::Degraded)
             && trigger_policy == TriggerPolicy::OnFirstFill
-            && entry.cum_executed.mantissa() > 0
         {
             let mut resizes: Vec<(usize, LegRole, OrderKey, NonZeroQty)> = Vec::new();
+            let mut cancels: Vec<(usize, LegRole, OrderKey)> = Vec::new();
+            let mut any_over_executed = false;
             for idx in [1usize, 2usize] {
                 let leg = group.legs[idx];
                 if !leg.is_terminal()
                     && !leg.cancel_requested
                     && let (Some(key), Some(blueprint_qty)) = (leg.order_key, leg.blueprint_qty)
                 {
+                    if entry.cum_executed.mantissa() <= 0 {
+                        if leg.cum_executed.mantissa() > 0 {
+                            cancels.push((idx, leg.role, key));
+                            any_over_executed = true;
+                        }
+                        continue;
+                    }
                     let desired = sized_child_qty(entry.cum_executed, blueprint_qty);
-                    let above_leg_cum = !qty_gt_raw(
+                    match qty_cmp_raw(
                         leg.cum_executed.mantissa(),
                         leg.cum_executed.scale(),
                         desired.mantissa(),
                         desired.scale(),
-                    );
-                    let should_resize = above_leg_cum
-                        && leg.synced_qty.is_none_or(|prev| {
-                            qty_ne_raw(
-                                desired.mantissa(),
-                                desired.scale(),
-                                prev.mantissa(),
-                                prev.scale(),
-                            )
-                        });
-                    if should_resize {
-                        resizes.push((idx, leg.role, key, desired));
+                    ) {
+                        std::cmp::Ordering::Greater => {
+                            cancels.push((idx, leg.role, key));
+                            any_over_executed = true;
+                        }
+                        std::cmp::Ordering::Equal => {
+                            cancels.push((idx, leg.role, key));
+                        }
+                        std::cmp::Ordering::Less => {
+                            let should_resize = leg.synced_qty.is_none_or(|prev| {
+                                qty_ne_raw(
+                                    desired.mantissa(),
+                                    desired.scale(),
+                                    prev.mantissa(),
+                                    prev.scale(),
+                                )
+                            });
+                            if should_resize {
+                                resizes.push((idx, leg.role, key, desired));
+                            }
+                        }
                     }
+                }
+            }
+            if !cancels.is_empty() {
+                let cxl_ids = self.alloc_cancel_cl_ord_ids(group_id, cancels.len())?;
+                for ((idx, role, order_key), req_cl_ord_id) in cancels.into_iter().zip(cxl_ids) {
+                    if let Some(g) = self.groups.get_mut(&group_id) {
+                        g.legs[idx].cancel_requested = true;
+                        g.legs[idx].cancel_pending_observed = false;
+                        if g.legs[idx].cum_at_cancel_request.is_none() {
+                            g.legs[idx].cum_at_cancel_request = Some(g.legs[idx].cum_executed);
+                        }
+                    }
+                    out.actions.push(ContingentAction::CancelOrder {
+                        group_id,
+                        role,
+                        order_key,
+                        req_cl_ord_id,
+                        ts,
+                    });
+                }
+                if any_over_executed && let Some(entry_key) = entry.order_key {
+                    out.events.push(ContingentEvent::UnprotectedPosition {
+                        group_id,
+                        entry_key,
+                        executed_qty: entry.cum_executed,
+                    });
                 }
             }
             if !resizes.is_empty() {

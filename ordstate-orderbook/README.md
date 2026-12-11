@@ -10,6 +10,15 @@ Deterministic integration bridge connecting [`ordstate-core`](../ordstate-core) 
   - Automatic contingent cascades: OCO sibling cancellation removes the losing leg from both the live `OrderBook` and `VenueRegistry`; OTO/Bracket triggers place armed child orders directly onto the live `OrderBook`
   - Native Multi-Leg per-leg fill tracking and exact `i128` signed net cashflow accounting across live L3 fills
 
+## Execution-Ledger Capacity Limits
+
+With `RegistryConfig::allow_venue_ledger_eviction = false` (the default), `VenueRegistry` enforces bounded per-order (`max_execs_per_order`, default `16`) and shared (`max_ledger_entries`, `max_seen_reports`) execution history pools:
+
+- Before matching, `OrderBookVenue` preflights exact price-time capacity so an incoming order whose fills would exceed `max_execs_per_order`, `max_ledger_entries`, or `max_seen_reports` is rejected with `StorageError::LedgerCapacityExceeded` before touching the book.
+- Any resting maker whose `ledger_remaining_share` reaches `0` after a partial fill is unsolicited-canceled from the book and registry so it never freezes its price level.
+- Crossed stop orders whose activation exceeds current ledger capacity remain pending and emit `ContingentEvent::StopTriggerDeferred`.
+- For workloads that allow unbounded fill counts per order with degradable execution history, enable `RegistryConfig::allow_venue_ledger_eviction = true` or increase `max_execs_per_order` / `max_ledger_entries` / `max_seen_reports`.
+
 ## Running Tests
 
 ```bash

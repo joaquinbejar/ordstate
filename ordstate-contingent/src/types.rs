@@ -27,8 +27,8 @@ pub enum GroupStatus {
     Armed,
     /// OCO pair (or OTO child) is active and being monitored.
     Active,
-    /// One protective exit leg of a Bracket group terminated without executing (`Canceled`,
-    /// `Rejected`, or `Expired`) while the sibling exit leg remains open.
+    /// One protective exit leg of a Bracket group terminated without filling completely
+    /// (`Canceled`, `Rejected`, or `Expired`) while the sibling exit leg remains open.
     Degraded,
     /// One OCO leg filled; sibling cancellation has been requested and awaits confirmation.
     CancelingSibling,
@@ -347,14 +347,25 @@ pub enum ContingentEvent {
         /// Total cancel attempts emitted (initial attempt plus retries).
         attempts: u32,
     },
-    /// A protective exit leg of a Bracket group terminated without executing while the
+    /// A protective exit leg of a Bracket group terminated without filling completely while the
     /// sibling exit leg remains open (group transitioned to [`GroupStatus::Degraded`]).
     ProtectiveLegClosed {
         /// Affected group.
         group_id: GroupId,
-        /// Role of the protective leg that closed unfilled.
+        /// Role of the protective leg that closed without a full fill.
         role: LegRole,
         /// Order key of the closed protective leg.
+        order_key: OrderKey,
+    },
+    /// A stop order belonging to a contingent group was crossed by market price, but its
+    /// execution was deferred (for example due to execution-ledger capacity limits) and the
+    /// stop remains pending. The host/risk engine must intervene.
+    StopTriggerDeferred {
+        /// Affected group.
+        group_id: GroupId,
+        /// Role of the deferred stop leg.
+        role: LegRole,
+        /// Order key of the deferred stop order.
         order_key: OrderKey,
     },
 }
