@@ -73,9 +73,11 @@ jobs:
           mkdir -p "${STAGE}/lib" "${STAGE}/include"
           cp "target/${{ matrix.target }}/release/libordstate.a" "${STAGE}/lib/"
           if [[ "${{ runner.os }}" == "macOS" ]]; then
-            cp "target/${{ matrix.target }}/release/libordstate.dylib" "${STAGE}/lib/"
+            cp "target/${{ matrix.target }}/release/libordstate.dylib" "${STAGE}/lib/libordstate.1.dylib"
+            ln -s "libordstate.1.dylib" "${STAGE}/lib/libordstate.dylib"
           else
-            cp "target/${{ matrix.target }}/release/libordstate.so" "${STAGE}/lib/"
+            cp "target/${{ matrix.target }}/release/libordstate.so" "${STAGE}/lib/libordstate.so.1"
+            ln -s "libordstate.so.1" "${STAGE}/lib/libordstate.so"
           fi
           cp ordstate-ffi/include/ordstate.h "${STAGE}/include/"
           cp LICENSE README.md "${STAGE}/"
@@ -186,4 +188,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          if ! gh release view "${GITHUB_REF_NAME}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release create "${GITHUB_REF_NAME}" --repo "${GITHUB_REPOSITORY}" --title "ordstate ${GITHUB_REF_NAME}" --generate-notes
+          fi
           gh release upload "${GITHUB_REF_NAME}" dist/* --repo "${GITHUB_REPOSITORY}" --clobber

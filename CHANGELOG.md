@@ -2,28 +2,42 @@
 
 All notable changes to `ordstate` are documented in this file.
 
-## [Unreleased]
+## [1.3.0] - 2026-12-11
 
-### Breaking / SemVer Note
-- Because `v1.2.1` introduced source-level API updates in `ordstate-contingent` (`MultiLegAction`, `OrchestratorConfig`, `GroupStatus::UnprotectedPosition`, `MultiLegStatus::PartiallyFilledClosed`) and `ordstate-orderbook` (`BridgeError::CancelRejected`), and this unreleased cycle adds prefix-validation `Result` returns (`with_id_prefix`), required parameters in `ordstate-py` (`cum_qty`, `authoritative`, `response_to`), and `GroupStatus::Degraded`, the next release will ship as **`v1.3.0`** (preserving **C ABI `1.0`** and **Replay Schema `v3`**) (#62).
+Feature, hardening, and polyglot parity release on **C ABI `1.0`** and **Replay Schema `v3`** (MSRV **Rust `1.90.0`**), resolving **#50–#93** across every crate and binding.
+
+### Breaking / Migration Notes (#62, #92)
+`ordstate-core` and **C ABI `1.0`** remain strictly backwards-compatible with `1.0.0`–`1.2.1`. Downstream users of the auxiliary crates and Python bindings should note:
+- **`ordstate-contingent`**:
+  - `ContingentOrchestrator::with_id_prefix`, `ContingentOrchestrator::with_config`, `MultiLegTracker::with_id_prefix`, and `MultiLegTracker::with_config` now return `Result<Self, _>` and reject empty prefixes or prefixes longer than 17 bytes (orchestrator) / 22 bytes (multi-leg) (#61).
+  - `OrchestratorConfig` and `MultiLegConfig` added `max_cancel_retries: u32` (#58).
+  - `LegState` and `MultiLegLegState` added `cancel_pending_observed: bool`, `cancel_retry_count: u32`, and `cancel_failed: bool` (#58).
+  - `GroupStatus` added `Degraded` (#59); `ContingentEvent` added `ProtectiveLegClosed`, `CancelFailed`, and `StopTriggerDeferred` (#58, #59, #76); `MultiLegEvent` added `CancelFailed` (#58, #87); `MultiLegError` added `TooManyLegs { count, max }` (`MAX_MULTILEG_LEGS = 65_535`).
+- **`ordstate-orderbook`**:
+  - `BridgeError` added `OrderRejected(OrdRejReason)` (#88).
+- **`ordstate-py`**:
+  - `OrderSnapshot(..., cum_qty)`, `ClientRegistry.on_order_snapshot(..., authoritative)`, `ClientRegistry.on_cancel_reject(..., response_to)`, and `VenueRegistry.engine_bust` / `engine_correct(..., *, reopen)` are now required parameters without unsafe defaults (#65, #86).
+  - Empty identifiers (`""`) now raise `ValueError`, and unknown keys in `price_spec` dicts raise `ValueError` (#86).
+
+### Added
+- **`ordstate-go`**: Full `PriceSpec` (`Trail`/`Peg`) support on `VenueNewOrder` and `ClientNewOrder`, plus complete lifecycle coverage (`lifecycle.go`) across `VenueRegistry` and `ClientRegistry` with full `Output` payload decoding and enriched `OrderView` (#90).
+- **`ordstate-py`**: Tri-state `CLEAR` sentinel for `client_replace_request`, `send_replace`, `on_replaced`, and `on_restated` (`display_qty`, `min_qty`, `expire_at`, `price_spec`) (#85); `price_spec` support across inputs/views/terms, full `replace_terms` in `send_replace_request`, scale-normalized `__hash__`/pickle/copy on `Price` & `Qty`, and complete `_ordstate.pyi` type stubs (#66, #86).
+- **`ordstate-contingent`**: `MAX_MULTILEG_LEGS` (`65_535`) bound and `MultiLegTracker::on_cancel_rejected_with_event` + `drain_pending_events()` (#87).
+- **`ordstate-orderbook`**: Deterministic `BridgeClock` + `expire_due(now)` with buffered exactly-once expiry delivery across failed calls, `try_new_with_id_prefix`, `drain_pending_events()`, and dedicated CI job (`OrderBook-rs bridge`) in `.github/workflows/ci.yml` (#54, #55, #77).
 
 ### Fixed
-- **`ordstate-core`**:
-  - Zero-allocation exact dry-run alias capacity preflight (`AliasIndex::would_exceed_capacity`) matching commit behavior across all counterparty-fact handlers (#63).
-  - Folded secondary alias-exhaustion outputs in `OnOrderSnapshot` so output emission never exceeds `MAX_OUTPUTS_PER_CALL = 8` (#64).
+- **`ordstate-core` & `ordstate-ffi`**:
+  - Zero-allocation exact dry-run alias capacity preflight (`AliasIndex::would_exceed_capacity`) and `MAX_OUTPUTS_PER_CALL = 8` output folding in `OnOrderSnapshot` (#63, #64).
+  - Preserved pinned `active_venue_order_id` on `OnReplaced` with old+new venue IDs (#75) and on proven `OnOrderSnapshot` promotions; owner-checked retired alias removal so order A never unbinds live order B's `ClOrdId` (#79); retired `pending_replace` alias on `NumericOverflow` (#80).
+  - Computed `i128` widened notional directly in `sum_order_notional`, `on_trade_cancel`, and `on_trade_correct` to prevent spurious `widen_price` overflows across disparate fill scales (#81).
+  - Non-authoritative closing `OnOrderSnapshot` now emits `CancelTimer` and `OrderClosed` and clears/retires pending requests (#82); `on_adopt_order` incorporates `PriceSpec` offset scales (#83).
+  - Validated `VenueImportOrder` notional and added fallible `try_reserve_exact` + capacity upper bounds so oversized `create` configs return errors instead of aborting (#84).
+  - Set `ordstate-ffi` shared library SONAME / `install_name` major version to `1` (`libordstate.so.1` / `@rpath/libordstate.1.dylib`) and staged versioned symlinks in `release.yml` (#91).
+  - Fixed `README.md` Rust Quick Start (with doctest), single-feature test builds, rustdoc links, and C header enum range comments (#93).
 - **`ordstate-contingent`**:
-  - Kept `TriggerPolicy::OnFirstFill` groups alive while `Entry` remains open, resized child legs down on trade busts, and clamped `display_qty`/`min_qty` to child size (#57).
-  - Tracked `cancel_pending_observed` and bounded automatic cancel retries (`max_cancel_retries`) with `CancelFailed` notifications (#58).
-  - Fixed `OnFullFill` OCO single-leg fill during `cancel_group` and added `GroupStatus::Degraded` / `ProtectiveLegClosed` for single protective leg closure (#59).
-  - Applied post-terminal trade busts and price corrections in `MultiLegTracker` (#60).
-  - Validated `id_prefix` lengths in `with_id_prefix`/`with_config` and generated all cancel/replace IDs before mutating state (#61).
+  - Kept `TriggerPolicy::OnFirstFill` groups alive while `Entry` remains open, resized exits down on trade busts, and clamped `display_qty`/`min_qty` (#57); observed `has_pending_cancel` before retrying and bounded retries (#58); fixed `OnFullFill` OCO single-leg fill during `cancel_group` and single protective leg closure (`Degraded`) (#59); processed post-terminal trade busts/price corrections in `MultiLegTracker` (#60); validated `id_prefix` atomically (#61); covered partially filled protective exit cancel, entry bust below exit fills, and `cancel_group` with filled entry (#78); aligned `LeggedOut` terminal/purge semantics and coalesced cancel-reject retry (#87).
 - **`ordstate-orderbook`**:
-  - Routed IOC limit orders through `OrderBook::match_limit_order` so partial and empty IOC fills propagate to `VenueRegistry` (#50).
-  - Replaced `get_all_orders()` scan with O(1) non-crossing fast path and lazy FIFO level-walking preflight covering per-order and shared ledger/seen-report pools (#51, #56).
-  - Implemented `ContingentAction::ResizeOrder` in cascades (#52), isolated stop/child errors without orphaning orders (#53), isolated internal cancel IDs from client `ClOrdId`s (#54), and added deterministic `BridgeClock` + `expire_due` for `DAY`/`GTD` orders (#55).
-- **`ordstate-py`**:
-  - Removed unsafe defaults on `OrderSnapshot.cum_qty`, `on_order_snapshot.authoritative`, and `on_cancel_reject.response_to` (#65).
-  - Populated full `replace_terms` in `send_replace_request`, added `price_spec` (`peg`/`trail`) support across inputs/views/terms, and updated `_ordstate.pyi` stubs (#66).
+  - Routed IOC limits through `OrderBook::match_limit_order` (#50); exact price-time FIFO index in `preflight_match_capacity` with lazy level walking, O(1) non-crossing fast path, indexed stop lookups, and `allow_venue_ledger_eviction` degradable-history alignment (#51, #56, #73, #89); `ResizeOrder` cascade handling (#52); isolated stop/child cascade failures without orphaning sibling legs (#53, #74); isolated internal cancel/replace IDs (#54); auto-canceled ledger-exhausted resting makers, switched icebergs to `ReserveOrder`, and emitted `StopTriggerDeferred` (#76); triggered immediate cascades on `register_*` for pre-filled legs (#77); surfaced registry rejects as `BridgeError::OrderRejected` (#88).
 
 ## [1.2.1] - 2026-12-10
 
