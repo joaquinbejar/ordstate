@@ -445,7 +445,7 @@ See [`ordstate-py/README.md`](ordstate-py/README.md) for full documentation.
 Install the Go module (links against `libordstate` ABI `1.0` via `pkg-config`; prebuilt archives are attached to every [GitHub Release](https://github.com/joaquinbejar/ordstate/releases)):
 
 ```bash
-go get github.com/joaquinbejar/ordstate/ordstate-go@v1.2.1
+go get github.com/joaquinbejar/ordstate/ordstate-go@v1.3.0
 ```
 
 ```go

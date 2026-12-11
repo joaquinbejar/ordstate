@@ -28,7 +28,7 @@ use crate::types::modifiers::{
 #[cfg(any(feature = "venue", feature = "client"))]
 use crate::types::time::{DeadlineRev, Timestamp};
 
-/// Replay wire schema version (`3` for 1.0.0-rc.1+; rejects v0/v1/v2 logs).
+/// Replay wire schema version (`4` for 1.3.0+; rejects v0/v1/v2/v3 logs).
 pub const REPLAY_SCHEMA_VERSION: u32 = 4;
 
 /// Maximum byte length of any canonical input-log replay record.

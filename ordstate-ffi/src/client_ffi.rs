@@ -60,7 +60,13 @@ pub unsafe extern "C" fn ordstate_client_create(
         }
         Err(e) => {
             let code = map_error(&e);
-            unsafe { write_diag(out_diag_opt, code, "client creation failed") };
+            let msg = match &e {
+                OrdstateError::Validation(
+                    ordstate_core::error::ValidationError::ValidationFailed { reason },
+                ) => reason,
+                _ => "client creation failed",
+            };
+            unsafe { write_diag(out_diag_opt, code, msg) };
             code
         }
     }

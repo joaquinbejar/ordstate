@@ -98,7 +98,7 @@ impl RegistryConfig {
         }
         if self.max_orders > MAX_CONFIG_ORDERS {
             return Err(OrdstateError::validation(
-                "max_orders exceeds maximum supported bound",
+                "max_orders exceeds MAX_CONFIG_ORDERS (16777216)",
             ));
         }
         let min_aliases = self
@@ -112,7 +112,7 @@ impl RegistryConfig {
         }
         if self.max_aliases > MAX_CONFIG_ALIASES {
             return Err(OrdstateError::validation(
-                "max_aliases exceeds maximum supported bound",
+                "max_aliases exceeds MAX_CONFIG_ALIASES (67108864)",
             ));
         }
         if self.max_aliases_per_order < 4 {
@@ -122,7 +122,7 @@ impl RegistryConfig {
         }
         if self.max_aliases_per_order > MAX_CONFIG_ALIASES_PER_ORDER {
             return Err(OrdstateError::validation(
-                "max_aliases_per_order exceeds maximum supported bound",
+                "max_aliases_per_order exceeds MAX_CONFIG_ALIASES_PER_ORDER (4096)",
             ));
         }
         let ring_slots = usize::try_from(self.max_orders)
@@ -137,17 +137,17 @@ impl RegistryConfig {
             })?;
         if ring_slots > MAX_CONFIG_RETIRED_RING_SLOTS {
             return Err(OrdstateError::validation(
-                "max_orders * max_aliases_per_order exceeds maximum supported bound",
+                "max_orders * max_aliases_per_order exceeds MAX_CONFIG_RETIRED_RING_SLOTS (67108864)",
             ));
         }
         if self.max_ledger_entries > MAX_CONFIG_LEDGER_ENTRIES {
             return Err(OrdstateError::validation(
-                "max_ledger_entries exceeds maximum supported bound",
+                "max_ledger_entries exceeds MAX_CONFIG_LEDGER_ENTRIES (67108864)",
             ));
         }
         if self.max_seen_reports > MAX_CONFIG_SEEN_REPORTS {
             return Err(OrdstateError::validation(
-                "max_seen_reports exceeds maximum supported bound",
+                "max_seen_reports exceeds MAX_CONFIG_SEEN_REPORTS (67108864)",
             ));
         }
         Ok(())
