@@ -3550,3 +3550,101 @@ fn issue_147_degraded_bracket_closed_exit_covering_entry_terminates_and_purges()
             .expect("case must purge terminal entry order");
     }
 }
+
+#[test]
+fn issue_154_dual_fill_on_stop_trigger_cancels_resting_exit_remainder() {
+    let mut v = OrderBookVenue::try_new("AAPL", 0, 0, RegistryConfig::for_orders(64, [0x54; 16]))
+        .expect("venue");
+
+    // Entry Buy 5 @ 100 with two Sell StopLimit exits (OnFirstFill OCO).
+    let entry = v
+        .submit_limit("E154", Side::Buy, 5, 100, TimeInForce::Gtc, Timestamp(1))
+        .expect("entry");
+    let tp = make_child_140(
+        "TP154",
+        Side::Sell,
+        OrdType::StopLimit,
+        TimeInForce::Gtc,
+        0,
+        5,
+        Some(96),
+        Some(100),
+    );
+    let sl = make_child_140(
+        "SL154",
+        Side::Sell,
+        OrdType::StopLimit,
+        TimeInForce::Gtc,
+        0,
+        5,
+        Some(95),
+        Some(100),
+    );
+    let g = v
+        .register_bracket(
+            entry.order_key,
+            tp,
+            sl,
+            TriggerPolicy::OnFullFill,
+            OcoCancelPolicy::OnFirstFill,
+        )
+        .expect("register bracket");
+
+    // Fill entry so both StopLimit exits are submitted and parked off-book.
+    let _ = v
+        .submit_limit(
+            "FILL-E154",
+            Side::Sell,
+            5,
+            100,
+            TimeInForce::Ioc,
+            Timestamp(2),
+        )
+        .expect("fill entry");
+    let grp = v.contingent().get_group(g).expect("group");
+    assert_eq!(grp.status, GroupStatus::Active);
+    let tp_key = grp.legs[1].order_key.expect("tp bound");
+    let sl_key = grp.legs[2].order_key.expect("sl bound");
+
+    // Rest bids so TP fills 4/5 (leaving 1 at 96) and SL fills 5/5 when both stops trigger.
+    let _ = v
+        .submit_limit("BID-96", Side::Buy, 4, 96, TimeInForce::Gtc, Timestamp(3))
+        .expect("bid 96");
+    let _ = v
+        .submit_limit("BID-95", Side::Buy, 5, 95, TimeInForce::Gtc, Timestamp(4))
+        .expect("bid 95");
+
+    // Trigger both stops at reference price 100 -> DualFillAnomaly AND TP's remaining 1
+    // must be canceled from the book in the same cascade.
+    let (c_events, _) = v.evaluate_stops(100, Timestamp(5)).expect("evaluate stops");
+    assert!(
+        c_events.iter().any(
+            |ev| matches!(ev, ContingentEvent::DualFillAnomaly { group_id, .. } if *group_id == g)
+        ),
+        "expected DualFillAnomaly, got {c_events:?}"
+    );
+    assert_eq!(
+        v.contingent().get_group(g).expect("group").status,
+        GroupStatus::DualFillAnomaly
+    );
+
+    let tp_view = v.view(tp_key).expect("tp view");
+    assert_eq!(
+        tp_view.ord_status,
+        OrdStatus::Canceled,
+        "TP remainder must be canceled on DualFillAnomaly"
+    );
+    assert_eq!(tp_view.cum_executed.mantissa(), 4);
+
+    let sl_view = v.view(sl_key).expect("sl view");
+    assert_eq!(sl_view.ord_status, OrdStatus::Filled);
+    assert_eq!(sl_view.cum_executed.mantissa(), 5);
+
+    // A later Buy at 96 must NOT trade against any leftover TP remainder.
+    let late_buy = v
+        .submit_limit("LATE-BUY", Side::Buy, 5, 96, TimeInForce::Gtc, Timestamp(6))
+        .expect("late buy");
+    let late_view = v.view(late_buy.order_key).expect("late buy view");
+    assert_eq!(late_view.ord_status, OrdStatus::New);
+    assert_eq!(late_view.cum_executed.mantissa(), 0);
+}

@@ -467,7 +467,7 @@ impl ContingentOrchestrator {
             return Ok(out);
         }
 
-        let mut cleared = false;
+        let mut advance = false;
         if let Some(leg) = group.legs.iter_mut().find(|l| l.role == role)
             && leg.cancel_requested
             && !leg.is_terminal()
@@ -476,7 +476,7 @@ impl ContingentOrchestrator {
             if leg.cancel_retry_count < max_cancel_retries {
                 leg.cancel_retry_count = leg.cancel_retry_count.saturating_add(1);
                 leg.cancel_requested = false;
-                cleared = true;
+                advance = true;
                 out.events.push(ContingentEvent::CancelRejected {
                     group_id,
                     role,
@@ -484,6 +484,7 @@ impl ContingentOrchestrator {
                 });
             } else if !leg.cancel_failed {
                 leg.cancel_failed = true;
+                advance = true;
                 out.events.push(ContingentEvent::CancelFailed {
                     group_id,
                     role,
@@ -492,7 +493,7 @@ impl ContingentOrchestrator {
                 });
             }
         }
-        if !cleared {
+        if !advance {
             return Ok(out);
         }
 
@@ -857,8 +858,22 @@ impl ContingentOrchestrator {
             }
         };
         if is_dual_fill {
-            group.status = GroupStatus::DualFillAnomaly;
-            if let (Some(ka), Some(kb)) = (leg_a.order_key, leg_b.order_key) {
+            let order_keys = (leg_a.order_key, leg_b.order_key);
+            // Cancel any leg still open/working (e.g. a partially filled sibling or an
+            // OnFirstFill entry remainder) before transitioning to terminal DualFillAnomaly
+            // (#154). Build cancel ClOrdIds via `reemit_group_cancels` before mutating
+            // `group.status` so an Id error leaves group state untouched.
+            self.reemit_group_cancels(group_id, ts, out)?;
+            if let Some(group) = self.groups.get_mut(&group_id) {
+                for leg in &mut group.legs {
+                    if leg.order_key.is_none() {
+                        leg.spec = None;
+                        leg.is_closed = true;
+                    }
+                }
+                group.status = GroupStatus::DualFillAnomaly;
+            }
+            if let (Some(ka), Some(kb)) = order_keys {
                 out.events.push(ContingentEvent::DualFillAnomaly {
                     group_id,
                     leg_a: ka,
@@ -1427,6 +1442,15 @@ impl ContingentOrchestrator {
                 && sl.has_fill
                 && (oco_policy == OcoCancelPolicy::OnFirstFill
                     || bracket_exits_exceed_entry(&entry, &tp, &sl));
+            // Only suppress the interim `UnprotectedPosition` alert for a pending dual-fill
+            // anomaly when the sibling cancel is actively in flight (not failed) and the entry
+            // is already terminal so `finalize_bracket_terminal` will emit `DualFillAnomaly`
+            // as soon as the cancel resolves (#147, #154).
+            let pending_terminal_dual_fill = will_be_dual_fill
+                && group.status == GroupStatus::CancelingSibling
+                && entry.is_terminal()
+                && !tp.cancel_failed
+                && !sl.cancel_failed;
             let covers_entry = bracket_exits_cover_entry(trigger_policy, &entry, &tp, &sl);
             struct PendingResize {
                 idx: usize,
@@ -1436,10 +1460,8 @@ impl ContingentOrchestrator {
                 new_display_qty: FieldUpdate<NonZeroQty>,
                 new_min_qty: FieldUpdate<NonZeroQty>,
             }
-            let prev_notified = group.over_exec_notified_qty;
             let mut resizes: Vec<PendingResize> = Vec::new();
             let mut cancels: Vec<(usize, LegRole, OrderKey)> = Vec::new();
-            let mut any_over_executed = false;
             let mut group_still_over_executed = false;
             for idx in [1usize, 2usize] {
                 let leg = group.legs[idx];
@@ -1448,15 +1470,12 @@ impl ContingentOrchestrator {
                     && let (Some(key), Some(blueprint_qty)) = (leg.order_key, leg.blueprint_qty)
                 {
                     if entry.cum_executed.mantissa() <= 0 {
-                        let over = !will_be_dual_fill && leg.cum_executed.mantissa() > 0;
+                        let over = !pending_terminal_dual_fill && leg.cum_executed.mantissa() > 0;
                         if over {
                             group_still_over_executed = true;
                         }
                         if !leg.cancel_requested {
                             cancels.push((idx, leg.role, key));
-                            if over {
-                                any_over_executed = true;
-                            }
                         }
                         continue;
                     }
@@ -1468,7 +1487,7 @@ impl ContingentOrchestrator {
                         match remaining_qty_after_sibling(entry.cum_executed, sib.cum_executed) {
                             Some(rem) => sized_child_qty(rem, blueprint_qty),
                             None => {
-                                let over = !will_be_dual_fill
+                                let over = !pending_terminal_dual_fill
                                     && !covers_entry
                                     && (leg.cum_executed.mantissa() > 0
                                         || qty_gt_raw(
@@ -1482,9 +1501,6 @@ impl ContingentOrchestrator {
                                 }
                                 if !leg.cancel_requested {
                                     cancels.push((idx, leg.role, key));
-                                    if over {
-                                        any_over_executed = true;
-                                    }
                                 }
                                 continue;
                             }
@@ -1516,15 +1532,12 @@ impl ContingentOrchestrator {
                         desired.scale(),
                     ) {
                         std::cmp::Ordering::Greater => {
-                            let over = !will_be_dual_fill && !covers_entry;
+                            let over = !pending_terminal_dual_fill && !covers_entry;
                             if over {
                                 group_still_over_executed = true;
                             }
                             if !leg.cancel_requested {
                                 cancels.push((idx, leg.role, key));
-                                if over {
-                                    any_over_executed = true;
-                                }
                             }
                         }
                         std::cmp::Ordering::Equal => {
@@ -1575,28 +1588,14 @@ impl ContingentOrchestrator {
                         ts,
                     });
                 }
-                if any_over_executed && let Some(entry_key) = entry.order_key {
-                    let should_notify = prev_notified.is_none_or(|prev| {
-                        qty_ne_raw(
-                            prev.mantissa(),
-                            prev.scale(),
-                            entry.cum_executed.mantissa(),
-                            entry.cum_executed.scale(),
-                        )
-                    });
-                    if should_notify {
-                        if let Some(g) = self.groups.get_mut(&group_id) {
-                            g.over_exec_notified_qty = Some(entry.cum_executed);
-                        }
-                        out.events.push(ContingentEvent::UnprotectedPosition {
-                            group_id,
-                            entry_key,
-                            executed_qty: entry.cum_executed,
-                        });
-                    }
+            }
+            if group_still_over_executed {
+                if let Some(entry_key) = entry.order_key
+                    && let Some(g) = self.groups.get_mut(&group_id)
+                {
+                    emit_unprotected_if_new(g, group_id, entry_key, entry.cum_executed, out);
                 }
-            } else if !group_still_over_executed
-                && !bracket_exits_exceed_entry(&entry, &tp, &sl)
+            } else if !bracket_exits_exceed_entry(&entry, &tp, &sl)
                 && let Some(g) = self.groups.get_mut(&group_id)
             {
                 g.over_exec_notified_qty = None;
