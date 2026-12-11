@@ -2165,7 +2165,34 @@ impl ClientRegistry {
                 next.cum_reported = total_rc;
             }
             if terms_wm == WatermarkOrder::ApplyFull {
-                next.reported_leaves = rescaled_rl;
+                let conflicting_zero_leaves = !next.closure.is_closed()
+                    && rescaled_rl == Some(RawQty::ZERO)
+                    && matches!(
+                        reported_status.and_then(|rs| rs.to_ord_status()),
+                        Some(
+                            OrdStatus::New
+                                | OrdStatus::PartiallyFilled
+                                | OrdStatus::PendingNew
+                                | OrdStatus::PendingCancel
+                                | OrdStatus::PendingReplace
+                        )
+                    )
+                    && scaled_cmp_i64(
+                        next.cum_reported.max(next.cum_accounted).get(),
+                        next.acct_qty_scale,
+                        next.order_qty.get(),
+                        next.accepted_qty_scale,
+                    ) == Ordering::Less;
+                if conflicting_zero_leaves {
+                    next.reported_leaves = None;
+                    next.needs_reconciliation = true;
+                    staged.push(ClientOutput::QueryOrder {
+                        order_key: key,
+                        reason: QueryReason::ReconciliationRequired,
+                    })?;
+                } else {
+                    next.reported_leaves = rescaled_rl;
+                }
             }
             if next.cum_adjustments != 0 {
                 next.reported_avg_px = reported_avg_px;
@@ -2285,7 +2312,24 @@ impl ClientRegistry {
                         if er.evicted_self {
                             next.history_incomplete = true;
                         }
-                        if next.cum_baseline.get() > 0
+                        // Attribute a fill to the pre-reset cumulative baseline only when it is
+                        // NOT provably post-reset by observation boundary relative to the terms
+                        // watermark (set by `OnReplaced { resets_cum_baseline: true }`), still
+                        // fits within the pre-reset baseline deficit, and does not report a
+                        // post-reset cumulative total above the baseline (#155, #158).
+                        // When no comparable boundary is available, fall back conservatively to
+                        // the deficit + reported_cum check so boundaryless pre-reset backfills
+                        // continue to reconcile cleanly on bust.
+                        let provably_post_reset = matches!(
+                            (next.last_terms_boundary, obs_boundary),
+                            (Some(tb), Some(ob))
+                                if matches!(
+                                    ob.cmp_in_epoch(tb),
+                                    Some(Ordering::Greater | Ordering::Equal)
+                                )
+                        );
+                        if !provably_post_reset
+                            && next.cum_baseline.get() > 0
                             && next.cum_accounted <= next.cum_baseline
                             && rescaled_rc.is_none_or(|rc| rc <= next.cum_baseline)
                         {
@@ -5276,6 +5320,34 @@ fn apply_correction_reported_status(
                     order_key: key,
                     deadline_rev: next.deadline_rev,
                     expire_at: exp,
+                })?;
+            }
+        }
+        Some(
+            OrdStatus::New
+            | OrdStatus::PartiallyFilled
+            | OrdStatus::PendingNew
+            | OrdStatus::PendingCancel
+            | OrdStatus::PendingReplace,
+        ) if wm != WatermarkOrder::Stale
+            && !next.closure.is_closed()
+            && reported_leaves.is_some_and(|rl| rl.mantissa() == 0) =>
+        {
+            let (eff_cum, _) = next.client_effective_quantities();
+            if scaled_cmp_i64(
+                eff_cum.get(),
+                next.acct_qty_scale,
+                next.order_qty.get(),
+                next.accepted_qty_scale,
+            ) == Ordering::Less
+            {
+                if next.reported_leaves == Some(RawQty::ZERO) {
+                    next.reported_leaves = None;
+                }
+                next.needs_reconciliation = true;
+                staged.push(ClientOutput::ReconciliationRequired {
+                    order_key: key,
+                    reason: ReconcileReason::ConflictingCorrection,
                 })?;
             }
         }
