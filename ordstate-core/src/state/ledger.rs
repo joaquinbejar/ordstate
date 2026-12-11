@@ -952,6 +952,21 @@ impl LedgerPool {
         }
     }
 
+    /// Marks a single active [`ExecEntry`] as covered by `cum_baseline` in `O(1)` time.
+    ///
+    /// Used when a late pre-reset execution arrives after `OnReplaced { resets_cum_baseline: true }`
+    /// and fills into the pre-reset baseline deficit (`cum_accounted <= cum_baseline`).
+    #[inline]
+    pub fn mark_exec_in_baseline(&mut self, exec_slot: u32) {
+        if let Some(s) = self.exec_slots.get_mut(exec_slot as usize)
+            && let Some(entry) = s.entry.as_ref()
+            && let Some(h) = self.per_order.get(entry.order_key.slot_index() as usize)
+            && h.baseline_epoch > 0
+        {
+            s.baseline_epoch = h.baseline_epoch - 1;
+        }
+    }
+
     /// Checks that widening all active [`ExecEntry`] quantities for `order_slot` by
     /// `qty_delta` decimal places will not overflow `i64`.
     ///

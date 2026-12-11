@@ -478,7 +478,7 @@ fn issue_139_item1_variants_zero_at_scale12_small_order_and_genuine_overflow_pre
     let v5 = reg.get_order(k5).expect("v5");
     assert_eq!(v5.accepted_qty_scale, 1);
     assert_eq!(v5.acct_qty_scale, 0);
-    assert_eq!(v5.leaves_qty, qty(101, 0)); // ceil(100.5) at scale 0, NOT 1005!
+    assert_eq!(v5.leaves_qty, qty(1005, 1)); // exact 100.5 at accepted_qty_scale (Issue #155)
 
     reg.check_invariants().expect("invariants");
 }

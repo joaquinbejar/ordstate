@@ -218,6 +218,55 @@ impl OrderState {
         (effective_cum, effective_leaves)
     }
 
+    /// Computes the exact effective leaves quantity as a scaled [`Qty`] on the **client** side.
+    ///
+    /// When `reported_leaves` is absent and `accepted_qty_scale > acct_qty_scale`, computes
+    /// `order_qty - effective_cum` at `accepted_qty_scale` so fractional remainders such as
+    /// `1.5 - 1 = 0.5` are returned exactly instead of rounded up to `acct_qty_scale`. Falls back
+    /// to the ceiling-rounded `acct_qty_scale` representation only if the exact difference
+    /// overflows `i64`.
+    #[inline]
+    #[must_use]
+    pub fn client_effective_leaves_qty(&self) -> Qty {
+        if self.closure.is_closed() {
+            return Qty::try_new(0, self.acct_qty_scale).unwrap_or(Qty::ZERO);
+        }
+        if let Some(rep_leaves) = self.reported_leaves {
+            return Qty::try_new(rep_leaves.get(), self.acct_qty_scale).unwrap_or(Qty::ZERO);
+        }
+        let (effective_cum, _) = self.client_effective_quantities();
+        if self.acct_qty_scale >= self.accepted_qty_scale {
+            let delta = self.acct_qty_scale - self.accepted_qty_scale;
+            let factor = crate::types::fixed::pow10_i128(delta).unwrap_or(1);
+            let order_qty_128 = i128::from(self.order_qty.get()) * factor;
+            let cum_128 = i128::from(effective_cum.get());
+            let raw = if order_qty_128 > cum_128 {
+                let diff = order_qty_128 - cum_128;
+                i64::try_from(diff).unwrap_or(i64::MAX)
+            } else {
+                0
+            };
+            Qty::try_new(raw, self.acct_qty_scale).unwrap_or(Qty::ZERO)
+        } else {
+            let delta = self.accepted_qty_scale - self.acct_qty_scale;
+            let factor = crate::types::fixed::pow10_i128(delta).unwrap_or(1);
+            let order_qty_128 = i128::from(self.order_qty.get());
+            let cum_128 = i128::from(effective_cum.get()) * factor;
+            if order_qty_128 > cum_128 {
+                let diff = order_qty_128 - cum_128;
+                if let Ok(exact) = i64::try_from(diff) {
+                    Qty::try_new(exact, self.accepted_qty_scale).unwrap_or(Qty::ZERO)
+                } else {
+                    let ceil_at_acct = (diff + factor - 1) / factor;
+                    let raw = i64::try_from(ceil_at_acct).unwrap_or(i64::MAX);
+                    Qty::try_new(raw, self.acct_qty_scale).unwrap_or(Qty::ZERO)
+                }
+            } else {
+                Qty::try_new(0, self.acct_qty_scale).unwrap_or(Qty::ZERO)
+            }
+        }
+    }
+
     /// Returns `order_qty` scaled to `acct_qty_scale` if `acct_qty_scale >= accepted_qty_scale`,
     /// or `None` on overflow or if `accepted_qty_scale > acct_qty_scale`.
     #[inline]
@@ -316,10 +365,11 @@ impl OrderState {
         seen_reports_remaining: u32,
     ) -> OrderView {
         let (_, leaves) = self.venue_effective_quantities();
+        let leaves_qty = Qty::try_new(leaves.get(), self.acct_qty_scale).unwrap_or(Qty::ZERO);
         self.build_view(
             order_key,
             self.project_venue_ord_status(),
-            leaves,
+            leaves_qty,
             ledger_remaining_share,
             seen_reports_remaining,
         )
@@ -334,11 +384,11 @@ impl OrderState {
         ledger_remaining_share: u32,
         seen_reports_remaining: u32,
     ) -> OrderView {
-        let (_, leaves) = self.client_effective_quantities();
+        let leaves_qty = self.client_effective_leaves_qty();
         self.build_view(
             order_key,
             self.project_client_ord_status(),
-            leaves,
+            leaves_qty,
             ledger_remaining_share,
             seen_reports_remaining,
         )
@@ -381,7 +431,7 @@ impl OrderState {
         &self,
         order_key: OrderKey,
         ord_status: OrdStatus,
-        leaves_qty: RawQty,
+        leaves: Qty,
         ledger_remaining_share: u32,
         seen_reports_remaining: u32,
     ) -> OrderView {
@@ -392,7 +442,6 @@ impl OrderState {
             Qty::try_new(self.cum_accounted.get(), self.acct_qty_scale).unwrap_or(Qty::ZERO);
         let cum_reported =
             Qty::try_new(self.cum_reported.get(), self.acct_qty_scale).unwrap_or(Qty::ZERO);
-        let leaves = Qty::try_new(leaves_qty.get(), self.acct_qty_scale).unwrap_or(Qty::ZERO);
         let avg_px = self.avg_px().ok().flatten();
 
         OrderView {
