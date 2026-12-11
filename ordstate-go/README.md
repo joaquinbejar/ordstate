@@ -15,7 +15,7 @@ Idiomatic Go bindings for `ordstate` over the frozen C ABI `1.0` (`ordstate.h` +
 
 `ordstate-go` links against `libordstate` via `pkg-config` (`ordstate.pc`). You can either:
 
-1. **Download a prebuilt archive** from [GitHub Releases](https://github.com/joaquinbejar/ordstate/releases) (`ordstate-abi1.0-v1.0.0-<target>.tar.gz`) and generate `ordstate.pc` from [`ordstate.pc.in`](ordstate.pc.in), or
+1. **Download a prebuilt archive** from [GitHub Releases](https://github.com/joaquinbejar/ordstate/releases) (`ordstate-abi1.0-v1.3.0-<target>.tar.gz`) and generate `ordstate.pc` from [`ordstate.pc.in`](ordstate.pc.in), or
 2. **Build from source** in this repository:
 
 ```bash

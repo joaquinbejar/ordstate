@@ -1205,17 +1205,18 @@ fn issue_84_venue_import_rejects_invalid_notional() {
         .expect_err("i128::MAX notional must be rejected");
     assert!(matches!(err, OrdstateError::Math(_)), "got {err:?}");
 
-    // 2. Negative notional must be rejected.
+    // 2. Huge negative notional that overflows avg_px (i128::MIN with cum = 1) must be rejected.
+    //    (Valid negative notionals from credit combos/spreads are permitted per #110.)
     let err = venue
         .apply(
             VenueInput::VenueImportOrder {
-                snapshot: base_snap("IMP-NEG", 1, -12345),
+                snapshot: base_snap("IMP-MIN", 1, i128::MIN),
                 ts: Timestamp(2),
             },
             &mut out,
         )
-        .expect_err("negative notional must be rejected");
-    assert!(matches!(err, OrdstateError::Validation(_)), "got {err:?}");
+        .expect_err("i128::MIN notional must be rejected");
+    assert!(matches!(err, OrdstateError::Math(_)), "got {err:?}");
 
     // 3. Non-zero notional with cum_executed == 0 must be rejected.
     let err = venue

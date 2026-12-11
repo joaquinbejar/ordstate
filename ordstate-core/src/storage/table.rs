@@ -218,6 +218,42 @@ impl<K: TableKey, V: Copy> OpenAddrTable<K, V> {
         None
     }
 
+    /// Looks up `key` mutably in expected `O(1)` time.
+    #[inline]
+    pub fn get_mut(&mut self, key: &K) -> Option<&mut V> {
+        if self.buckets.is_empty() {
+            return None;
+        }
+        let hash = key.keyed_hash(self.k0, self.k1);
+        self.get_mut_hashed(key, hash)
+    }
+
+    /// Looks up `key` mutably using a precomputed `hash` from [`Self::hash_key`].
+    #[inline]
+    pub fn get_mut_hashed(&mut self, key: &K, hash: u64) -> Option<&mut V> {
+        if self.buckets.is_empty() {
+            return None;
+        }
+        let mut idx = (hash as usize) & self.mask;
+        let len = self.buckets.len();
+        for _ in 0..len {
+            let found = match self.buckets.get(idx).and_then(|b| b.as_ref()) {
+                None => return None,
+                Some(b) if b.hash == hash && b.key == *key => true,
+                Some(_) => false,
+            };
+            if found {
+                return self
+                    .buckets
+                    .get_mut(idx)
+                    .and_then(|b| b.as_mut())
+                    .map(|b| &mut b.value);
+            }
+            idx = (idx + 1) & self.mask;
+        }
+        None
+    }
+
     /// Inserts `(key, value)` or updates an existing entry's value, returning the previous value.
     ///
     /// # Errors

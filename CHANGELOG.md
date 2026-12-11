@@ -6,10 +6,13 @@ All notable changes to `ordstate` are documented in this file.
 
 Feature, hardening, and polyglot parity release on **C ABI `1.0`** and **Replay Schema `v4`** (MSRV **Rust `1.90.0`**), resolving **#50–#105** across every crate and binding.
 
-### Breaking / Migration Notes (#62, #92, #98)
-`ordstate-core` and **C ABI `1.0`** remain strictly backwards-compatible with `1.0.0`–`1.2.1` at the API and binary ABI level.
-- **Replay Schema `v4` (`REPLAY_SCHEMA_VERSION = 4`, #98)**: Explicitly rejects `v0`–`v3` (`1.0.0`–`1.2.1`) input logs with `ReplayError::UnsupportedSchemaVersion { found: 3, expected: 4 }` before mutating state because reducer state transitions changed (e.g., #82 clears pending requests/aliases on non-authoritative closing snapshots).
+### Breaking / Migration Notes (#62, #92, #98, #111, #121)
+**C ABI `1.0`** remains binary-compatible with `1.0.0`–`1.2.1`, and `ordstate-core` retains Rust API compatibility with the following behaviour changes:
+- **Behaviour changes in `ordstate-core`**:
+  - **Replay Schema `v4` (`REPLAY_SCHEMA_VERSION = 4`, #98)**: Explicitly rejects `v0`–`v3` (`1.0.0`–`1.2.1`) input logs with `ReplayError::UnsupportedSchemaVersion { found: 3, expected: 4 }` before mutating state because reducer state transitions changed (e.g., #82 clears pending requests/aliases on non-authoritative closing snapshots).
+  - **`RegistryConfig` capacity upper bounds (#84, #111)**: `validate_venue` / `validate_client` now enforce upper bounds (`MAX_CONFIG_ORDERS = 16_777_216`, `MAX_CONFIG_ALIASES = 67_108_864`, `MAX_CONFIG_ALIASES_PER_ORDER = 4_096`, `MAX_CONFIG_RETIRED_RING_SLOTS = 67_108_864` for `max_orders * max_aliases_per_order`, `MAX_CONFIG_LEDGER_ENTRIES = 67_108_864`, `MAX_CONFIG_SEEN_REPORTS = 67_108_864`) so oversized untrusted configurations return a validation error (with the exceeded limit named in both Rust errors and C ABI diagnostics) instead of aborting on OOM. Configurations above these bounds that `1.2.1` accepted will now fail validation at registry creation.
 - **`ordstate-contingent`**:
+  - `MultiLegStatus::LeggedOut.is_terminal()` now returns `false` (previously `true` in `1.2.1`); hosts purging terminal strategies should check `MultiLegOrder::is_terminal()` instead, which accounts for whether all legs have reached closure (#87, #121).
   - `ContingentOrchestrator::with_id_prefix`, `ContingentOrchestrator::with_config`, `MultiLegTracker::with_id_prefix`, and `MultiLegTracker::with_config` now return `Result<Self, _>` and reject empty prefixes or prefixes longer than 17 bytes (orchestrator) / 22 bytes (multi-leg) (#61).
   - `OrchestratorConfig` and `MultiLegConfig` added `max_cancel_retries: u32` (#58).
   - `LegState` and `MultiLegLegState` added `cancel_pending_observed: bool`, `cancel_retry_count: u32`, and `cancel_failed: bool` (#58).
@@ -22,7 +25,7 @@ Feature, hardening, and polyglot parity release on **C ABI `1.0`** and **Replay 
 
 ### Added
 - **`ordstate-go`**: Full `PriceSpec` (`Trail`/`Peg`) support on `VenueNewOrder` and `ClientNewOrder`, `ObsBoundary` support across `OrderSnapshot` (import/export) and client fact inputs (#99), `ClientExecution` / `OnExecutionReport` with explicit `FreshnessProven` and broker-reported totals (#103), plus complete lifecycle coverage (`lifecycle.go`) across `VenueRegistry` and `ClientRegistry` with full `Output` payload decoding and enriched `OrderView` (#90).
-- **`ordstate-py`**: Tri-state `CLEAR` sentinel for `client_replace_request`, `send_replace`, `on_replaced`, and `on_restated` (`display_qty`, `min_qty`, `expire_at`, `price_spec`) (#85); `ObsBoundary` class and optional `obs_boundary` parameter across `OrderSnapshot` (including `export_order`) and client facts (#102); `price_spec` support across inputs/views/terms, full `replace_terms` in `send_replace_request`, scale-normalized `__hash__`/pickle/copy on `Price` & `Qty`, and complete `_ordstate.pyi` type stubs (#66, #86).
+- **`ordstate-py`**: Tri-state `CLEAR` sentinel for `client_replace_request`, `send_replace`, and `on_replaced` (`display_qty`, `min_qty`, `expire_at`, `price_spec`) and for `on_restated` (`new_display_qty`, `new_min_qty`, `new_price_spec`) (#85, #121); `ObsBoundary` class and optional `obs_boundary` parameter across `OrderSnapshot` (including `export_order`) and client facts (#102); `price_spec` support across inputs/views/terms, full `replace_terms` in `send_replace_request`, scale-normalized `__hash__`/pickle/copy on `Price` & `Qty`, and complete `_ordstate.pyi` type stubs (#66, #86).
 - **`ordstate-contingent`**: `MAX_MULTILEG_LEGS` (`65_535`) bound and `MultiLegTracker::on_cancel_rejected_with_event` + `drain_pending_events()` (#87).
 - **`ordstate-orderbook`**: Deterministic `BridgeClock` + `expire_due(now)` with buffered exactly-once expiry delivery across failed calls, `try_new_with_id_prefix`, `drain_pending_events()`, and dedicated CI job (`OrderBook-rs bridge`) in `.github/workflows/ci.yml` (#54, #55, #77).
 
@@ -35,6 +38,10 @@ Feature, hardening, and polyglot parity release on **C ABI `1.0`** and **Replay 
   - Validated `VenueImportOrder` notional and added fallible `try_reserve_exact` + capacity upper bounds so oversized `create` configs return errors instead of aborting (#84).
   - Set `ordstate-ffi` shared library SONAME / `install_name` major version to `1` (`libordstate.so.1` / `@rpath/libordstate.1.dylib`) and staged versioned symlinks in `release.yml` (#91).
   - Fixed `README.md` Rust Quick Start (with doctest), single-feature test builds, rustdoc links, and C header enum range comments (#93).
+  - Allowed negative notional on `VenueImportOrder` so credit-spread / negative-price snapshots round-trip cleanly through `export_order` → `VenueImportOrder` (#110).
+  - Replaced the `O(max_aliases_per_order)` retired-alias ring duplicate scan with an `O(1)` hash-table flag check, optimized `purge_order` to `O(retired_len)`, and surfaced exact `RegistryConfig` limit names in validation errors and C ABI creation diagnostics (#111).
+  - Made `ClientRegistry` execution/correction notional widening order-independent across disparate price scales, stopped `AdoptOrder` from widening `term_price_scale` to `avg_px.scale()`, and emitted `Gap` + `AllOrNonePartialClosure` on non-authoritative closing `OnOrderSnapshot` (#112).
+  - Updated `README.md`, `ordstate-go/README.md`, `REPLAY_SCHEMA_VERSION` rustdoc, and `CHANGELOG.md` for `1.3.0` (#121).
 - **`ordstate-contingent`**:
   - Kept `TriggerPolicy::OnFirstFill` groups alive while `Entry` remains open, resized exits down on trade busts, and clamped `display_qty`/`min_qty` (#57); observed `has_pending_cancel` before retrying and bounded retries (#58); fixed `OnFullFill` OCO single-leg fill during `cancel_group` and single protective leg closure (`Degraded`) (#59); processed post-terminal trade busts/price corrections in `MultiLegTracker` (#60); validated `id_prefix` atomically (#61); covered partially filled protective exit cancel, entry bust below exit fills, and `cancel_group` with filled entry (#78); aligned `LeggedOut` terminal/purge semantics and coalesced cancel-reject retry (#87); canceled open OTO/Bracket exits on entry bust to zero under `OnFirstFill` and resized/canceled exits on entry busts under `OnFullFill` (#105).
 - **`ordstate-orderbook`**:
