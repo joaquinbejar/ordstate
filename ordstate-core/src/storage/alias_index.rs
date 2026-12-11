@@ -21,6 +21,21 @@ pub enum AliasNamespace {
     VenueOrderId,
 }
 
+/// One alias mutation step in a client counterparty-fact commit sequence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AliasOp {
+    /// Calls [`AliasIndex::bind_venue_order_id`].
+    BindVenue(VenueOrderId),
+    /// Calls [`AliasIndex::rotate_active_cl_ord_id`].
+    RotateActiveCl(ClOrdId),
+    /// Calls [`AliasIndex::bind_extra_cl_ord_id`].
+    BindExtraCl(ClOrdId),
+    /// Calls [`AliasIndex::retire_pending_replace`].
+    RetirePendingReplace,
+    /// Calls [`AliasIndex::retire_pending_cancel`].
+    RetirePendingCancel,
+}
+
 #[derive(Debug, Clone, Copy)]
 struct RetiredNode {
     ns: AliasNamespace,
@@ -150,6 +165,320 @@ impl AliasIndex {
     #[must_use]
     pub const fn venue_len(&self) -> usize {
         self.venue_table.len()
+    }
+
+    /// Returns `true` if `key` currently has an active `ClOrdId` registered in `per_order`.
+    #[inline]
+    #[must_use]
+    pub fn has_active_cl_ord_id(&self, key: OrderKey) -> bool {
+        self.per_order
+            .get(key.slot_index() as usize)
+            .is_some_and(|m| m.active_cl.is_some())
+    }
+
+    /// Dry-runs a sequence of [`AliasOp`]s on `key` without mutating `self`.
+    ///
+    /// Returns `true` if any operation in `ops` would fail with
+    /// [`StorageError::CapacityExceeded`], accounting for active rotations,
+    /// pending retirements, and per-order retired-ring evictions in exact commit order.
+    #[must_use]
+    pub fn would_exceed_capacity(&self, key: OrderKey, ops: &[AliasOp]) -> bool {
+        if ops.is_empty() {
+            return false;
+        }
+        let mut v_ops = 0usize;
+        let mut c_ops = 0usize;
+        for op in ops {
+            match op {
+                AliasOp::BindVenue(_) => v_ops += 1,
+                AliasOp::RotateActiveCl(_) | AliasOp::BindExtraCl(_) => c_ops += 1,
+                AliasOp::RetirePendingReplace | AliasOp::RetirePendingCancel => {}
+            }
+        }
+        // Fast path: when both tables have enough free slots for the worst case
+        // without relying on any eviction, no op can hit capacity.
+        if self.has_venue_capacity(v_ops) && self.has_cl_capacity(c_ops) {
+            return false;
+        }
+
+        let slot = key.slot_index() as usize;
+        let Some(&mut_meta) = self.per_order.get(slot) else {
+            return false;
+        };
+        let mut meta = mut_meta;
+        let mut cl_free = self.cl_table.free_len();
+        let mut venue_free = self.venue_table.free_len();
+        let cap = self.max_aliases_per_order;
+        let base = slot * cap;
+
+        // Stack-allocated virtual overlays for ring writes and table insertions/removals.
+        // Every counterparty-fact handler issues at most 6 alias ops.
+        let mut ring_overrides: [(usize, Option<RetiredNode>); 8] = [(0, None); 8];
+        let mut ring_ov_len = 0usize;
+        let mut table_journal: [Option<(AliasNamespace, ExtId, bool)>; 16] = [None; 16];
+        let mut journal_len = 0usize;
+
+        let lookup = |ns: AliasNamespace,
+                      ext: ExtId,
+                      journal: &[Option<(AliasNamespace, ExtId, bool)>],
+                      jlen: usize|
+         -> Option<OrderKey> {
+            for i in (0..jlen).rev() {
+                if let Some(Some((jns, jid, present))) = journal.get(i)
+                    && *jns == ns
+                    && *jid == ext
+                {
+                    return if *present { Some(key) } else { None };
+                }
+            }
+            match ns {
+                AliasNamespace::ClOrdId => self.cl_table.get(&ext),
+                AliasNamespace::VenueOrderId => self.venue_table.get(&ext),
+            }
+        };
+
+        let push_journal = |journal: &mut [Option<(AliasNamespace, ExtId, bool)>; 16],
+                            jlen: &mut usize,
+                            ns: AliasNamespace,
+                            ext: ExtId,
+                            present: bool| {
+            if let Some(slot_ref) = journal.get_mut(*jlen) {
+                *slot_ref = Some((ns, ext, present));
+                *jlen += 1;
+            }
+        };
+
+        let sim_push_retired = |meta: &mut OrderAliasMeta,
+                                cl_free: &mut usize,
+                                venue_free: &mut usize,
+                                ring_overrides: &mut [(usize, Option<RetiredNode>); 8],
+                                ring_ov_len: &mut usize,
+                                journal: &mut [Option<(AliasNamespace, ExtId, bool)>; 16],
+                                jlen: &mut usize,
+                                ns: AliasNamespace,
+                                id: ExtId| {
+            if cap == 0 {
+                if lookup(ns, id, journal, *jlen).is_some() {
+                    match ns {
+                        AliasNamespace::ClOrdId => *cl_free += 1,
+                        AliasNamespace::VenueOrderId => *venue_free += 1,
+                    }
+                    push_journal(journal, jlen, ns, id, false);
+                }
+                return;
+            }
+            let still_pinned = match ns {
+                AliasNamespace::ClOrdId => {
+                    meta.active_cl.map(|x| *x.as_ext_id()) == Some(id)
+                        || meta.pending_cancel.map(|x| *x.as_ext_id()) == Some(id)
+                        || meta.pending_replace.map(|x| *x.as_ext_id()) == Some(id)
+                }
+                AliasNamespace::VenueOrderId => {
+                    meta.active_venue.map(|x| *x.as_ext_id()) == Some(id)
+                }
+            };
+            if still_pinned {
+                return;
+            }
+
+            let write_pos = if (meta.retired_len as usize) < cap {
+                let pos = ((meta.retired_head as usize) + (meta.retired_len as usize)) % cap;
+                meta.retired_len += 1;
+                pos
+            } else {
+                let pos = meta.retired_head as usize;
+                #[allow(clippy::cast_possible_truncation)]
+                {
+                    meta.retired_head = ((pos + 1) % cap) as u32;
+                }
+                let mut evicted = self.retired_ring.get(base + pos).copied().flatten();
+                for i in (0..*ring_ov_len).rev() {
+                    if let Some(&(ov_pos, ov_node)) = ring_overrides.get(i)
+                        && ov_pos == pos
+                    {
+                        evicted = ov_node;
+                        break;
+                    }
+                }
+                if let Some(ev) = evicted {
+                    let evicted_pinned = match ev.ns {
+                        AliasNamespace::ClOrdId => {
+                            meta.active_cl.map(|x| *x.as_ext_id()) == Some(ev.id)
+                                || meta.pending_cancel.map(|x| *x.as_ext_id()) == Some(ev.id)
+                                || meta.pending_replace.map(|x| *x.as_ext_id()) == Some(ev.id)
+                        }
+                        AliasNamespace::VenueOrderId => {
+                            meta.active_venue.map(|x| *x.as_ext_id()) == Some(ev.id)
+                        }
+                    };
+                    if !evicted_pinned && lookup(ev.ns, ev.id, journal, *jlen).is_some() {
+                        match ev.ns {
+                            AliasNamespace::ClOrdId => *cl_free += 1,
+                            AliasNamespace::VenueOrderId => *venue_free += 1,
+                        }
+                        push_journal(journal, jlen, ev.ns, ev.id, false);
+                    }
+                }
+                pos
+            };
+
+            if let Some(ov_slot) = ring_overrides.get_mut(*ring_ov_len) {
+                *ov_slot = (write_pos, Some(RetiredNode { ns, id }));
+                *ring_ov_len += 1;
+            }
+        };
+
+        for &op in ops {
+            match op {
+                AliasOp::BindVenue(vid) => {
+                    let ext = *vid.as_ext_id();
+                    match lookup(
+                        AliasNamespace::VenueOrderId,
+                        ext,
+                        &table_journal,
+                        journal_len,
+                    ) {
+                        Some(existing) if existing != key => {
+                            // DuplicateVenueOrderId (not capacity): no mutation.
+                            continue;
+                        }
+                        Some(_) => {}
+                        None => {
+                            if venue_free == 0 {
+                                return true;
+                            }
+                            venue_free -= 1;
+                            push_journal(
+                                &mut table_journal,
+                                &mut journal_len,
+                                AliasNamespace::VenueOrderId,
+                                ext,
+                                true,
+                            );
+                        }
+                    }
+                    let prev = meta.active_venue.replace(vid).filter(|p| *p != vid);
+                    if let Some(old) = prev {
+                        sim_push_retired(
+                            &mut meta,
+                            &mut cl_free,
+                            &mut venue_free,
+                            &mut ring_overrides,
+                            &mut ring_ov_len,
+                            &mut table_journal,
+                            &mut journal_len,
+                            AliasNamespace::VenueOrderId,
+                            *old.as_ext_id(),
+                        );
+                    }
+                }
+                AliasOp::RotateActiveCl(new_active) => {
+                    let ext = *new_active.as_ext_id();
+                    match lookup(AliasNamespace::ClOrdId, ext, &table_journal, journal_len) {
+                        Some(existing) if existing != key => {
+                            // DuplicateClOrdId (not capacity): no mutation.
+                            continue;
+                        }
+                        Some(_) => {}
+                        None => {
+                            if cl_free == 0 {
+                                return true;
+                            }
+                            cl_free -= 1;
+                            push_journal(
+                                &mut table_journal,
+                                &mut journal_len,
+                                AliasNamespace::ClOrdId,
+                                ext,
+                                true,
+                            );
+                        }
+                    }
+                    if meta.pending_replace == Some(new_active) {
+                        meta.pending_replace = None;
+                    }
+                    let prev = meta
+                        .active_cl
+                        .replace(new_active)
+                        .filter(|p| *p != new_active);
+                    if let Some(old) = prev {
+                        sim_push_retired(
+                            &mut meta,
+                            &mut cl_free,
+                            &mut venue_free,
+                            &mut ring_overrides,
+                            &mut ring_ov_len,
+                            &mut table_journal,
+                            &mut journal_len,
+                            AliasNamespace::ClOrdId,
+                            *old.as_ext_id(),
+                        );
+                    }
+                }
+                AliasOp::BindExtraCl(cl) => {
+                    let ext = *cl.as_ext_id();
+                    match lookup(AliasNamespace::ClOrdId, ext, &table_journal, journal_len) {
+                        Some(_) => {}
+                        None => {
+                            if cl_free == 0 {
+                                return true;
+                            }
+                            cl_free -= 1;
+                            push_journal(
+                                &mut table_journal,
+                                &mut journal_len,
+                                AliasNamespace::ClOrdId,
+                                ext,
+                                true,
+                            );
+                            sim_push_retired(
+                                &mut meta,
+                                &mut cl_free,
+                                &mut venue_free,
+                                &mut ring_overrides,
+                                &mut ring_ov_len,
+                                &mut table_journal,
+                                &mut journal_len,
+                                AliasNamespace::ClOrdId,
+                                ext,
+                            );
+                        }
+                    }
+                }
+                AliasOp::RetirePendingReplace => {
+                    if let Some(id) = meta.pending_replace.take() {
+                        sim_push_retired(
+                            &mut meta,
+                            &mut cl_free,
+                            &mut venue_free,
+                            &mut ring_overrides,
+                            &mut ring_ov_len,
+                            &mut table_journal,
+                            &mut journal_len,
+                            AliasNamespace::ClOrdId,
+                            *id.as_ext_id(),
+                        );
+                    }
+                }
+                AliasOp::RetirePendingCancel => {
+                    if let Some(id) = meta.pending_cancel.take() {
+                        sim_push_retired(
+                            &mut meta,
+                            &mut cl_free,
+                            &mut venue_free,
+                            &mut ring_overrides,
+                            &mut ring_ov_len,
+                            &mut table_journal,
+                            &mut journal_len,
+                            AliasNamespace::ClOrdId,
+                            *id.as_ext_id(),
+                        );
+                    }
+                }
+            }
+        }
+
+        false
     }
 
     /// Binds and pins the initial active `ClOrdId` for a newly allocated order.
