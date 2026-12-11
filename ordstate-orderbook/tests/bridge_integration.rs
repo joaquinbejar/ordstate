@@ -2606,3 +2606,72 @@ fn issue_115_passive_limit_rejected_when_shared_ledger_pool_exhausted() {
     ));
     assert_eq!(v.book().best_bid(), None);
 }
+
+#[test]
+fn issue_126_register_multileg_prevalidates_seed_scale_atomically() {
+    let mut v = OrderBookVenue::try_new("X", 0, 12, RegistryConfig::for_orders(32, [0xC6; 16]))
+        .expect("venue");
+    let a = v
+        .submit_limit("ML-A", Side::Sell, 2, 100, TimeInForce::Gtc, Timestamp(1))
+        .expect("sell A");
+    let b = v
+        .submit_market("ML-B", Side::Buy, 1, Timestamp(2))
+        .expect("buy B");
+    assert_eq!(b.trade_count, 1);
+
+    let inst = InstrumentId::try_new(b"X").expect("inst");
+    // Unwidenable target_qty (i64::MAX at scale 0 vs cum_executed at scale 12) must fail
+    // BEFORE binding any legs.
+    let err = v
+        .register_multileg(&[
+            MultiLegLegSpec {
+                order_key: a.order_key,
+                instrument_id: inst,
+                side: Side::Sell,
+                ratio: 1,
+                target_qty: NonZeroQty::try_new(i64::MAX, 0).expect("max"),
+            },
+            MultiLegLegSpec {
+                order_key: b.order_key,
+                instrument_id: inst,
+                side: Side::Buy,
+                ratio: 1,
+                target_qty: NonZeroQty::try_new(1, 12).expect("one"),
+            },
+        ])
+        .expect_err("scale overflow must fail");
+    assert!(matches!(
+        err,
+        BridgeError::MultiLeg(ordstate_contingent::MultiLegError::ScaleMismatch {
+            expected: 0,
+            found: 12
+        })
+    ));
+    assert_eq!(v.multileg().multi_leg_for_order(a.order_key), None);
+    assert_eq!(v.multileg().multi_leg_for_order(b.order_key), None);
+
+    // Retrying with corrected target_qty must succeed and seed pre-existing fills cleanly.
+    let ml_id = v
+        .register_multileg(&[
+            MultiLegLegSpec {
+                order_key: a.order_key,
+                instrument_id: inst,
+                side: Side::Sell,
+                ratio: 1,
+                target_qty: NonZeroQty::try_new(2, 12).expect("two"),
+            },
+            MultiLegLegSpec {
+                order_key: b.order_key,
+                instrument_id: inst,
+                side: Side::Buy,
+                ratio: 1,
+                target_qty: NonZeroQty::try_new(1, 12).expect("one"),
+            },
+        ])
+        .expect("corrected retry must succeed");
+    assert_eq!(v.multileg().multi_leg_for_order(a.order_key), Some(ml_id));
+    assert_eq!(v.multileg().multi_leg_for_order(b.order_key), Some(ml_id));
+    let ml = v.multileg().get(ml_id).expect("ml");
+    assert_eq!(ml.legs[0].cum_qty_raw, 1);
+    assert_eq!(ml.legs[1].cum_qty_raw, 1);
+}

@@ -1522,7 +1522,55 @@ fn issue_57_on_first_fill_resizes_exits_down_on_trade_bust_and_clamps_display_mi
     assert_eq!(s2.actions.len(), 2);
     for act in &s2.actions {
         match act {
-            ContingentAction::ResizeOrder { new_qty, .. } => assert_eq!(*new_qty, nz_qty(100)),
+            ContingentAction::ResizeOrder {
+                order_key,
+                req_cl_ord_id,
+                new_qty,
+                ..
+            } => {
+                assert_eq!(*new_qty, nz_qty(100));
+                let _ = reg
+                    .apply(
+                        ClientInput::SendReplace {
+                            req_cl_ord_id: *req_cl_ord_id,
+                            target: OrderRef::Key(*order_key),
+                            new_qty: *new_qty,
+                            new_limit_px: FieldUpdate::Keep,
+                            new_stop_px: FieldUpdate::Keep,
+                            new_expire_at: FieldUpdate::Keep,
+                            new_display_qty: FieldUpdate::Keep,
+                            new_min_qty: FieldUpdate::Keep,
+                            new_price_spec: FieldUpdate::Keep,
+                            ts: Timestamp(15),
+                        },
+                        &mut buf,
+                    )
+                    .expect("send replace");
+                let _ = reg
+                    .apply(
+                        ClientInput::OnReplaced {
+                            target: OrderRef::Key(*order_key),
+                            cl_ord_id: Some(*req_cl_ord_id),
+                            venue_order_id: None,
+                            obs_boundary: None,
+                            req_cl_ord_id: Some(*req_cl_ord_id),
+                            unsolicited: false,
+                            new_venue_order_id: None,
+                            new_qty: *new_qty,
+                            new_limit_px: FieldUpdate::Keep,
+                            new_stop_px: FieldUpdate::Keep,
+                            new_expire_at: FieldUpdate::Keep,
+                            new_display_qty: FieldUpdate::Keep,
+                            new_min_qty: FieldUpdate::Keep,
+                            new_price_spec: FieldUpdate::Keep,
+                            resets_cum_baseline: false,
+                            ts: Timestamp(15),
+                        },
+                        &mut buf,
+                    )
+                    .expect("on replaced");
+                let _ = step_client(&mut orch, &reg, *order_key, 15);
+            }
             other => panic!("expected ResizeOrder(100), got {other:?}"),
         }
     }
@@ -2167,6 +2215,7 @@ fn issue_78_partially_filled_exit_canceled_entry_bust_below_exit_and_cancel_grou
                     &mut buf,
                 )
                 .expect("on replaced");
+            let _ = step_client(&mut orch, &reg, *order_key, 17);
         }
     }
 
@@ -3594,4 +3643,269 @@ fn issue_118_resize_order_carries_clamped_display_and_min_qty() {
             &mut buf,
         )
         .expect("clamped ResizeOrder must be accepted by ClientRegistry::SendReplace");
+}
+
+#[test]
+fn issue_125_serialize_contingent_exit_resizes_while_replace_is_pending() {
+    let mut reg = ClientRegistry::try_new(RegistryConfig::for_orders(32, [0xC5; 16])).expect("reg");
+    let mut orch = ContingentOrchestrator::new();
+    let mut buf = [None; MAX_OUTPUTS_PER_CALL];
+
+    // 1. OTO: entry fills 10 -> child 10 -> entry fills +20 (ResizeOrder(30) in flight) ->
+    //    entry fills +20 while 30 is pending -> NO second ResizeOrder while pending ->
+    //    once 30 is acknowledged, ONE ResizeOrder(50) is emitted and accepted by ClientRegistry.
+    let e1 = client_send_and_ack(
+        &mut reg,
+        &limit_spec("E125-OTO", Side::Buy, 100, 10_000),
+        "VE125-1",
+        1,
+        2,
+    );
+    let g1 = orch
+        .register_oto(
+            e1,
+            limit_spec("C125-OTO", Side::Sell, 100, 10_500),
+            TriggerPolicy::OnFirstFill,
+        )
+        .expect("register oto");
+
+    client_fill(&mut reg, e1, "EX125-1A", 10, 10_000, 3);
+    let trig1 = step_client(&mut orch, &reg, e1, 3);
+    assert_eq!(trig1.actions.len(), 1);
+    let c1 = client_send_and_ack(
+        &mut reg,
+        &limit_spec("C125-OTO", Side::Sell, 10, 10_500),
+        "VC125-1",
+        4,
+        5,
+    );
+    orch.bind_triggered_leg(g1, LegRole::Child, c1)
+        .expect("bind child");
+
+    // Entry fills +20 (cum=30) -> emits ResizeOrder(30).
+    client_fill(&mut reg, e1, "EX125-1B", 20, 10_000, 6);
+    let r30 = step_client(&mut orch, &reg, e1, 6);
+    assert_eq!(r30.actions.len(), 1);
+    let req30 = match &r30.actions[0] {
+        ContingentAction::ResizeOrder {
+            order_key,
+            req_cl_ord_id,
+            new_qty,
+            ..
+        } => {
+            assert_eq!(*order_key, c1);
+            assert_eq!(*new_qty, nz_qty(30));
+            *req_cl_ord_id
+        }
+        other => panic!("expected ResizeOrder(30), got {other:?}"),
+    };
+
+    // Forward ResizeOrder(30) to ClientRegistry and feed PendingReplace view back to orch.
+    let _ = reg
+        .apply(
+            ClientInput::SendReplace {
+                req_cl_ord_id: req30,
+                target: OrderRef::Key(c1),
+                new_qty: nz_qty(30),
+                new_limit_px: FieldUpdate::Keep,
+                new_stop_px: FieldUpdate::Keep,
+                new_expire_at: FieldUpdate::Keep,
+                new_display_qty: FieldUpdate::Keep,
+                new_min_qty: FieldUpdate::Keep,
+                new_price_spec: FieldUpdate::Keep,
+                ts: Timestamp(7),
+            },
+            &mut buf,
+        )
+        .expect("send replace 30");
+    let pend30 = step_client(&mut orch, &reg, c1, 7);
+    assert!(pend30.actions.is_empty());
+
+    // Entry fills +20 (cum=50) while replace 30 is STILL pending -> must NOT emit ResizeOrder(50).
+    client_fill(&mut reg, e1, "EX125-1C", 20, 10_000, 8);
+    let while_pending = step_client(&mut orch, &reg, e1, 8);
+    assert!(
+        while_pending.actions.is_empty(),
+        "must not emit second ResizeOrder while replace 30 is pending: {while_pending:?}"
+    );
+    assert_eq!(
+        orch.get_group(g1).expect("g1").legs[1].resize_requested_qty,
+        Some(nz_qty(30))
+    );
+
+    // Venue acknowledges replace 30 -> orch immediately emits ONE ResizeOrder(50).
+    let _ = reg
+        .apply(
+            ClientInput::OnReplaced {
+                target: OrderRef::Key(c1),
+                cl_ord_id: Some(req30),
+                venue_order_id: None,
+                obs_boundary: None,
+                req_cl_ord_id: Some(req30),
+                unsolicited: false,
+                new_venue_order_id: None,
+                new_qty: nz_qty(30),
+                new_limit_px: FieldUpdate::Keep,
+                new_stop_px: FieldUpdate::Keep,
+                new_expire_at: FieldUpdate::Keep,
+                new_display_qty: FieldUpdate::Keep,
+                new_min_qty: FieldUpdate::Keep,
+                new_price_spec: FieldUpdate::Keep,
+                resets_cum_baseline: false,
+                ts: Timestamp(9),
+            },
+            &mut buf,
+        )
+        .expect("ack replace 30");
+    let after_ack = step_client(&mut orch, &reg, c1, 9);
+    assert_eq!(after_ack.actions.len(), 1);
+    let req50 = match &after_ack.actions[0] {
+        ContingentAction::ResizeOrder {
+            order_key,
+            req_cl_ord_id,
+            new_qty,
+            ..
+        } => {
+            assert_eq!(*order_key, c1);
+            assert_eq!(*new_qty, nz_qty(50));
+            *req_cl_ord_id
+        }
+        other => panic!("expected ResizeOrder(50), got {other:?}"),
+    };
+    let _ = reg
+        .apply(
+            ClientInput::SendReplace {
+                req_cl_ord_id: req50,
+                target: OrderRef::Key(c1),
+                new_qty: nz_qty(50),
+                new_limit_px: FieldUpdate::Keep,
+                new_stop_px: FieldUpdate::Keep,
+                new_expire_at: FieldUpdate::Keep,
+                new_display_qty: FieldUpdate::Keep,
+                new_min_qty: FieldUpdate::Keep,
+                new_price_spec: FieldUpdate::Keep,
+                ts: Timestamp(10),
+            },
+            &mut buf,
+        )
+        .expect("ClientRegistry must accept follow-up SendReplace(50)");
+
+    // 2. Bracket: same pending-replace serialization + rejection attributed to 30 before retrying 50.
+    let e2 = client_send_and_ack(
+        &mut reg,
+        &limit_spec("E125-BRK", Side::Buy, 100, 10_000),
+        "VE125-2",
+        20,
+        21,
+    );
+    let g2 = orch
+        .register_bracket(
+            e2,
+            limit_spec("TP125-BRK", Side::Sell, 100, 10_500),
+            limit_spec("SL125-BRK", Side::Sell, 100, 9_500),
+            TriggerPolicy::OnFirstFill,
+            OcoCancelPolicy::OnFirstFill,
+        )
+        .expect("register bracket");
+    client_fill(&mut reg, e2, "EX125-2A", 10, 10_000, 22);
+    let _ = step_client(&mut orch, &reg, e2, 22);
+    let tp2 = client_send_and_ack(
+        &mut reg,
+        &limit_spec("TP125-BRK", Side::Sell, 10, 10_500),
+        "VTP125-2",
+        23,
+        24,
+    );
+    let sl2 = client_send_and_ack(
+        &mut reg,
+        &limit_spec("SL125-BRK", Side::Sell, 10, 9_500),
+        "VSL125-2",
+        23,
+        24,
+    );
+    orch.bind_triggered_leg(g2, LegRole::TakeProfit, tp2)
+        .expect("bind tp2");
+    orch.bind_triggered_leg(g2, LegRole::StopLoss, sl2)
+        .expect("bind sl2");
+
+    // Entry fills +20 -> ResizeOrder(30) for TP and SL.
+    client_fill(&mut reg, e2, "EX125-2B", 20, 10_000, 25);
+    let br30 = step_client(&mut orch, &reg, e2, 25);
+    assert_eq!(br30.actions.len(), 2);
+    let mut tp_req30 = None;
+    for act in &br30.actions {
+        if let ContingentAction::ResizeOrder {
+            order_key,
+            req_cl_ord_id,
+            new_qty,
+            ..
+        } = act
+        {
+            assert_eq!(*new_qty, nz_qty(30));
+            if *order_key == tp2 {
+                tp_req30 = Some(*req_cl_ord_id);
+            }
+            let _ = reg
+                .apply(
+                    ClientInput::SendReplace {
+                        req_cl_ord_id: *req_cl_ord_id,
+                        target: OrderRef::Key(*order_key),
+                        new_qty: *new_qty,
+                        new_limit_px: FieldUpdate::Keep,
+                        new_stop_px: FieldUpdate::Keep,
+                        new_expire_at: FieldUpdate::Keep,
+                        new_display_qty: FieldUpdate::Keep,
+                        new_min_qty: FieldUpdate::Keep,
+                        new_price_spec: FieldUpdate::Keep,
+                        ts: Timestamp(26),
+                    },
+                    &mut buf,
+                )
+                .expect("send replace 30");
+            let _ = step_client(&mut orch, &reg, *order_key, 26);
+        }
+    }
+
+    // Entry fills +20 (cum=50) while both exits are pending -> no actions emitted.
+    client_fill(&mut reg, e2, "EX125-2C", 20, 10_000, 27);
+    let br_pend = step_client(&mut orch, &reg, e2, 27);
+    assert!(br_pend.actions.is_empty());
+
+    // Reject TP's 30 replace -> ResizeRejected reports requested_qty=30 and emits ResizeOrder(50).
+    let _ = reg
+        .apply(
+            ClientInput::OnCancelReject {
+                target: OrderRef::Key(tp2),
+                cl_ord_id: None,
+                venue_order_id: None,
+                obs_boundary: None,
+                req_cl_ord_id: tp_req30.expect("tp req"),
+                response_to: CxlRejResponseTo::CancelReplace,
+                reason: CxlRejReason::Other,
+                reported_status: None,
+                venue_code: 0,
+                ts: Timestamp(28),
+            },
+            &mut buf,
+        )
+        .expect("reject tp replace 30");
+    let br_rej = step_client(&mut orch, &reg, tp2, 28);
+    assert!(br_rej.events.iter().any(|ev| matches!(
+        ev,
+        ContingentEvent::ResizeRejected {
+            role: LegRole::TakeProfit,
+            requested_qty,
+            ..
+        } if *requested_qty == nz_qty(30)
+    )));
+    assert_eq!(br_rej.actions.len(), 1);
+    assert!(matches!(
+        br_rej.actions[0],
+        ContingentAction::ResizeOrder {
+            role: LegRole::TakeProfit,
+            order_key,
+            new_qty,
+            ..
+        } if order_key == tp2 && new_qty == nz_qty(50)
+    ));
 }

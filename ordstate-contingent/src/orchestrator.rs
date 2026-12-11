@@ -1667,6 +1667,11 @@ fn nz_to_qty(nz: NonZeroQty) -> Qty {
 }
 
 fn should_emit_resize(leg: &LegState, desired: NonZeroQty) -> bool {
+    // Serialize resizes: while a replace is already in flight, wait for it to
+    // resolve (ack or reject) before emitting a newer target quantity (#125).
+    if leg.resize_requested_qty.is_some() {
+        return false;
+    }
     if leg.resize_failed
         && leg.last_failed_resize_qty.is_some_and(|failed| {
             !qty_ne_raw(
