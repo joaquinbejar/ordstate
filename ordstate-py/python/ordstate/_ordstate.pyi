@@ -84,6 +84,16 @@ class OrderView:
     has_pending_replace: bool
     user_data: int
 
+class ObsBoundary:
+    epoch: int
+    seq: int
+    def __init__(self, epoch: int, seq: int) -> None: ...
+    def __repr__(self) -> str: ...
+    def __eq__(self, other: object) -> bool: ...
+    def __hash__(self) -> int: ...
+
+ObsBoundaryInput = Union[ObsBoundary, tuple[int, int]]
+
 class OrderSnapshot:
     side: str
     ord_type: str
@@ -100,6 +110,7 @@ class OrderSnapshot:
     avg_px: Optional[Price]
     expire_at: Optional[int]
     price_spec: Optional[dict[str, Any]]
+    obs_boundary: Optional[ObsBoundary]
     def __init__(
         self,
         side: str,
@@ -120,6 +131,7 @@ class OrderSnapshot:
         leaves_qty: Optional[Qty] = None,
         avg_px: Optional[Price] = None,
         reported_status: Optional[str] = None,
+        obs_boundary: Optional[ObsBoundaryInput] = None,
     ) -> None: ...
 
 class VenueOrderSnapshot:
@@ -325,6 +337,7 @@ class ClientRegistry:
         ts: int,
         cl_ord_id: Optional[str] = None,
         venue_order_id: Optional[str] = None,
+        obs_boundary: Optional[ObsBoundaryInput] = None,
     ) -> dict[str, Any]: ...
     def on_reject_new(
         self,
@@ -334,6 +347,7 @@ class ClientRegistry:
         venue_code: int = 0,
         cl_ord_id: Optional[str] = None,
         venue_order_id: Optional[str] = None,
+        obs_boundary: Optional[ObsBoundaryInput] = None,
     ) -> dict[str, Any]: ...
     def on_execution(
         self,
@@ -348,6 +362,7 @@ class ClientRegistry:
         cl_ord_id: Optional[str] = None,
         venue_order_id: Optional[str] = None,
         freshness_proven: bool = False,
+        obs_boundary: Optional[ObsBoundaryInput] = None,
     ) -> dict[str, Any]: ...
     def send_cancel(
         self, req_cl_ord_id: str, order_key: int, ts: int
@@ -359,6 +374,7 @@ class ClientRegistry:
         cl_ord_id: Optional[str] = None,
         venue_order_id: Optional[str] = None,
         reported_cum: Optional[Qty] = None,
+        obs_boundary: Optional[ObsBoundaryInput] = None,
     ) -> dict[str, Any]: ...
     def send_replace(
         self,
@@ -388,6 +404,7 @@ class ClientRegistry:
         new_display_qty: Optional[Union[Qty, _ClearType]] = None,
         new_min_qty: Optional[Union[Qty, _ClearType]] = None,
         new_price_spec: Optional[Union[dict[str, Any], _ClearType]] = None,
+        obs_boundary: Optional[ObsBoundaryInput] = None,
     ) -> dict[str, Any]: ...
     def on_expired(
         self,
@@ -396,6 +413,7 @@ class ClientRegistry:
         cl_ord_id: Optional[str] = None,
         venue_order_id: Optional[str] = None,
         reported_cum: Optional[Qty] = None,
+        obs_boundary: Optional[ObsBoundaryInput] = None,
     ) -> dict[str, Any]: ...
     def on_cancel_reject(
         self,
@@ -408,6 +426,7 @@ class ClientRegistry:
         cl_ord_id: Optional[str] = None,
         venue_order_id: Optional[str] = None,
         reported_status: Optional[str] = None,
+        obs_boundary: Optional[ObsBoundaryInput] = None,
     ) -> dict[str, Any]: ...
     def on_restated(
         self,
@@ -424,6 +443,7 @@ class ClientRegistry:
         new_display_qty: Optional[Union[Qty, _ClearType]] = None,
         new_min_qty: Optional[Union[Qty, _ClearType]] = None,
         new_price_spec: Optional[Union[dict[str, Any], _ClearType]] = None,
+        obs_boundary: Optional[ObsBoundaryInput] = None,
     ) -> dict[str, Any]: ...
     def on_trade_cancel(
         self,
@@ -439,6 +459,7 @@ class ClientRegistry:
         venue_order_id: Optional[str] = None,
         freshness_proven: bool = False,
         predecessor_proven: bool = False,
+        obs_boundary: Optional[ObsBoundaryInput] = None,
     ) -> dict[str, Any]: ...
     def on_trade_correct(
         self,
@@ -456,6 +477,7 @@ class ClientRegistry:
         venue_order_id: Optional[str] = None,
         freshness_proven: bool = False,
         predecessor_proven: bool = False,
+        obs_boundary: Optional[ObsBoundaryInput] = None,
     ) -> dict[str, Any]: ...
     def on_order_snapshot(
         self,
@@ -491,5 +513,6 @@ class ClientRegistry:
         req_cl_ord_id: str,
         ts: int,
         after_completed_send: bool = False,
+        obs_boundary: Optional[ObsBoundaryInput] = None,
     ) -> dict[str, Any]: ...
     def purge_order(self, order_key: int, ts: int) -> dict[str, Any]: ...

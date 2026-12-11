@@ -4,7 +4,7 @@ All notable changes to `ordstate` are documented in this file.
 
 ## [1.3.0] - 2026-12-11
 
-Feature, hardening, and polyglot parity release on **C ABI `1.0`** and **Replay Schema `v4`** (MSRV **Rust `1.90.0`**), resolving **#50–#99** across every crate and binding.
+Feature, hardening, and polyglot parity release on **C ABI `1.0`** and **Replay Schema `v4`** (MSRV **Rust `1.90.0`**), resolving **#50–#103** across every crate and binding.
 
 ### Breaking / Migration Notes (#62, #92, #98)
 `ordstate-core` and **C ABI `1.0`** remain strictly backwards-compatible with `1.0.0`–`1.2.1` at the API and binary ABI level.
@@ -21,8 +21,8 @@ Feature, hardening, and polyglot parity release on **C ABI `1.0`** and **Replay 
   - Empty identifiers (`""`) now raise `ValueError`, and unknown keys in `price_spec` dicts raise `ValueError` (#86).
 
 ### Added
-- **`ordstate-go`**: Full `PriceSpec` (`Trail`/`Peg`) support on `VenueNewOrder` and `ClientNewOrder`, `ObsBoundary` support across `OrderSnapshot` (import/export) and client fact inputs (#99), plus complete lifecycle coverage (`lifecycle.go`) across `VenueRegistry` and `ClientRegistry` with full `Output` payload decoding and enriched `OrderView` (#90).
-- **`ordstate-py`**: Tri-state `CLEAR` sentinel for `client_replace_request`, `send_replace`, `on_replaced`, and `on_restated` (`display_qty`, `min_qty`, `expire_at`, `price_spec`) (#85); `price_spec` support across inputs/views/terms, full `replace_terms` in `send_replace_request`, scale-normalized `__hash__`/pickle/copy on `Price` & `Qty`, and complete `_ordstate.pyi` type stubs (#66, #86).
+- **`ordstate-go`**: Full `PriceSpec` (`Trail`/`Peg`) support on `VenueNewOrder` and `ClientNewOrder`, `ObsBoundary` support across `OrderSnapshot` (import/export) and client fact inputs (#99), `ClientExecution` / `OnExecutionReport` with explicit `FreshnessProven` and broker-reported totals (#103), plus complete lifecycle coverage (`lifecycle.go`) across `VenueRegistry` and `ClientRegistry` with full `Output` payload decoding and enriched `OrderView` (#90).
+- **`ordstate-py`**: Tri-state `CLEAR` sentinel for `client_replace_request`, `send_replace`, `on_replaced`, and `on_restated` (`display_qty`, `min_qty`, `expire_at`, `price_spec`) (#85); `ObsBoundary` class and optional `obs_boundary` parameter across `OrderSnapshot` (including `export_order`) and client facts (#102); `price_spec` support across inputs/views/terms, full `replace_terms` in `send_replace_request`, scale-normalized `__hash__`/pickle/copy on `Price` & `Qty`, and complete `_ordstate.pyi` type stubs (#66, #86).
 - **`ordstate-contingent`**: `MAX_MULTILEG_LEGS` (`65_535`) bound and `MultiLegTracker::on_cancel_rejected_with_event` + `drain_pending_events()` (#87).
 - **`ordstate-orderbook`**: Deterministic `BridgeClock` + `expire_due(now)` with buffered exactly-once expiry delivery across failed calls, `try_new_with_id_prefix`, `drain_pending_events()`, and dedicated CI job (`OrderBook-rs bridge`) in `.github/workflows/ci.yml` (#54, #55, #77).
 
@@ -38,7 +38,7 @@ Feature, hardening, and polyglot parity release on **C ABI `1.0`** and **Replay 
 - **`ordstate-contingent`**:
   - Kept `TriggerPolicy::OnFirstFill` groups alive while `Entry` remains open, resized exits down on trade busts, and clamped `display_qty`/`min_qty` (#57); observed `has_pending_cancel` before retrying and bounded retries (#58); fixed `OnFullFill` OCO single-leg fill during `cancel_group` and single protective leg closure (`Degraded`) (#59); processed post-terminal trade busts/price corrections in `MultiLegTracker` (#60); validated `id_prefix` atomically (#61); covered partially filled protective exit cancel, entry bust below exit fills, and `cancel_group` with filled entry (#78); aligned `LeggedOut` terminal/purge semantics and coalesced cancel-reject retry (#87).
 - **`ordstate-orderbook`**:
-  - Routed IOC limits through `OrderBook::match_limit_order` (#50); exact price-time FIFO index in `preflight_match_capacity` with lazy level walking, O(1) non-crossing fast path, indexed stop lookups, and `allow_venue_ledger_eviction` degradable-history alignment (#51, #56, #73, #89); `ResizeOrder` cascade handling (#52); isolated stop/child cascade failures without orphaning sibling legs (#53, #74); isolated internal cancel/replace IDs (#54); auto-canceled ledger-exhausted resting makers, switched icebergs to `ReserveOrder`, and emitted `StopTriggerDeferred` (#76); triggered immediate cascades on `register_*` for pre-filled legs (#77); surfaced registry rejects as `BridgeError::OrderRejected` (#88).
+  - Routed IOC limits through `OrderBook::match_limit_order` (#50); exact price-time FIFO index in `preflight_match_capacity` with lazy level walking, per-trade iceberg replenishment priority tracking (#101), O(1) non-crossing fast path, indexed stop lookups, and `allow_venue_ledger_eviction` degradable-history alignment (#51, #56, #73, #89); `ResizeOrder` cascade handling (#52); isolated stop/child cascade failures without orphaning sibling legs (#53, #74); isolated internal cancel/replace IDs (#54); auto-canceled ledger-exhausted resting makers, switched icebergs to `ReserveOrder`, and emitted `StopTriggerDeferred` (#76); triggered immediate cascades on `register_*` for pre-filled legs (#77); surfaced registry rejects as `BridgeError::OrderRejected` (#88).
 
 ## [1.2.1] - 2026-12-10
 

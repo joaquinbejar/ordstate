@@ -785,6 +785,26 @@ type ClientRestated struct {
 	TS                uint64
 }
 
+// ClientExecution describes a full OnExecutionReport input for ClientRegistry,
+// including optional freshness proof, observation boundary, and broker-reported totals.
+type ClientExecution struct {
+	OrderKey          uint64
+	ClOrdID           string
+	VenueOrderID      string
+	ExecID            string
+	LastQty           Qty
+	LastPx            Price
+	ReportedCum       *Qty
+	ReportedLeaves    *Qty
+	ReportedAvgPx     *Price
+	AliasSegment      string
+	ReportedStatus    byte
+	HasReportedStatus bool
+	FreshnessProven   bool
+	ObsBoundary       *ObsBoundary
+	TS                uint64
+}
+
 // ClientTradeCancel describes an OnTradeCancel input for ClientRegistry.
 type ClientTradeCancel struct {
 	OrderKey          uint64
@@ -1128,6 +1148,55 @@ func (r *ClientRegistry) OnRestated(req ClientRestated) (ApplyOutcome, error) {
 		&r.sc.outcome, &r.sc.diag,
 	)
 	if err := checkStatus("ordstate_client_on_restated", st); err != nil {
+		return ApplyOutcome{}, err
+	}
+	return outcomeFromC(r.sc.outcome, &r.sc.outBuf, &r.sc.arena), nil
+}
+
+// OnExecutionReport applies a full counterparty execution report, allowing callers
+// to supply explicit freshness_proven, observation boundary, and broker-reported totals.
+func (r *ClientRegistry) OnExecutionReport(req ClientExecution) (ApplyOutcome, error) {
+	if r.handle == nil {
+		return ApplyOutcome{}, ErrClosed
+	}
+	cl, freeCl := cBytes(req.ClOrdID)
+	defer freeCl()
+	vid, freeVid := cBytes(req.VenueOrderID)
+	defer freeVid()
+	eid, freeEid := cBytes(req.ExecID)
+	defer freeEid()
+	alias, freeAlias := cBytes(req.AliasSegment)
+	defer freeAlias()
+
+	var creq C.ordstate_client_exec_t
+	creq.struct_size = C.uint32_t(unsafe.Sizeof(creq))
+	creq.target = keyTarget(req.OrderKey)
+	creq.cl_ord_id = cl
+	creq.venue_order_id = vid
+	creq.obs_boundary = optObsBoundaryToC(req.ObsBoundary)
+	creq.exec_id = eid
+	creq.last_qty.mantissa = C.int64_t(req.LastQty.Mantissa)
+	creq.last_qty.scale = C.uint8_t(req.LastQty.Scale)
+	creq.last_px.mantissa = C.int64_t(req.LastPx.Mantissa)
+	creq.last_px.scale = C.uint8_t(req.LastPx.Scale)
+	creq.reported_cum = optQtyToC(req.ReportedCum)
+	creq.reported_leaves = optQtyToC(req.ReportedLeaves)
+	creq.reported_avg_px = optPriceToC(req.ReportedAvgPx)
+	creq.alias_segment = alias
+	creq.reported_status = C.uint8_t(req.ReportedStatus)
+	creq.has_reported_status = boolToU8(req.HasReportedStatus)
+	creq.freshness_proven = boolToU8(req.FreshnessProven)
+	creq.ts = C.uint64_t(req.TS)
+
+	r.sc.outcome.struct_size = C.uint32_t(unsafe.Sizeof(r.sc.outcome))
+	r.sc.diag.struct_size = C.uint32_t(unsafe.Sizeof(r.sc.diag))
+
+	st := C.ordstate_client_on_execution(
+		r.handle, &creq, &r.sc.outBuf[0], C.uintptr_t(len(r.sc.outBuf)),
+		C.uintptr_t(unsafe.Sizeof(r.sc.outBuf[0])), &r.sc.arena[0], C.uintptr_t(len(r.sc.arena)),
+		&r.sc.outcome, &r.sc.diag,
+	)
+	if err := checkStatus("ordstate_client_on_execution", st); err != nil {
 		return ApplyOutcome{}, err
 	}
 	return outcomeFromC(r.sc.outcome, &r.sc.outBuf, &r.sc.arena), nil

@@ -2153,15 +2153,19 @@ impl OrderBookVenue {
         let mut trade_prices = Vec::with_capacity(trades.len());
         let mut first_err: Option<BridgeError> = None;
         let mut exhausted_makers: Vec<OrderKey> = Vec::new();
+        let mut touched_maker_ob_ids: Vec<ObId> = Vec::with_capacity(trades.len());
 
         for tx in trades {
             let px_u128 = tx.price().as_u128();
             trade_prices.push(px_u128);
             let maker_ob_id = tx.maker_order_id();
-            // Always synchronize bridge FIFO with the book's actual match outcome.
-            self.sync_resting_maker_from_book(maker_ob_id);
+            let fill_qty_u64 = tx.quantity().as_u64();
+            // Advance bridge FIFO per trade so repeated iceberg replenishments in one sweep
+            // preserve last-replenishment priority (#101), then reconcile against the book below.
+            self.apply_trade_to_resting_maker(maker_ob_id, fill_qty_u64);
+            touched_maker_ob_ids.push(maker_ob_id);
 
-            let fill_qty_i64 = match i64::try_from(tx.quantity().as_u64()) {
+            let fill_qty_i64 = match i64::try_from(fill_qty_u64) {
                 Ok(v) => v,
                 Err(_) => {
                     if first_err.is_none() {
@@ -2263,6 +2267,12 @@ impl OrderBookVenue {
                     }
                 }
             }
+        }
+
+        // Reconcile final resting quantities against the book without disturbing
+        // the per-trade last-replenishment FIFO ordering established above (#101).
+        for maker_ob_id in touched_maker_ob_ids {
+            self.sync_resting_maker_from_book(maker_ob_id);
         }
 
         // Unsolicited-cancel any resting maker whose execution-ledger share hit 0 so it
@@ -2488,6 +2498,47 @@ impl OrderBookVenue {
                 if level.is_empty() {
                     levels.remove(&price);
                 }
+            }
+        }
+    }
+
+    fn apply_trade_to_resting_maker(&mut self, ob_id: ObId, fill_qty: u64) {
+        let Some((side, price, seq)) = self.resting_index.get(&ob_id).copied() else {
+            return;
+        };
+        let levels = match side {
+            Side::Buy => &mut self.bid_levels,
+            Side::Sell => &mut self.ask_levels,
+        };
+        let Some(old) = levels.get(&price).and_then(|l| l.get(&seq)).copied() else {
+            return;
+        };
+        if fill_qty < old.visible {
+            if let Some(entry) = levels.get_mut(&price).and_then(|l| l.get_mut(&seq)) {
+                entry.visible -= fill_qty;
+            }
+        } else {
+            let excess = fill_qty - old.visible;
+            let remaining_hidden = old.hidden.saturating_sub(excess);
+            if remaining_hidden > 0 {
+                let take = if old.replenish_amount > 0 {
+                    old.replenish_amount.min(remaining_hidden)
+                } else {
+                    remaining_hidden
+                };
+                self.insert_resting_maker(
+                    ob_id,
+                    side,
+                    price,
+                    RestingMaker {
+                        key: old.key,
+                        visible: take,
+                        hidden: remaining_hidden - take,
+                        replenish_amount: old.replenish_amount,
+                    },
+                );
+            } else {
+                self.remove_resting_maker(ob_id);
             }
         }
     }

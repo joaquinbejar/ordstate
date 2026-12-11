@@ -2265,3 +2265,112 @@ fn issue_89_crossing_preflight_bounded_iceberg_and_stop_index_performance() {
         "iceberg preflight must short-circuit in microseconds, took {elapsed:?}"
     );
 }
+
+#[test]
+fn issue_101_iceberg_preflight_fifo_preserves_last_replenishment_order() {
+    let mut cfg = RegistryConfig::for_orders(16, [0xA1; 16]);
+    cfg.max_execs_per_order = 3;
+    cfg.allow_venue_ledger_eviction = false;
+
+    let mut v = OrderBookVenue::try_new("AAPL", 0, 0, cfg).expect("venue");
+
+    let a = v
+        .submit_iceberg(
+            "ICE-A",
+            Side::Sell,
+            1,
+            5,
+            100,
+            TimeInForce::Gtc,
+            Timestamp(1),
+        )
+        .expect("iceberg A");
+    let b = v
+        .submit_iceberg(
+            "ICE-B",
+            Side::Sell,
+            1,
+            5,
+            100,
+            TimeInForce::Gtc,
+            Timestamp(2),
+        )
+        .expect("iceberg B");
+
+    // First 3-unit sweep executes A (1), B (1), A (1). Final book priority is [B, A].
+    let s1 = v
+        .submit_market("BUY-1", Side::Buy, 3, Timestamp(3))
+        .expect("first 3-unit sweep");
+    assert_eq!(s1.trade_count, 3);
+    assert_eq!(
+        v.registry()
+            .get_order(a.order_key)
+            .expect("A")
+            .cum_executed
+            .mantissa(),
+        2
+    );
+    assert_eq!(
+        v.registry()
+            .get_order(b.order_key)
+            .expect("B")
+            .cum_executed
+            .mantissa(),
+        1
+    );
+
+    // Second 3-unit sweep executes B (1), A (1), B (1) -> both makers hit cap 3 cleanly.
+    let s2 = v
+        .submit_market("BUY-2", Side::Buy, 3, Timestamp(4))
+        .expect("second 3-unit sweep must fit max_execs_per_order = 3");
+    assert_eq!(s2.trade_count, 3);
+    assert_eq!(
+        v.registry()
+            .get_order(a.order_key)
+            .expect("A")
+            .cum_executed
+            .mantissa(),
+        3
+    );
+    assert_eq!(
+        v.registry()
+            .get_order(b.order_key)
+            .expect("B")
+            .cum_executed
+            .mantissa(),
+        3
+    );
+
+    // Strict atomic rejection still holds when a sweep actually exceeds remaining capacity:
+    // rest C (vis=1, hid=5) with cap 3 and attempt a 4-unit market buy.
+    let c = v
+        .submit_iceberg(
+            "ICE-C",
+            Side::Sell,
+            1,
+            5,
+            100,
+            TimeInForce::Gtc,
+            Timestamp(5),
+        )
+        .expect("iceberg C");
+    let err = v
+        .submit_market("BUY-OVER", Side::Buy, 4, Timestamp(6))
+        .expect_err("4-unit sweep against single 1-lot iceberg must exceed cap 3");
+    assert!(matches!(
+        err,
+        BridgeError::Ordstate(OrdstateError::Storage(
+            StorageError::LedgerCapacityExceeded {
+                resource: "taker_execution_ledger" | "maker_execution_ledger"
+            }
+        ))
+    ));
+    assert_eq!(
+        v.registry()
+            .get_order(c.order_key)
+            .expect("C untouched")
+            .cum_executed
+            .mantissa(),
+        0
+    );
+}

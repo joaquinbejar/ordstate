@@ -1220,6 +1220,76 @@ impl OrderView {
     }
 }
 
+/// Causal observation boundary `(epoch, seq)` for broker snapshots and client facts.
+#[pyclass(name = "ObsBoundary", frozen, module = "ordstate")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct PyObsBoundary {
+    inner: ObsBoundary,
+}
+
+#[pymethods]
+impl PyObsBoundary {
+    #[new]
+    fn new(epoch: u64, seq: u64) -> PyResult<Self> {
+        let seq = SeqNum::try_new(seq).map_err(to_py_err)?;
+        Ok(Self {
+            inner: ObsBoundary::new(epoch, seq),
+        })
+    }
+
+    #[getter]
+    fn epoch(&self) -> u64 {
+        self.inner.epoch()
+    }
+
+    #[getter]
+    fn seq(&self) -> u64 {
+        self.inner.seq().get()
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "ObsBoundary(epoch={}, seq={})",
+            self.inner.epoch(),
+            self.inner.seq().get()
+        )
+    }
+
+    fn __eq__(&self, other: &Bound<'_, PyAny>) -> bool {
+        other
+            .extract::<PyRef<'_, PyObsBoundary>>()
+            .map(|o| self.inner == o.inner)
+            .unwrap_or(false)
+    }
+
+    fn __hash__(&self) -> isize {
+        use core::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.inner.epoch().hash(&mut h);
+        self.inner.seq().get().hash(&mut h);
+        h.finish() as isize
+    }
+}
+
+fn parse_obs_boundary(obj: Option<&Bound<'_, PyAny>>) -> PyResult<Option<ObsBoundary>> {
+    let Some(v) = obj else {
+        return Ok(None);
+    };
+    if v.is_none() {
+        return Ok(None);
+    }
+    if let Ok(b) = v.extract::<PyRef<'_, PyObsBoundary>>() {
+        return Ok(Some(b.inner));
+    }
+    if let Ok((epoch, seq)) = v.extract::<(u64, u64)>() {
+        let seq = SeqNum::try_new(seq).map_err(to_py_err)?;
+        return Ok(Some(ObsBoundary::new(epoch, seq)));
+    }
+    Err(PyValueError::new_err(
+        "obs_boundary must be an ObsBoundary or a (epoch, seq) tuple of non-negative integers",
+    ))
+}
+
 /// Client-side order snapshot used for `on_order_snapshot`, `adopt_order`, and `export_order`.
 #[pyclass(frozen, module = "ordstate")]
 #[derive(Clone, Debug)]
@@ -1249,6 +1319,7 @@ impl OrderSnapshot {
         leaves_qty = None,
         avg_px = None,
         reported_status = None,
+        obs_boundary = None,
     ))]
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -1270,8 +1341,10 @@ impl OrderSnapshot {
         leaves_qty: Option<&Qty>,
         avg_px: Option<&Price>,
         reported_status: Option<&str>,
+        obs_boundary: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
         let parsed_price_spec = parse_price_spec(price_spec)?;
+        let parsed_obs_boundary = parse_obs_boundary(obs_boundary)?;
         let inner = ordstate_core::client::OrderSnapshot {
             side: parse_side(side)?,
             ord_type: parse_ord_type(ord_type)?,
@@ -1291,7 +1364,7 @@ impl OrderSnapshot {
             cum_qty: cum_qty.inner,
             leaves_qty: leaves_qty.map(|q| q.inner),
             avg_px: avg_px.map(|p| p.inner),
-            obs_boundary: None,
+            obs_boundary: parsed_obs_boundary,
         };
         Ok(Self { inner })
     }
@@ -1373,6 +1446,11 @@ impl OrderSnapshot {
     #[getter]
     fn price_spec<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyDict>>> {
         price_spec_to_py(py, self.inner.price_spec)
+    }
+
+    #[getter]
+    fn obs_boundary(&self) -> Option<PyObsBoundary> {
+        self.inner.obs_boundary.map(|inner| PyObsBoundary { inner })
     }
 }
 
@@ -2908,7 +2986,7 @@ impl ClientRegistry {
         pack_client_result(py, res, &buf)
     }
 
-    #[pyo3(signature = (order_key, ts, cl_ord_id = None, venue_order_id = None))]
+    #[pyo3(signature = (order_key, ts, cl_ord_id = None, venue_order_id = None, obs_boundary = None))]
     fn on_ack_new<'py>(
         &mut self,
         py: Python<'py>,
@@ -2916,6 +2994,7 @@ impl ClientRegistry {
         ts: u64,
         cl_ord_id: Option<&str>,
         venue_order_id: Option<&str>,
+        obs_boundary: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Bound<'py, PyDict>> {
         let input = ClientInput::OnAckNew {
             target: OrderRef::Key(key_from_u64(order_key)?),
@@ -2927,7 +3006,7 @@ impl ClientRegistry {
                 .map(|s| VenueOrderId::try_new(s.as_bytes()))
                 .transpose()
                 .map_err(to_py_err)?,
-            obs_boundary: None,
+            obs_boundary: parse_obs_boundary(obs_boundary)?,
             ts: Timestamp(ts),
         };
         let mut buf = [None; MAX_OUTPUTS_PER_CALL];
@@ -2935,7 +3014,7 @@ impl ClientRegistry {
         pack_client_result(py, res, &buf)
     }
 
-    #[pyo3(signature = (order_key, ts, reason = "other", venue_code = 0, cl_ord_id = None, venue_order_id = None))]
+    #[pyo3(signature = (order_key, ts, reason = "other", venue_code = 0, cl_ord_id = None, venue_order_id = None, obs_boundary = None))]
     #[allow(clippy::too_many_arguments)]
     fn on_reject_new<'py>(
         &mut self,
@@ -2946,6 +3025,7 @@ impl ClientRegistry {
         venue_code: i32,
         cl_ord_id: Option<&str>,
         venue_order_id: Option<&str>,
+        obs_boundary: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Bound<'py, PyDict>> {
         let input = ClientInput::OnRejectNew {
             target: OrderRef::Key(key_from_u64(order_key)?),
@@ -2957,7 +3037,7 @@ impl ClientRegistry {
                 .map(|s| VenueOrderId::try_new(s.as_bytes()))
                 .transpose()
                 .map_err(to_py_err)?,
-            obs_boundary: None,
+            obs_boundary: parse_obs_boundary(obs_boundary)?,
             reason: parse_ord_rej_reason(reason)?,
             venue_code,
             ts: Timestamp(ts),
@@ -2979,6 +3059,7 @@ impl ClientRegistry {
         cl_ord_id = None,
         venue_order_id = None,
         freshness_proven = false,
+        obs_boundary = None,
     ))]
     #[allow(clippy::too_many_arguments)]
     fn on_execution<'py>(
@@ -2995,6 +3076,7 @@ impl ClientRegistry {
         cl_ord_id: Option<&str>,
         venue_order_id: Option<&str>,
         freshness_proven: bool,
+        obs_boundary: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Bound<'py, PyDict>> {
         let input = ClientInput::OnExecution {
             target: OrderRef::Key(key_from_u64(order_key)?),
@@ -3006,7 +3088,7 @@ impl ClientRegistry {
                 .map(|s| VenueOrderId::try_new(s.as_bytes()))
                 .transpose()
                 .map_err(to_py_err)?,
-            obs_boundary: None,
+            obs_boundary: parse_obs_boundary(obs_boundary)?,
             exec_id: ExecId::try_new(exec_id.as_bytes()).map_err(to_py_err)?,
             last_qty: to_non_zero_qty(last_qty)?,
             last_px: last_px.inner,
@@ -3040,7 +3122,7 @@ impl ClientRegistry {
         pack_client_result(py, res, &buf)
     }
 
-    #[pyo3(signature = (order_key, ts, cl_ord_id = None, venue_order_id = None, reported_cum = None))]
+    #[pyo3(signature = (order_key, ts, cl_ord_id = None, venue_order_id = None, reported_cum = None, obs_boundary = None))]
     fn on_canceled<'py>(
         &mut self,
         py: Python<'py>,
@@ -3049,6 +3131,7 @@ impl ClientRegistry {
         cl_ord_id: Option<&str>,
         venue_order_id: Option<&str>,
         reported_cum: Option<&Qty>,
+        obs_boundary: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Bound<'py, PyDict>> {
         let input = ClientInput::OnCanceled {
             target: OrderRef::Key(key_from_u64(order_key)?),
@@ -3060,7 +3143,7 @@ impl ClientRegistry {
                 .map(|s| VenueOrderId::try_new(s.as_bytes()))
                 .transpose()
                 .map_err(to_py_err)?,
-            obs_boundary: None,
+            obs_boundary: parse_obs_boundary(obs_boundary)?,
             reported_cum: reported_cum.map(|q| q.inner),
             reported_leaves: None,
             reported_avg_px: None,
@@ -3129,6 +3212,7 @@ impl ClientRegistry {
         new_display_qty = None,
         new_min_qty = None,
         new_price_spec = None,
+        obs_boundary = None,
     ))]
     #[allow(clippy::too_many_arguments)]
     fn on_replaced<'py>(
@@ -3147,12 +3231,13 @@ impl ClientRegistry {
         new_display_qty: Option<&Bound<'_, PyAny>>,
         new_min_qty: Option<&Bound<'_, PyAny>>,
         new_price_spec: Option<&Bound<'_, PyAny>>,
+        obs_boundary: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Bound<'py, PyDict>> {
         let input = ClientInput::OnReplaced {
             target: OrderRef::Key(key_from_u64(order_key)?),
             cl_ord_id: None,
             venue_order_id: None,
-            obs_boundary: None,
+            obs_boundary: parse_obs_boundary(obs_boundary)?,
             req_cl_ord_id: req_cl_ord_id
                 .map(|s| ClOrdId::try_new(s.as_bytes()))
                 .transpose()
@@ -3177,7 +3262,7 @@ impl ClientRegistry {
         pack_client_result(py, res, &buf)
     }
 
-    #[pyo3(signature = (order_key, ts, cl_ord_id = None, venue_order_id = None, reported_cum = None))]
+    #[pyo3(signature = (order_key, ts, cl_ord_id = None, venue_order_id = None, reported_cum = None, obs_boundary = None))]
     fn on_expired<'py>(
         &mut self,
         py: Python<'py>,
@@ -3186,6 +3271,7 @@ impl ClientRegistry {
         cl_ord_id: Option<&str>,
         venue_order_id: Option<&str>,
         reported_cum: Option<&Qty>,
+        obs_boundary: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Bound<'py, PyDict>> {
         let input = ClientInput::OnExpired {
             target: OrderRef::Key(key_from_u64(order_key)?),
@@ -3197,7 +3283,7 @@ impl ClientRegistry {
                 .map(|s| VenueOrderId::try_new(s.as_bytes()))
                 .transpose()
                 .map_err(to_py_err)?,
-            obs_boundary: None,
+            obs_boundary: parse_obs_boundary(obs_boundary)?,
             reported_cum: reported_cum.map(|q| q.inner),
             ts: Timestamp(ts),
         };
@@ -3216,6 +3302,7 @@ impl ClientRegistry {
         cl_ord_id = None,
         venue_order_id = None,
         reported_status = None,
+        obs_boundary = None,
     ))]
     #[allow(clippy::too_many_arguments)]
     fn on_cancel_reject<'py>(
@@ -3230,6 +3317,7 @@ impl ClientRegistry {
         cl_ord_id: Option<&str>,
         venue_order_id: Option<&str>,
         reported_status: Option<&str>,
+        obs_boundary: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Bound<'py, PyDict>> {
         let input = ClientInput::OnCancelReject {
             target: OrderRef::Key(key_from_u64(order_key)?),
@@ -3241,7 +3329,7 @@ impl ClientRegistry {
                 .map(|s| VenueOrderId::try_new(s.as_bytes()))
                 .transpose()
                 .map_err(to_py_err)?,
-            obs_boundary: None,
+            obs_boundary: parse_obs_boundary(obs_boundary)?,
             req_cl_ord_id: ClOrdId::try_new(req_cl_ord_id.as_bytes()).map_err(to_py_err)?,
             response_to: parse_cxl_rej_response_to(response_to)?,
             reason: parse_cxl_rej_reason(reason)?,
@@ -3268,6 +3356,7 @@ impl ClientRegistry {
         new_display_qty = None,
         new_min_qty = None,
         new_price_spec = None,
+        obs_boundary = None,
     ))]
     #[allow(clippy::too_many_arguments)]
     fn on_restated<'py>(
@@ -3286,6 +3375,7 @@ impl ClientRegistry {
         new_display_qty: Option<&Bound<'_, PyAny>>,
         new_min_qty: Option<&Bound<'_, PyAny>>,
         new_price_spec: Option<&Bound<'_, PyAny>>,
+        obs_boundary: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Bound<'py, PyDict>> {
         let input = ClientInput::OnRestated {
             target: OrderRef::Key(key_from_u64(order_key)?),
@@ -3297,7 +3387,7 @@ impl ClientRegistry {
                 .map(|s| VenueOrderId::try_new(s.as_bytes()))
                 .transpose()
                 .map_err(to_py_err)?,
-            obs_boundary: None,
+            obs_boundary: parse_obs_boundary(obs_boundary)?,
             restatement_reason: parse_restate_reason(restatement_reason)?,
             triggered,
             new_qty: new_qty.map(to_non_zero_qty).transpose()?,
@@ -3327,6 +3417,7 @@ impl ClientRegistry {
         venue_order_id = None,
         freshness_proven = false,
         predecessor_proven = false,
+        obs_boundary = None,
     ))]
     #[allow(clippy::too_many_arguments)]
     fn on_trade_cancel<'py>(
@@ -3344,6 +3435,7 @@ impl ClientRegistry {
         venue_order_id: Option<&str>,
         freshness_proven: bool,
         predecessor_proven: bool,
+        obs_boundary: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Bound<'py, PyDict>> {
         let input = ClientInput::OnTradeCancel {
             target: OrderRef::Key(key_from_u64(order_key)?),
@@ -3355,7 +3447,7 @@ impl ClientRegistry {
                 .map(|s| VenueOrderId::try_new(s.as_bytes()))
                 .transpose()
                 .map_err(to_py_err)?,
-            obs_boundary: None,
+            obs_boundary: parse_obs_boundary(obs_boundary)?,
             exec_id: ExecId::try_new(exec_id.as_bytes()).map_err(to_py_err)?,
             exec_ref_id: ExecId::try_new(exec_ref_id.as_bytes()).map_err(to_py_err)?,
             rev_num,
@@ -3386,6 +3478,7 @@ impl ClientRegistry {
         venue_order_id = None,
         freshness_proven = false,
         predecessor_proven = false,
+        obs_boundary = None,
     ))]
     #[allow(clippy::too_many_arguments)]
     fn on_trade_correct<'py>(
@@ -3405,6 +3498,7 @@ impl ClientRegistry {
         venue_order_id: Option<&str>,
         freshness_proven: bool,
         predecessor_proven: bool,
+        obs_boundary: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Bound<'py, PyDict>> {
         let input = ClientInput::OnTradeCorrect {
             target: OrderRef::Key(key_from_u64(order_key)?),
@@ -3416,7 +3510,7 @@ impl ClientRegistry {
                 .map(|s| VenueOrderId::try_new(s.as_bytes()))
                 .transpose()
                 .map_err(to_py_err)?,
-            obs_boundary: None,
+            obs_boundary: parse_obs_boundary(obs_boundary)?,
             exec_id: ExecId::try_new(exec_id.as_bytes()).map_err(to_py_err)?,
             exec_ref_id: ExecId::try_new(exec_ref_id.as_bytes()).map_err(to_py_err)?,
             rev_num,
@@ -3575,7 +3669,7 @@ impl ClientRegistry {
         pack_client_result(py, res, &buf)
     }
 
-    #[pyo3(signature = (order_key, req_cl_ord_id, ts, after_completed_send = false))]
+    #[pyo3(signature = (order_key, req_cl_ord_id, ts, after_completed_send = false, obs_boundary = None))]
     fn order_not_found<'py>(
         &mut self,
         py: Python<'py>,
@@ -3583,12 +3677,13 @@ impl ClientRegistry {
         req_cl_ord_id: &str,
         ts: u64,
         after_completed_send: bool,
+        obs_boundary: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Bound<'py, PyDict>> {
         let input = ClientInput::OrderNotFound {
             target: OrderRef::Key(key_from_u64(order_key)?),
             req_cl_ord_id: ClOrdId::try_new(req_cl_ord_id.as_bytes()).map_err(to_py_err)?,
             after_completed_send,
-            obs_boundary: None,
+            obs_boundary: parse_obs_boundary(obs_boundary)?,
             ts: Timestamp(ts),
         };
         let mut buf = [None; MAX_OUTPUTS_PER_CALL];
@@ -3622,6 +3717,7 @@ fn _ordstate(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<Qty>()?;
     m.add_class::<RegistryConfig>()?;
     m.add_class::<OrderView>()?;
+    m.add_class::<PyObsBoundary>()?;
     m.add_class::<OrderSnapshot>()?;
     m.add_class::<VenueOrderSnapshot>()?;
     m.add_class::<VenueRegistry>()?;

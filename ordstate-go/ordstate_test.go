@@ -1196,3 +1196,121 @@ func TestIssue99ClientObsBoundarySnapshotsAndEvents(t *testing.T) {
 		t.Fatalf("expected adopted ObsBoundary={2 50}, got %+v", adSnap.ObsBoundary)
 	}
 }
+
+func TestIssue103ClientExecutionFreshnessProvenAfterBoundarylessSnapshot(t *testing.T) {
+	cli, err := NewClientRegistry(DefaultConfig(16))
+	if err != nil {
+		t.Fatalf("NewClientRegistry: %v", err)
+	}
+	defer cli.Close()
+
+	sendRes, err := cli.SendNew(ClientNewOrder{
+		ClOrdID:        "C-FRESH-1",
+		InstrumentID:   "AAPL",
+		Side:           SideBuy,
+		OrdType:        OrdTypeLimit,
+		TIF:            TIFDay,
+		TermPriceScale: 2,
+		TermQtyScale:   0,
+		Qty:            Qty{Mantissa: 100, Scale: 0},
+		LimitPx:        &Price{Mantissa: 10000, Scale: 2},
+		ExpireAt:       10_000,
+		TS:             100,
+	})
+	if err != nil {
+		t.Fatalf("SendNew: %v", err)
+	}
+	k := sendRes.OrderKey
+
+	if _, err := cli.OnAckNew(k, "C-FRESH-1", "V-FRESH-1", 110); err != nil {
+		t.Fatalf("OnAckNew: %v", err)
+	}
+
+	// Authoritative snapshot without an observation boundary (boundaryless anchor).
+	snapOut, err := cli.OnOrderSnapshot(ClientOrderSnapshot{
+		OrderKey: k,
+		Snapshot: OrderSnapshot{
+			Side:     SideBuy,
+			OrdType:  OrdTypeLimit,
+			TIF:      TIFDay,
+			Ack:      AckAcknowledged,
+			Closure:  ClosureOpen,
+			OrderQty: Qty{Mantissa: 100, Scale: 0},
+			CumQty:   Qty{Mantissa: 0, Scale: 0},
+			LimitPx:  &Price{Mantissa: 10000, Scale: 2},
+			ExpireAt: 10_000,
+		},
+		Authoritative: true,
+		CutoverProven: true,
+		TS:            120,
+	})
+	if err != nil {
+		t.Fatalf("OnOrderSnapshot: %v", err)
+	}
+	if snapOut.Kind != OutcomeApplied {
+		t.Fatalf("expected OutcomeApplied on boundaryless snapshot, got %+v", snapOut)
+	}
+
+	// 1. Unproven fill via OnExecutionWithObs remains Uncertain(EvictedLedgerUnproven).
+	unproven, err := cli.OnExecutionWithObs(
+		k,
+		"EX-UNPROVEN",
+		Qty{Mantissa: 1, Scale: 0},
+		Price{Mantissa: 10000, Scale: 2},
+		&ObsBoundary{Epoch: 1, Seq: 1},
+		130,
+	)
+	if err != nil {
+		t.Fatalf("OnExecutionWithObs: %v", err)
+	}
+	if unproven.Kind != OutcomeUncertain || unproven.Reason != 0 {
+		t.Fatalf("expected OutcomeUncertain(EvictedLedgerUnproven=0), got %+v", unproven)
+	}
+	if v, _ := cli.GetOrder(k); v.CumExecuted.Mantissa != 0 {
+		t.Fatalf("expected CumExecuted=0 after unproven fill, got %+v", v)
+	}
+
+	// 2. Proven fresh fill via OnExecutionReport applies once.
+	proven, err := cli.OnExecutionReport(ClientExecution{
+		OrderKey:        k,
+		ClOrdID:         "C-FRESH-1",
+		VenueOrderID:    "V-FRESH-1",
+		ExecID:          "EX-PROVEN-1",
+		LastQty:         Qty{Mantissa: 1, Scale: 0},
+		LastPx:          Price{Mantissa: 10000, Scale: 2},
+		FreshnessProven: true,
+		ObsBoundary:     &ObsBoundary{Epoch: 1, Seq: 2},
+		TS:              140,
+	})
+	if err != nil {
+		t.Fatalf("OnExecutionReport proven: %v", err)
+	}
+	if proven.Kind != OutcomeApplied {
+		t.Fatalf("expected OutcomeApplied on proven fill, got %+v", proven)
+	}
+	if v, _ := cli.GetOrder(k); v.CumExecuted.Mantissa != 1 {
+		t.Fatalf("expected CumExecuted=1 after proven fill, got %+v", v)
+	}
+
+	// 3. Duplicate submission of the same ExecID is deduplicated (applies once).
+	dup, err := cli.OnExecutionReport(ClientExecution{
+		OrderKey:        k,
+		ClOrdID:         "C-FRESH-1",
+		VenueOrderID:    "V-FRESH-1",
+		ExecID:          "EX-PROVEN-1",
+		LastQty:         Qty{Mantissa: 1, Scale: 0},
+		LastPx:          Price{Mantissa: 10000, Scale: 2},
+		FreshnessProven: true,
+		ObsBoundary:     &ObsBoundary{Epoch: 1, Seq: 2},
+		TS:              145,
+	})
+	if err != nil {
+		t.Fatalf("OnExecutionReport duplicate: %v", err)
+	}
+	if dup.Kind != OutcomeIgnored {
+		t.Fatalf("expected OutcomeIgnored on repeated ExecID, got %+v", dup)
+	}
+	if v, _ := cli.GetOrder(k); v.CumExecuted.Mantissa != 1 {
+		t.Fatalf("expected CumExecuted=1 after duplicate fill, got %+v", v)
+	}
+}
