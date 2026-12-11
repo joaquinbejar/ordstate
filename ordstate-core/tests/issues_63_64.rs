@@ -1,5 +1,7 @@
 //! Regression tests for GitHub issues #63 and #64.
 
+#![cfg(feature = "client")]
+
 use ordstate_core::prelude::*;
 
 fn cid(s: &str) -> ClOrdId {

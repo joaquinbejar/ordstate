@@ -66,21 +66,21 @@ impl ClientRegistry {
         config.validate_client()?;
         Ok(Self {
             config_digest: compute_config_digest(PERSPECTIVE_CLIENT, &config),
-            slab: Slab::new(config.max_orders),
-            aliases: AliasIndex::new(
+            slab: Slab::try_new(config.max_orders)?,
+            aliases: AliasIndex::try_new(
                 config.max_orders,
                 config.max_aliases,
                 config.max_aliases_per_order,
                 config.hash_seed,
-            ),
-            ledger: LedgerPool::new(
+            )?,
+            ledger: LedgerPool::try_new(
                 ExecIdScope::PerOrder,
                 config.max_orders,
                 config.max_ledger_entries,
                 config.max_execs_per_order,
                 config.max_seen_reports,
                 config.hash_seed,
-            ),
+            )?,
             last_record_buf: [0u8; MAX_RECORD_BYTES],
             last_record_len: 0,
             replay_recording: true,
@@ -842,6 +842,13 @@ impl ClientRegistry {
                     "active ClOrdId missing from client alias index",
                 ));
             }
+            if let Some(vid) = order.active_venue_order_id
+                && self.aliases.resolve_venue_order_id(&vid) != Some(key)
+            {
+                return Err(OrdstateError::validation(
+                    "active VenueOrderId missing from client alias index",
+                ));
+            }
             if !order.history_incomplete {
                 let expected = self
                     .ledger
@@ -959,12 +966,18 @@ impl ClientRegistry {
     ) -> Result<bool, OrdstateError> {
         let mut ops = [AliasOp::RetirePendingCancel; 2];
         let mut len = 0usize;
-        if let Some(vid) = venue_order_id
-            && (order.active_venue_order_id.is_none() || order.active_venue_order_id != Some(vid))
-            && let Some(slot) = ops.get_mut(len)
-        {
-            *slot = AliasOp::BindVenue(vid);
-            len += 1;
+        if let Some(vid) = venue_order_id {
+            if order.active_venue_order_id.is_none() {
+                if let Some(slot) = ops.get_mut(len) {
+                    *slot = AliasOp::BindVenue(vid);
+                    len += 1;
+                }
+            } else if order.active_venue_order_id != Some(vid)
+                && let Some(slot) = ops.get_mut(len)
+            {
+                *slot = AliasOp::BindExtraVenue(vid);
+                len += 1;
+            }
         }
         if let Some(cl) = cl_ord_id
             && let Some(slot) = ops.get_mut(len)
@@ -983,17 +996,20 @@ impl ClientRegistry {
         venue_order_id: Option<VenueOrderId>,
     ) -> bool {
         let mut cap_hit = false;
-        if let Some(vid) = venue_order_id
-            && (order.active_venue_order_id.is_none() || order.active_venue_order_id != Some(vid))
-        {
-            match self.aliases.bind_venue_order_id(key, vid) {
-                Ok(()) => {
-                    if order.active_venue_order_id.is_none() {
-                        order.active_venue_order_id = Some(vid);
-                    }
+        if let Some(vid) = venue_order_id {
+            if order.active_venue_order_id.is_none() {
+                match self.aliases.bind_venue_order_id(key, vid) {
+                    Ok(()) => order.active_venue_order_id = Some(vid),
+                    Err(StorageError::CapacityExceeded { .. }) => cap_hit = true,
+                    Err(_) => {}
                 }
-                Err(StorageError::CapacityExceeded { .. }) => cap_hit = true,
-                Err(_) => {}
+            } else if order.active_venue_order_id != Some(vid)
+                && matches!(
+                    self.aliases.bind_extra_venue_order_id(key, vid),
+                    Err(StorageError::CapacityExceeded { .. })
+                )
+            {
+                cap_hit = true;
             }
         }
         if let Some(cl) = cl_ord_id
@@ -2486,6 +2502,9 @@ impl ClientRegistry {
                     }
                 }
                 Err(_) => {
+                    if matched_pending {
+                        retire_pr = true;
+                    }
                     next.needs_reconciliation = true;
                     staged.push(ClientOutput::NumericOverflow { order_key: key })?;
                     staged.push(ClientOutput::ReconciliationRequired {
@@ -2521,13 +2540,19 @@ impl ClientRegistry {
             *slot = AliasOp::RetirePendingReplace;
             alias_ops_len += 1;
         }
-        if let Some(vid) = venue_order_id
-            && new_venue_order_id != Some(vid)
-            && (next.active_venue_order_id.is_none() || next.active_venue_order_id != Some(vid))
-            && let Some(slot) = alias_ops.get_mut(alias_ops_len)
-        {
-            *slot = AliasOp::BindVenue(vid);
-            alias_ops_len += 1;
+        let effective_active_venue = new_venue_order_id.or(next.active_venue_order_id);
+        if let Some(vid) = venue_order_id {
+            if effective_active_venue.is_none() {
+                if let Some(slot) = alias_ops.get_mut(alias_ops_len) {
+                    *slot = AliasOp::BindVenue(vid);
+                    alias_ops_len += 1;
+                }
+            } else if effective_active_venue != Some(vid)
+                && let Some(slot) = alias_ops.get_mut(alias_ops_len)
+            {
+                *slot = AliasOp::BindExtraVenue(vid);
+                alias_ops_len += 1;
+            }
         }
         if let Some(cl) = cl_ord_id
             && let Some(slot) = alias_ops.get_mut(alias_ops_len)
@@ -3123,10 +3148,11 @@ impl ClientRegistry {
             }
         }
 
-        let old_px = entry
-            .px
-            .checked_widen(next.acct_price_scale.saturating_sub(entry.px_scale))?;
-        let old_term = entry.qty.checked_mul_price(old_px)?;
+        let px_delta = next.acct_price_scale.saturating_sub(entry.px_scale);
+        let old_term = entry
+            .qty
+            .checked_mul_price(entry.px)?
+            .checked_widen(px_delta)?;
         next.cum_executed = next.cum_executed.checked_sub(entry.qty)?;
         next.cum_accounted = next.cum_accounted.checked_sub(entry.qty)?;
         if next.cum_executed.get() < 0 || next.cum_accounted.get() < 0 {
@@ -3385,10 +3411,8 @@ impl ClientRegistry {
                 next.acct_price_scale = target_p_scale;
             }
             let old_q = entry.qty.checked_widen(q_delta)?;
-            let old_p = entry
-                .px
-                .checked_widen(next.acct_price_scale.saturating_sub(entry.px_scale))?;
-            let old_term = old_q.checked_mul_price(old_p)?;
+            let px_delta = next.acct_price_scale.saturating_sub(entry.px_scale);
+            let old_term = old_q.checked_mul_price(entry.px)?.checked_widen(px_delta)?;
             let rq = new_qty.widen_to(next.acct_qty_scale)?;
             let rp = new_px.widen_to(next.acct_price_scale)?;
             let new_term = rq.checked_mul_price(rp)?;
@@ -3613,19 +3637,42 @@ impl ClientRegistry {
             if snap_cum > next.cum_reported {
                 next.cum_reported = snap_cum;
             }
+            let mut staged = StagedOutputs::new();
+            let mut had_pc = false;
+            let mut had_pr = false;
             if !next.closure.is_closed() && snapshot.closure.is_closed() {
                 next.closure = snapshot.closure;
                 next.closure_source = Some(ClosureSource::VenueFact);
+                had_pc = next.pending_cancel.take().is_some();
+                had_pr = next.pending_replace.take().is_some();
+                if next.expire_at.is_some() {
+                    staged.push(ClientOutput::CancelTimer {
+                        order_key: key,
+                        deadline_rev: next.deadline_rev,
+                    })?;
+                }
+                staged.push(ClientOutput::OrderClosed {
+                    order_key: key,
+                    closure: snapshot.closure,
+                    closure_source: ClosureSource::VenueFact,
+                })?;
             }
             if snapshot.ack == AckState::Acknowledged {
                 next.ack = AckState::Acknowledged;
             }
             advance_watermark(&mut next.last_snapshot_boundary, snapshot.obs_boundary);
+            let written = self.flush_outputs(&staged, out_buf)?;
+            if had_pc {
+                self.aliases.retire_pending_cancel(key);
+            }
+            if had_pr {
+                self.aliases.retire_pending_replace(key);
+            }
             *self.slab.get_mut(key)? = next;
             return Ok(ApplyResult {
                 key: Some(key),
                 outcome: Outcome::Applied,
-                outputs_written: 0,
+                outputs_written: written,
             });
         }
 
@@ -4000,10 +4047,23 @@ impl ClientRegistry {
             ));
         }
 
+        let spec_scale = match snapshot.price_spec {
+            PriceSpec::None => 0,
+            PriceSpec::Trail(t) => {
+                let off = match t.offset {
+                    crate::types::modifiers::TrailOffset::Absolute(p) => p.scale(),
+                    crate::types::modifiers::TrailOffset::Bps(_) => 0,
+                };
+                off.max(t.limit_offset.map_or(0, Price::scale))
+            }
+            PriceSpec::Peg(p) => p.offset.map_or(0, Price::scale),
+        };
         let p_scale = snapshot
             .limit_px
             .map_or(0, Price::scale)
-            .max(snapshot.stop_px.map_or(0, Price::scale));
+            .max(snapshot.stop_px.map_or(0, Price::scale))
+            .max(spec_scale)
+            .max(snapshot.avg_px.map_or(0, Price::scale));
         let q_scale = snapshot
             .order_qty
             .scale()

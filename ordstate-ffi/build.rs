@@ -2,7 +2,8 @@
 
 fn main() {
     let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
-    let major = 0u32;
+    // Matches `ORDSTATE_ABI_VERSION_MAJOR` in `src/lib.rs` and `docs/abi.md`.
+    let major = 1u32;
 
     if target_os == "linux" {
         println!("cargo:rustc-cdylib-link-arg=-Wl,-soname,libordstate.so.{major}");

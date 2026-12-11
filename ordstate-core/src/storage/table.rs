@@ -89,8 +89,26 @@ pub struct OpenAddrTable<K, V> {
 
 impl<K: TableKey, V: Copy> OpenAddrTable<K, V> {
     /// Creates a pre-allocated table holding up to `max_entries` items at `<= 50%` load.
+    ///
+    /// # Panics
+    /// Panics if the table capacity overflows or allocation fails. Prefer [`Self::try_new`]
+    /// for fallible construction from untrusted configuration.
     #[must_use]
     pub fn new(max_entries: usize, hash_seed: [u8; 16], resource_name: &'static str) -> Self {
+        Self::try_new(max_entries, hash_seed, resource_name)
+            .expect("OpenAddrTable allocation failed")
+    }
+
+    /// Fallibly creates a pre-allocated table holding up to `max_entries` items at `<= 50%` load.
+    ///
+    /// # Errors
+    /// Returns [`StorageError::CapacityExceeded`] if capacity arithmetic overflows or
+    /// backing allocation fails.
+    pub fn try_new(
+        max_entries: usize,
+        hash_seed: [u8; 16],
+        resource_name: &'static str,
+    ) -> Result<Self, StorageError> {
         let mut lo = [0u8; 8];
         let mut hi = [0u8; 8];
         lo.copy_from_slice(&hash_seed[0..8]);
@@ -102,16 +120,23 @@ impl<K: TableKey, V: Copy> OpenAddrTable<K, V> {
             0
         } else {
             max_entries
-                .saturating_mul(2)
-                .max(4)
-                .checked_next_power_of_two()
-                .unwrap_or(1 << 30)
+                .checked_mul(2)
+                .map(|n| n.max(4))
+                .and_then(usize::checked_next_power_of_two)
+                .ok_or(StorageError::CapacityExceeded {
+                    resource: resource_name,
+                })?
         };
 
-        let mut buckets = Vec::with_capacity(table_cap);
+        let mut buckets = Vec::new();
+        buckets
+            .try_reserve_exact(table_cap)
+            .map_err(|_| StorageError::CapacityExceeded {
+                resource: resource_name,
+            })?;
         buckets.resize_with(table_cap, || None);
 
-        Self {
+        Ok(Self {
             buckets,
             mask: table_cap.saturating_sub(1),
             len: 0,
@@ -119,7 +144,7 @@ impl<K: TableKey, V: Copy> OpenAddrTable<K, V> {
             k0,
             k1,
             resource_name,
-        }
+        })
     }
 
     /// Returns the number of live entries.

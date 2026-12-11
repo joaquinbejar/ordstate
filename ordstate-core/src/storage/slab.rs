@@ -25,12 +25,26 @@ impl<T> Slab<T> {
     /// Creates a new pre-allocated slab with capacity `max_orders`.
     ///
     /// # Panics
-    /// Does not panic; `max_orders == 0` creates an empty slab that always
-    /// returns [`StorageError::CapacityExceeded`].
+    /// Panics if allocation fails. Prefer [`Self::try_new`] for fallible construction.
     #[must_use]
     pub fn new(max_orders: u32) -> Self {
-        let cap = max_orders as usize;
-        let mut slots = Vec::with_capacity(cap);
+        Self::try_new(max_orders).expect("Slab allocation failed")
+    }
+
+    /// Fallibly creates a new pre-allocated slab with capacity `max_orders`.
+    ///
+    /// # Errors
+    /// Returns [`StorageError::CapacityExceeded`] if backing allocation fails.
+    pub fn try_new(max_orders: u32) -> Result<Self, StorageError> {
+        let cap = usize::try_from(max_orders).map_err(|_| StorageError::CapacityExceeded {
+            resource: "order_slab",
+        })?;
+        let mut slots = Vec::new();
+        slots
+            .try_reserve_exact(cap)
+            .map_err(|_| StorageError::CapacityExceeded {
+                resource: "order_slab",
+            })?;
         for _ in 0..cap {
             slots.push(Slot {
                 generation: 1,
@@ -38,15 +52,20 @@ impl<T> Slab<T> {
             });
         }
         // Populate LIFO free-list in reverse so initial allocations yield 0, 1, 2, ...
-        let mut free_list = Vec::with_capacity(cap);
+        let mut free_list = Vec::new();
+        free_list
+            .try_reserve_exact(cap)
+            .map_err(|_| StorageError::CapacityExceeded {
+                resource: "order_slab",
+            })?;
         for idx in (0..max_orders).rev() {
             free_list.push(idx);
         }
-        Self {
+        Ok(Self {
             slots,
             free_list,
             len: 0,
-        }
+        })
     }
 
     /// Returns the total configured slot capacity.

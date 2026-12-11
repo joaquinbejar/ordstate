@@ -373,9 +373,9 @@ pub struct ordstate_order_view_t {
     pub closure_source: u8,
     /// `Side` (`0..=1`).
     pub side: u8,
-    /// `OrdType` (`0..=3`).
+    /// `OrdType` (`0..=6`).
     pub ord_type: u8,
-    /// `TimeInForce` (`0..=4`).
+    /// `TimeInForce` (`0..=6`).
     pub tif: u8,
     /// `1` if stop triggered, `0` otherwise.
     pub is_triggered: u8,

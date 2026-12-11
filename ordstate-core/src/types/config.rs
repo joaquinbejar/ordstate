@@ -2,6 +2,19 @@
 
 use crate::error::OrdstateError;
 
+/// Maximum permitted `max_orders` (`16_777_216`).
+pub const MAX_CONFIG_ORDERS: u32 = 16_777_216;
+/// Maximum permitted `max_aliases` (`67_108_864`).
+pub const MAX_CONFIG_ALIASES: u32 = 67_108_864;
+/// Maximum permitted `max_aliases_per_order` (`4_096`).
+pub const MAX_CONFIG_ALIASES_PER_ORDER: u32 = 4_096;
+/// Maximum permitted total retired alias ring slots (`max_orders * max_aliases_per_order`).
+pub const MAX_CONFIG_RETIRED_RING_SLOTS: usize = 67_108_864;
+/// Maximum permitted `max_ledger_entries` (`67_108_864`).
+pub const MAX_CONFIG_LEDGER_ENTRIES: u32 = 67_108_864;
+/// Maximum permitted `max_seen_reports` (`67_108_864`).
+pub const MAX_CONFIG_SEEN_REPORTS: u32 = 67_108_864;
+
 /// Configuration for [`crate::venue::VenueRegistry`] and [`crate::client::ClientRegistry`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct RegistryConfig {
@@ -83,15 +96,58 @@ impl RegistryConfig {
         if self.max_orders == 0 {
             return Err(OrdstateError::validation("max_orders must be >= 1"));
         }
-        let min_aliases = self.max_orders.saturating_mul(4);
+        if self.max_orders > MAX_CONFIG_ORDERS {
+            return Err(OrdstateError::validation(
+                "max_orders exceeds maximum supported bound",
+            ));
+        }
+        let min_aliases = self
+            .max_orders
+            .checked_mul(4)
+            .ok_or_else(|| OrdstateError::validation("max_orders * 4 overflows u32"))?;
         if self.max_aliases < min_aliases {
             return Err(OrdstateError::validation(
                 "max_aliases must be >= max_orders * 4",
             ));
         }
+        if self.max_aliases > MAX_CONFIG_ALIASES {
+            return Err(OrdstateError::validation(
+                "max_aliases exceeds maximum supported bound",
+            ));
+        }
         if self.max_aliases_per_order < 4 {
             return Err(OrdstateError::validation(
                 "max_aliases_per_order must be >= 4",
+            ));
+        }
+        if self.max_aliases_per_order > MAX_CONFIG_ALIASES_PER_ORDER {
+            return Err(OrdstateError::validation(
+                "max_aliases_per_order exceeds maximum supported bound",
+            ));
+        }
+        let ring_slots = usize::try_from(self.max_orders)
+            .ok()
+            .and_then(|o| {
+                usize::try_from(self.max_aliases_per_order)
+                    .ok()
+                    .and_then(|p| o.checked_mul(p))
+            })
+            .ok_or_else(|| {
+                OrdstateError::validation("max_orders * max_aliases_per_order overflows")
+            })?;
+        if ring_slots > MAX_CONFIG_RETIRED_RING_SLOTS {
+            return Err(OrdstateError::validation(
+                "max_orders * max_aliases_per_order exceeds maximum supported bound",
+            ));
+        }
+        if self.max_ledger_entries > MAX_CONFIG_LEDGER_ENTRIES {
+            return Err(OrdstateError::validation(
+                "max_ledger_entries exceeds maximum supported bound",
+            ));
+        }
+        if self.max_seen_reports > MAX_CONFIG_SEEN_REPORTS {
+            return Err(OrdstateError::validation(
+                "max_seen_reports exceeds maximum supported bound",
             ));
         }
         Ok(())

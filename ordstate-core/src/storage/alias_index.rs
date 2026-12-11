@@ -26,6 +26,8 @@ pub enum AliasNamespace {
 pub enum AliasOp {
     /// Calls [`AliasIndex::bind_venue_order_id`].
     BindVenue(VenueOrderId),
+    /// Calls [`AliasIndex::bind_extra_venue_order_id`].
+    BindExtraVenue(VenueOrderId),
     /// Calls [`AliasIndex::rotate_active_cl_ord_id`].
     RotateActiveCl(ClOrdId),
     /// Calls [`AliasIndex::bind_extra_cl_ord_id`].
@@ -67,6 +69,10 @@ pub struct AliasIndex {
 impl AliasIndex {
     /// Pre-allocates the alias index for `max_orders`, `max_aliases` per namespace,
     /// and `max_aliases_per_order` retired aliases per order.
+    ///
+    /// # Panics
+    /// Panics if capacity arithmetic overflows or allocation fails. Prefer [`Self::try_new`]
+    /// for fallible construction from untrusted configuration.
     #[must_use]
     pub fn new(
         max_orders: u32,
@@ -74,27 +80,69 @@ impl AliasIndex {
         max_aliases_per_order: u32,
         hash_seed: [u8; 16],
     ) -> Self {
+        Self::try_new(max_orders, max_aliases, max_aliases_per_order, hash_seed)
+            .expect("AliasIndex allocation failed")
+    }
+
+    /// Fallibly pre-allocates the alias index for `max_orders`, `max_aliases` per namespace,
+    /// and `max_aliases_per_order` retired aliases per order.
+    ///
+    /// # Errors
+    /// Returns [`StorageError::CapacityExceeded`] if capacity arithmetic overflows or
+    /// backing allocation fails.
+    pub fn try_new(
+        max_orders: u32,
+        max_aliases: u32,
+        max_aliases_per_order: u32,
+        hash_seed: [u8; 16],
+    ) -> Result<Self, StorageError> {
         let mut venue_seed = hash_seed;
         venue_seed[0] ^= 0x5A;
         venue_seed[15] ^= 0xA5;
 
-        let orders = max_orders as usize;
-        let per_order_cap = max_aliases_per_order as usize;
-        let ring_len = orders.saturating_mul(per_order_cap);
-        let mut retired_ring = Vec::with_capacity(ring_len);
+        let orders = usize::try_from(max_orders).map_err(|_| StorageError::CapacityExceeded {
+            resource: "alias_index",
+        })?;
+        let per_order_cap =
+            usize::try_from(max_aliases_per_order).map_err(|_| StorageError::CapacityExceeded {
+                resource: "alias_index",
+            })?;
+        let aliases_cap =
+            usize::try_from(max_aliases).map_err(|_| StorageError::CapacityExceeded {
+                resource: "alias_index",
+            })?;
+        let ring_len = orders
+            .checked_mul(per_order_cap)
+            .ok_or(StorageError::CapacityExceeded {
+                resource: "alias_index",
+            })?;
+
+        let mut per_order = Vec::new();
+        per_order
+            .try_reserve_exact(orders)
+            .map_err(|_| StorageError::CapacityExceeded {
+                resource: "alias_index",
+            })?;
+        per_order.resize_with(orders, OrderAliasMeta::default);
+
+        let mut retired_ring = Vec::new();
+        retired_ring
+            .try_reserve_exact(ring_len)
+            .map_err(|_| StorageError::CapacityExceeded {
+                resource: "alias_index",
+            })?;
         retired_ring.resize_with(ring_len, || None);
 
-        Self {
-            cl_table: OpenAddrTable::new(max_aliases as usize, hash_seed, "cl_ord_id_index"),
-            venue_table: OpenAddrTable::new(
-                max_aliases as usize,
-                venue_seed,
-                "venue_order_id_index",
-            ),
-            per_order: vec![OrderAliasMeta::default(); orders],
+        let cl_table = OpenAddrTable::try_new(aliases_cap, hash_seed, "cl_ord_id_index")?;
+        let venue_table = OpenAddrTable::try_new(aliases_cap, venue_seed, "venue_order_id_index")?;
+
+        Ok(Self {
+            cl_table,
+            venue_table,
+            per_order,
             retired_ring,
             max_aliases_per_order: per_order_cap,
-        }
+        })
     }
 
     /// Computes the keyed hash for `ClOrdId` for reuse across resolve/bind calls.
@@ -190,7 +238,7 @@ impl AliasIndex {
         let mut c_ops = 0usize;
         for op in ops {
             match op {
-                AliasOp::BindVenue(_) => v_ops += 1,
+                AliasOp::BindVenue(_) | AliasOp::BindExtraVenue(_) => v_ops += 1,
                 AliasOp::RotateActiveCl(_) | AliasOp::BindExtraCl(_) => c_ops += 1,
                 AliasOp::RetirePendingReplace | AliasOp::RetirePendingCancel => {}
             }
@@ -258,7 +306,7 @@ impl AliasIndex {
                                 ns: AliasNamespace,
                                 id: ExtId| {
             if cap == 0 {
-                if lookup(ns, id, journal, *jlen).is_some() {
+                if lookup(ns, id, journal, *jlen) == Some(key) {
                     match ns {
                         AliasNamespace::ClOrdId => *cl_free += 1,
                         AliasNamespace::VenueOrderId => *venue_free += 1,
@@ -279,6 +327,26 @@ impl AliasIndex {
             };
             if still_pinned {
                 return;
+            }
+
+            // Do not push an ID that is already present in the retired ring.
+            for offset in 0..(meta.retired_len as usize) {
+                let rpos = ((meta.retired_head as usize) + offset) % cap;
+                let mut existing = self.retired_ring.get(base + rpos).copied().flatten();
+                for i in (0..*ring_ov_len).rev() {
+                    if let Some(&(ov_pos, ov_node)) = ring_overrides.get(i)
+                        && ov_pos == rpos
+                    {
+                        existing = ov_node;
+                        break;
+                    }
+                }
+                if let Some(node) = existing
+                    && node.ns == ns
+                    && node.id == id
+                {
+                    return;
+                }
             }
 
             let write_pos = if (meta.retired_len as usize) < cap {
@@ -311,7 +379,7 @@ impl AliasIndex {
                             meta.active_venue.map(|x| *x.as_ext_id()) == Some(ev.id)
                         }
                     };
-                    if !evicted_pinned && lookup(ev.ns, ev.id, journal, *jlen).is_some() {
+                    if !evicted_pinned && lookup(ev.ns, ev.id, journal, *jlen) == Some(key) {
                         match ev.ns {
                             AliasNamespace::ClOrdId => *cl_free += 1,
                             AliasNamespace::VenueOrderId => *venue_free += 1,
@@ -370,6 +438,41 @@ impl AliasIndex {
                             AliasNamespace::VenueOrderId,
                             *old.as_ext_id(),
                         );
+                    }
+                }
+                AliasOp::BindExtraVenue(vid) => {
+                    let ext = *vid.as_ext_id();
+                    match lookup(
+                        AliasNamespace::VenueOrderId,
+                        ext,
+                        &table_journal,
+                        journal_len,
+                    ) {
+                        Some(_) => {}
+                        None => {
+                            if venue_free == 0 {
+                                return true;
+                            }
+                            venue_free -= 1;
+                            push_journal(
+                                &mut table_journal,
+                                &mut journal_len,
+                                AliasNamespace::VenueOrderId,
+                                ext,
+                                true,
+                            );
+                            sim_push_retired(
+                                &mut meta,
+                                &mut cl_free,
+                                &mut venue_free,
+                                &mut ring_overrides,
+                                &mut ring_ov_len,
+                                &mut table_journal,
+                                &mut journal_len,
+                                AliasNamespace::VenueOrderId,
+                                ext,
+                            );
+                        }
                     }
                 }
                 AliasOp::RotateActiveCl(new_active) => {
@@ -552,7 +655,7 @@ impl AliasIndex {
         else {
             return;
         };
-        self.push_retired(key.slot_index(), AliasNamespace::ClOrdId, *id.as_ext_id());
+        self.push_retired(key, AliasNamespace::ClOrdId, *id.as_ext_id());
     }
 
     /// Pins a pending replace `ClOrdId` for `key`.
@@ -584,7 +687,7 @@ impl AliasIndex {
         else {
             return;
         };
-        self.push_retired(key.slot_index(), AliasNamespace::ClOrdId, *id.as_ext_id());
+        self.push_retired(key, AliasNamespace::ClOrdId, *id.as_ext_id());
     }
 
     /// Rotates `active_cl_ord_id` to `new_active` (retiring the previous active ID).
@@ -617,7 +720,7 @@ impl AliasIndex {
             None
         };
         if let Some(old) = prev_active {
-            self.push_retired(key.slot_index(), AliasNamespace::ClOrdId, *old.as_ext_id());
+            self.push_retired(key, AliasNamespace::ClOrdId, *old.as_ext_id());
         }
         Ok(())
     }
@@ -660,11 +763,7 @@ impl AliasIndex {
             None
         };
         if let Some(old) = prev_venue {
-            self.push_retired(
-                key.slot_index(),
-                AliasNamespace::VenueOrderId,
-                *old.as_ext_id(),
-            );
+            self.push_retired(key, AliasNamespace::VenueOrderId, *old.as_ext_id());
         }
         Ok(())
     }
@@ -707,8 +806,48 @@ impl AliasIndex {
             Some(existing) if existing != key => Err(StorageError::DuplicateClOrdId),
             Some(_) => Ok(()),
             None => {
-                self.push_retired(key.slot_index(), AliasNamespace::ClOrdId, ext);
+                self.push_retired(key, AliasNamespace::ClOrdId, ext);
                 Ok(())
+            }
+        }
+    }
+
+    /// Binds an optional `VenueOrderId` as a retired alias for `key` if not already bound,
+    /// without rotating the pinned `active_venue_order_id`.
+    ///
+    /// # Errors
+    /// Returns [`StorageError::DuplicateVenueOrderId`] if bound to a different order, or
+    /// [`StorageError::CapacityExceeded`] if the table is full.
+    pub fn bind_extra_venue_order_id(
+        &mut self,
+        key: OrderKey,
+        id: VenueOrderId,
+    ) -> Result<(), StorageError> {
+        let ext = *id.as_ext_id();
+        let hash = self.venue_table.hash_key(&ext);
+        match self.venue_table.insert_if_absent_hashed(ext, key, hash)? {
+            Some(existing) if existing != key => Err(StorageError::DuplicateVenueOrderId),
+            Some(_) => Ok(()),
+            None => {
+                self.push_retired(key, AliasNamespace::VenueOrderId, ext);
+                Ok(())
+            }
+        }
+    }
+
+    /// Removes `id` from `ns` only if the lookup table still maps it to `owner`.
+    #[inline]
+    fn remove_if_owner(&mut self, ns: AliasNamespace, id: &ExtId, owner: OrderKey) {
+        match ns {
+            AliasNamespace::ClOrdId => {
+                if self.cl_table.get(id) == Some(owner) {
+                    self.cl_table.remove(id);
+                }
+            }
+            AliasNamespace::VenueOrderId => {
+                if self.venue_table.get(id) == Some(owner) {
+                    self.venue_table.remove(id);
+                }
             }
         }
     }
@@ -722,47 +861,33 @@ impl AliasIndex {
         let taken = core::mem::take(meta);
 
         if let Some(cl) = taken.active_cl {
-            self.cl_table.remove(cl.as_ext_id());
+            self.remove_if_owner(AliasNamespace::ClOrdId, cl.as_ext_id(), key);
         }
         if let Some(v) = taken.active_venue {
-            self.venue_table.remove(v.as_ext_id());
+            self.remove_if_owner(AliasNamespace::VenueOrderId, v.as_ext_id(), key);
         }
         if let Some(pc) = taken.pending_cancel {
-            self.cl_table.remove(pc.as_ext_id());
+            self.remove_if_owner(AliasNamespace::ClOrdId, pc.as_ext_id(), key);
         }
         if let Some(pr) = taken.pending_replace {
-            self.cl_table.remove(pr.as_ext_id());
+            self.remove_if_owner(AliasNamespace::ClOrdId, pr.as_ext_id(), key);
         }
 
         if self.max_aliases_per_order > 0 {
             let base = slot * self.max_aliases_per_order;
             for i in 0..self.max_aliases_per_order {
                 if let Some(node) = self.retired_ring.get_mut(base + i).and_then(Option::take) {
-                    match node.ns {
-                        AliasNamespace::ClOrdId => {
-                            self.cl_table.remove(&node.id);
-                        }
-                        AliasNamespace::VenueOrderId => {
-                            self.venue_table.remove(&node.id);
-                        }
-                    }
+                    self.remove_if_owner(node.ns, &node.id, key);
                 }
             }
         }
     }
 
-    fn push_retired(&mut self, slot_index: u32, ns: AliasNamespace, id: ExtId) {
-        let slot = slot_index as usize;
+    fn push_retired(&mut self, key: OrderKey, ns: AliasNamespace, id: ExtId) {
+        let slot = key.slot_index() as usize;
         if self.max_aliases_per_order == 0 {
-            // No retired horizon: remove immediately from hash table.
-            match ns {
-                AliasNamespace::ClOrdId => {
-                    self.cl_table.remove(&id);
-                }
-                AliasNamespace::VenueOrderId => {
-                    self.venue_table.remove(&id);
-                }
-            }
+            // No retired horizon: remove immediately from hash table if still owned by `key`.
+            self.remove_if_owner(ns, &id, key);
             return;
         }
 
@@ -784,6 +909,18 @@ impl AliasIndex {
 
         let cap = self.max_aliases_per_order;
         let base = slot * cap;
+        // Do not push an ID that is already present in the retired ring.
+        for offset in 0..(meta.retired_len as usize) {
+            let rpos = ((meta.retired_head as usize) + offset) % cap;
+            if let Some(Some(node)) = self.retired_ring.get(base + rpos)
+                && node.ns == ns
+                && node.id == id
+            {
+                return;
+            }
+        }
+
+        let mut to_remove: Option<(AliasNamespace, ExtId)> = None;
         let write_pos = if (meta.retired_len as usize) < cap {
             let pos = ((meta.retired_head as usize) + (meta.retired_len as usize)) % cap;
             meta.retired_len += 1;
@@ -807,14 +944,7 @@ impl AliasIndex {
                     }
                 };
                 if !evicted_pinned {
-                    match evicted.ns {
-                        AliasNamespace::ClOrdId => {
-                            self.cl_table.remove(&evicted.id);
-                        }
-                        AliasNamespace::VenueOrderId => {
-                            self.venue_table.remove(&evicted.id);
-                        }
-                    }
+                    to_remove = Some((evicted.ns, evicted.id));
                 }
             }
             pos
@@ -822,6 +952,9 @@ impl AliasIndex {
 
         if let Some(cell) = self.retired_ring.get_mut(base + write_pos) {
             *cell = Some(RetiredNode { ns, id });
+        }
+        if let Some((ev_ns, ev_id)) = to_remove {
+            self.remove_if_owner(ev_ns, &ev_id, key);
         }
     }
 

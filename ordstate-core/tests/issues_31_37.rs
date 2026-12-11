@@ -1,5 +1,7 @@
 //! Regression tests for `ordstate-core` issues #31–#36.
 
+#![cfg(all(feature = "venue", feature = "client"))]
+
 use ordstate_core::prelude::*;
 
 fn cid(s: &str) -> ClOrdId {

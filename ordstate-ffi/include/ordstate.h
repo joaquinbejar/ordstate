@@ -324,11 +324,11 @@ typedef struct ordstate_order_view_t {
      */
     uint8_t side;
     /*
-     `OrdType` (`0..=3`).
+     `OrdType` (`0..=6`).
      */
     uint8_t ord_type;
     /*
-     `TimeInForce` (`0..=4`).
+     `TimeInForce` (`0..=6`).
      */
     uint8_t tif;
     /*
