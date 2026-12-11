@@ -360,7 +360,7 @@ impl ClientRegistry {
             expire_at: o.expire_at,
             cum_qty: Qty::try_new(eff_cum.get(), o.acct_qty_scale)?,
             leaves_qty: Some(Qty::try_new(eff_leaves.get(), o.acct_qty_scale)?),
-            avg_px: o.avg_px()?,
+            avg_px: o.avg_px().ok().flatten(),
             obs_boundary: o
                 .cutover
                 .or(o.last_exec_boundary)
@@ -3623,10 +3623,45 @@ impl ClientRegistry {
 
         // Non-authoritative snapshots may only move components forward.
         if !authoritative {
-            let snap_cum = snapshot
-                .cum_qty
-                .widen_to(next.acct_qty_scale)
-                .unwrap_or(RawQty::ZERO);
+            let target_q_scale = next.acct_qty_scale.max(snapshot.cum_qty.scale());
+            let q_delta = target_q_scale - next.acct_qty_scale;
+            let snap_cum_res = (|| -> Result<RawQty, MathError> {
+                if q_delta > 0 {
+                    self.ledger
+                        .preflight_widen_order_execs(key.slot_index(), q_delta)?;
+                    next.cum_executed = next.cum_executed.checked_widen(q_delta)?;
+                    next.cum_adjustments =
+                        RawQty(next.cum_adjustments).checked_widen(q_delta)?.get();
+                    next.cum_accounted = next.cum_accounted.checked_widen(q_delta)?;
+                    next.cum_reported = next.cum_reported.checked_widen(q_delta)?;
+                    next.cum_baseline = next.cum_baseline.checked_widen(q_delta)?;
+                    if let Some(rl) = next.reported_leaves {
+                        next.reported_leaves = Some(rl.checked_widen(q_delta)?);
+                    }
+                    next.notional = next.notional.checked_widen(q_delta)?;
+                    next.acct_qty_scale = target_q_scale;
+                }
+                let raw_snap_cum = snapshot.cum_qty.widen_to(next.acct_qty_scale)?;
+                next.cum_baseline.checked_add(raw_snap_cum)
+            })();
+            let snap_cum = match snap_cum_res {
+                Ok(v) => v,
+                Err(_) => {
+                    let mut staged = StagedOutputs::new();
+                    staged.push(ClientOutput::NumericOverflow { order_key: key })?;
+                    staged.push(ClientOutput::ReconciliationRequired {
+                        order_key: key,
+                        reason: ReconcileReason::NumericOverflow,
+                    })?;
+                    let written = self.flush_outputs(&staged, out_buf)?;
+                    self.slab.get_mut(key)?.needs_reconciliation = true;
+                    return Ok(ApplyResult {
+                        key: Some(key),
+                        outcome: Outcome::Applied,
+                        outputs_written: written,
+                    });
+                }
+            };
             let regressed = snap_cum < next.cum_reported
                 || (next.closure.is_closed() && !snapshot.closure.is_closed());
             if regressed {
@@ -3636,13 +3671,15 @@ impl ClientRegistry {
                     outputs_written: 0,
                 });
             }
-            if snap_cum > next.cum_reported {
+            let cum_increased = snap_cum > next.cum_reported;
+            if cum_increased {
                 next.cum_reported = snap_cum;
             }
             let mut staged = StagedOutputs::new();
             let mut had_pc = false;
             let mut had_pr = false;
-            if !next.closure.is_closed() && snapshot.closure.is_closed() {
+            let closed_now = !next.closure.is_closed() && snapshot.closure.is_closed();
+            if closed_now {
                 next.closure = snapshot.closure;
                 next.closure_source = Some(ClosureSource::VenueFact);
                 had_pc = next.pending_cancel.take().is_some();
@@ -3662,14 +3699,17 @@ impl ClientRegistry {
             if snapshot.ack == AckState::Acknowledged {
                 next.ack = AckState::Acknowledged;
             }
-            if next.cum_reported > next.cum_accounted {
+            if cum_increased && next.cum_reported > next.cum_accounted {
                 let missing = next.cum_reported.checked_sub(next.cum_accounted)?;
                 staged.push(ClientOutput::Gap {
                     order_key: key,
                     missing_qty: Qty::try_new(missing.get(), next.acct_qty_scale)?,
                 })?;
             }
-            if next.exec_inst.is_all_or_none() && next.closure.is_closed() {
+            if (closed_now || cum_increased)
+                && next.exec_inst.is_all_or_none()
+                && next.closure.is_closed()
+            {
                 let (eff_cum, _) = next.client_effective_quantities();
                 if let Some(oq) = next.order_qty_at_acct_scale()
                     && eff_cum.get() > 0
@@ -3684,6 +3724,10 @@ impl ClientRegistry {
             }
             advance_watermark(&mut next.last_snapshot_boundary, snapshot.obs_boundary);
             let written = self.flush_outputs(&staged, out_buf)?;
+            if q_delta > 0 {
+                self.ledger
+                    .commit_widen_order_execs(key.slot_index(), q_delta);
+            }
             if had_pc {
                 self.aliases.retire_pending_cancel(key);
             }
