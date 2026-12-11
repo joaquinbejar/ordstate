@@ -397,6 +397,7 @@ impl ContingentOrchestrator {
                         leg.synced_qty = confirmed;
                         if leg.resize_retry_count < max_cancel_retries {
                             leg.resize_retry_count = leg.resize_retry_count.saturating_add(1);
+                            leg.last_failed_resize_qty = Some(req_qty);
                             out.events.push(ContingentEvent::ResizeRejected {
                                 group_id,
                                 role,
@@ -422,6 +423,7 @@ impl ContingentOrchestrator {
                         NonZeroQty::try_new(view.order_qty.mantissa(), view.order_qty.scale())
                 {
                     leg.confirmed_qty = Some(nz);
+                    leg.synced_qty = Some(nz);
                 }
             }
         }
@@ -549,6 +551,7 @@ impl ContingentOrchestrator {
             let active_qty = leg.confirmed_qty.map_or(Qty::ZERO, nz_to_qty);
             if leg.resize_retry_count < max_cancel_retries {
                 leg.resize_retry_count = leg.resize_retry_count.saturating_add(1);
+                leg.last_failed_resize_qty = Some(req_qty);
                 cleared = true;
                 out.events.push(ContingentEvent::ResizeRejected {
                     group_id,
@@ -560,6 +563,9 @@ impl ContingentOrchestrator {
             } else if !leg.resize_failed {
                 leg.resize_failed = true;
                 leg.last_failed_resize_qty = Some(req_qty);
+                // Re-evaluate in case the desired target already moved on while this request
+                // was in flight; `should_emit_resize` suppresses retries for `req_qty` itself.
+                cleared = true;
                 out.events.push(ContingentEvent::ResizeFailed {
                     group_id,
                     role,
@@ -1208,15 +1214,14 @@ impl ContingentOrchestrator {
                     let req_cl_ord_id = self.next_replace_cl_ord_id(group_id)?;
                     if let Some(g) = self.groups.get_mut(&group_id) {
                         let leg = &mut g.legs[1];
-                        if leg.resize_failed
-                            && leg.last_failed_resize_qty.is_none_or(|failed| {
-                                qty_ne_raw(
-                                    desired.mantissa(),
-                                    desired.scale(),
-                                    failed.mantissa(),
-                                    failed.scale(),
-                                )
-                            })
+                        if leg.last_failed_resize_qty.is_some_and(|prev| {
+                            qty_ne_raw(
+                                desired.mantissa(),
+                                desired.scale(),
+                                prev.mantissa(),
+                                prev.scale(),
+                            )
+                        }) || (leg.resize_failed && leg.last_failed_resize_qty.is_none())
                         {
                             leg.resize_failed = false;
                             leg.resize_retry_count = 0;
@@ -1370,10 +1375,14 @@ impl ContingentOrchestrator {
 
         // Emit ResizeOrder for open exit legs when the entry's executed quantity changes
         // (up on additional fills under OnFirstFill, or down on trade busts under either
-        // TriggerPolicy) while the bracket is Active or Degraded. When an entry bust drops
-        // executed quantity to zero or at/below what an open exit already executed, cancel
-        // that exit and emit UnprotectedPosition on over-execution (#57, #78, #105).
-        if matches!(group.status, GroupStatus::Active | GroupStatus::Degraded) {
+        // TriggerPolicy) while the bracket is Active, Degraded, or CancelingSibling. When an
+        // entry bust drops executed quantity to zero or at/below what an open exit already
+        // executed, cancel that exit and emit UnprotectedPosition on over-execution
+        // (#57, #78, #105, #140).
+        if matches!(
+            group.status,
+            GroupStatus::Active | GroupStatus::Degraded | GroupStatus::CancelingSibling
+        ) {
             struct PendingResize {
                 idx: usize,
                 role: LegRole,
@@ -1389,6 +1398,7 @@ impl ContingentOrchestrator {
             let mut group_still_over_executed = false;
             for idx in [1usize, 2usize] {
                 let leg = group.legs[idx];
+                let sib = group.legs[3 - idx];
                 if !leg.is_terminal()
                     && let (Some(key), Some(blueprint_qty)) = (leg.order_key, leg.blueprint_qty)
                 {
@@ -1404,24 +1414,52 @@ impl ContingentOrchestrator {
                         }
                         continue;
                     }
-                    if trigger_policy == TriggerPolicy::OnFullFill
-                        && entry.is_filled
-                        && leg.synced_qty.is_some_and(|prev| {
-                            !qty_ne_raw(
-                                prev.mantissa(),
-                                prev.scale(),
-                                blueprint_qty.mantissa(),
-                                blueprint_qty.scale(),
-                            )
-                        })
-                    {
-                        continue;
-                    }
-                    let desired = if trigger_policy == TriggerPolicy::OnFullFill && entry.is_filled
-                    {
-                        blueprint_qty
+                    // When the sibling exit is already terminal with a partial fill (e.g. an
+                    // IOC exit closed short on the degraded path), size the surviving exit to
+                    // the remaining uncovered position (`entry - sibling`) (#140).
+                    let sib_closed_fill = sib.is_terminal() && sib.cum_executed.mantissa() > 0;
+                    let desired = if sib_closed_fill {
+                        match remaining_qty_after_sibling(entry.cum_executed, sib.cum_executed) {
+                            Some(rem) => sized_child_qty(rem, blueprint_qty),
+                            None => {
+                                let over = leg.cum_executed.mantissa() > 0
+                                    || qty_gt_raw(
+                                        sib.cum_executed.mantissa(),
+                                        sib.cum_executed.scale(),
+                                        entry.cum_executed.mantissa(),
+                                        entry.cum_executed.scale(),
+                                    );
+                                if over {
+                                    group_still_over_executed = true;
+                                }
+                                if !leg.cancel_requested {
+                                    cancels.push((idx, leg.role, key));
+                                    if over {
+                                        any_over_executed = true;
+                                    }
+                                }
+                                continue;
+                            }
+                        }
                     } else {
-                        sized_child_qty(entry.cum_executed, blueprint_qty)
+                        if trigger_policy == TriggerPolicy::OnFullFill
+                            && entry.is_filled
+                            && leg.synced_qty.is_some_and(|prev| {
+                                !qty_ne_raw(
+                                    prev.mantissa(),
+                                    prev.scale(),
+                                    blueprint_qty.mantissa(),
+                                    blueprint_qty.scale(),
+                                )
+                            })
+                        {
+                            continue;
+                        }
+                        if trigger_policy == TriggerPolicy::OnFullFill && entry.is_filled {
+                            blueprint_qty
+                        } else {
+                            sized_child_qty(entry.cum_executed, blueprint_qty)
+                        }
                     };
                     match qty_cmp_raw(
                         leg.cum_executed.mantissa(),
@@ -1516,15 +1554,14 @@ impl ContingentOrchestrator {
                 for (r, req_cl_ord_id) in resizes.into_iter().zip(req_ids) {
                     if let Some(g) = self.groups.get_mut(&group_id) {
                         let leg = &mut g.legs[r.idx];
-                        if leg.resize_failed
-                            && leg.last_failed_resize_qty.is_none_or(|failed| {
-                                qty_ne_raw(
-                                    r.new_qty.mantissa(),
-                                    r.new_qty.scale(),
-                                    failed.mantissa(),
-                                    failed.scale(),
-                                )
-                            })
+                        if leg.last_failed_resize_qty.is_some_and(|prev| {
+                            qty_ne_raw(
+                                r.new_qty.mantissa(),
+                                r.new_qty.scale(),
+                                prev.mantissa(),
+                                prev.scale(),
+                            )
+                        }) || (leg.resize_failed && leg.last_failed_resize_qty.is_none())
                         {
                             leg.resize_failed = false;
                             leg.resize_retry_count = 0;
@@ -1776,17 +1813,63 @@ fn bracket_exits_exceed_entry(entry: &LegState, tp: &LegState, sl: &LegState) ->
     ) == std::cmp::Ordering::Greater
 }
 
-fn bracket_exits_match_entry(entry: &LegState, tp: &LegState, sl: &LegState) -> bool {
+fn remaining_qty_after_sibling(entry_cum: Qty, sibling_cum: Qty) -> Option<Qty> {
+    let s = entry_cum.scale().max(sibling_cum.scale());
+    let e_m = i128::from(entry_cum.mantissa())
+        .saturating_mul(10_i128.pow(u32::from(s - entry_cum.scale())));
+    let sib_m = i128::from(sibling_cum.mantissa())
+        .saturating_mul(10_i128.pow(u32::from(s - sibling_cum.scale())));
+    let rem = e_m.saturating_sub(sib_m);
+    if rem <= 0 {
+        return None;
+    }
+    let rem_i64 = i64::try_from(rem).ok()?;
+    Qty::try_new(rem_i64, s).ok()
+}
+
+fn bracket_exits_cover_entry(
+    trigger_policy: TriggerPolicy,
+    entry: &LegState,
+    tp: &LegState,
+    sl: &LegState,
+) -> bool {
     if entry.cum_executed.mantissa() <= 0 {
         return false;
     }
     let (exit_total, exit_s) = bracket_exit_total(tp, sl);
-    qty_cmp_i128(
+    if qty_cmp_i128(
         exit_total,
         exit_s,
         i128::from(entry.cum_executed.mantissa()),
         entry.cum_executed.scale(),
     ) == std::cmp::Ordering::Equal
+    {
+        return true;
+    }
+    // Under OnFullFill when the entry filled completely, the orchestrator submits each exit
+    // at its full blueprint quantity (which may exceed the entry); a single exit filling that
+    // submitted blueprint while the sibling has zero fills completes the bracket cleanly,
+    // matching OTO's `oto_child_covers_entry` rule (#127, #140).
+    if trigger_policy == TriggerPolicy::OnFullFill && entry.is_filled {
+        let single_matches_bp = |filled_leg: &LegState, other_leg: &LegState| -> bool {
+            other_leg.cum_executed.mantissa() == 0
+                && filled_leg.blueprint_qty.is_some_and(|bp| {
+                    !qty_gt_raw(
+                        entry.cum_executed.mantissa(),
+                        entry.cum_executed.scale(),
+                        bp.mantissa(),
+                        bp.scale(),
+                    ) && !qty_ne_raw(
+                        filled_leg.cum_executed.mantissa(),
+                        filled_leg.cum_executed.scale(),
+                        bp.mantissa(),
+                        bp.scale(),
+                    )
+                })
+        };
+        return single_matches_bp(tp, sl) || single_matches_bp(sl, tp);
+    }
+    false
 }
 
 fn emit_unprotected_if_new(
@@ -1873,7 +1956,7 @@ fn finalize_bracket_terminal(
     }
 
     if tp.has_fill || sl.has_fill {
-        let mismatch = !bracket_exits_match_entry(&entry, &tp, &sl);
+        let mismatch = !bracket_exits_cover_entry(group.trigger_policy, &entry, &tp, &sl);
         if mismatch {
             group.status = GroupStatus::UnprotectedPosition;
             if let Some(entry_key) = entry.order_key {

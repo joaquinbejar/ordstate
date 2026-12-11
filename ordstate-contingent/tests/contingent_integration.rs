@@ -4396,3 +4396,452 @@ fn issue_127_terminal_coverage_flat_groups_and_deduped_over_execution() {
         end4.events
     );
 }
+
+#[test]
+fn issue_140_canceling_sibling_resizes_and_busts_per_target_budget_and_oversized_bracket() {
+    let mut reg = ClientRegistry::try_new(RegistryConfig::for_orders(64, [0x40; 16])).expect("reg");
+    let mut buf = [None; MAX_OUTPUTS_PER_CALL];
+    let mut ts = 1u64;
+
+    // 1a. Bracket (OnFirstFill, OnFirstFill): SL fills 1 of 10, TP cancel is confirmed,
+    //     group stays CancelingSibling; entry then fills up to 30 -> SL must resize to 30.
+    {
+        let mut orch = ContingentOrchestrator::with_id_prefix("p140a").expect("orch");
+        let e = client_send_and_ack(
+            &mut reg,
+            &limit_spec("E140-1A", Side::Buy, 30, 10_000),
+            "VE140-1A",
+            ts,
+            ts + 1,
+        );
+        ts += 2;
+        let g = orch
+            .register_bracket(
+                e,
+                limit_spec("TP140-1A", Side::Sell, 30, 10_500),
+                limit_spec("SL140-1A", Side::Sell, 30, 9_500),
+                TriggerPolicy::OnFirstFill,
+                OcoCancelPolicy::OnFirstFill,
+            )
+            .expect("register bracket");
+
+        // Entry fills 10 -> both exits submitted at 10.
+        client_fill(&mut reg, e, "EX140-1A-E1", 10, 10_000, ts);
+        let trig = step_client(&mut orch, &reg, e, ts);
+        ts += 1;
+        assert_eq!(trig.actions.len(), 2);
+        let tp_spec = match &trig.actions[0] {
+            ContingentAction::SubmitOrder { spec, .. } => **spec,
+            other => panic!("expected TP SubmitOrder, got {other:?}"),
+        };
+        let sl_spec = match &trig.actions[1] {
+            ContingentAction::SubmitOrder { spec, .. } => **spec,
+            other => panic!("expected SL SubmitOrder, got {other:?}"),
+        };
+        assert_eq!(tp_spec.qty, nz_qty(10));
+        assert_eq!(sl_spec.qty, nz_qty(10));
+
+        let tp = client_send_and_ack(&mut reg, &tp_spec, "VTP140-1A", ts, ts + 1);
+        ts += 2;
+        let sl = client_send_and_ack(&mut reg, &sl_spec, "VSL140-1A", ts, ts + 1);
+        ts += 2;
+        orch.bind_triggered_leg(g, LegRole::TakeProfit, tp)
+            .expect("bind tp");
+        orch.bind_triggered_leg(g, LegRole::StopLoss, sl)
+            .expect("bind sl");
+
+        // SL fills 1 of 10 -> CancelOrder(TakeProfit), group becomes CancelingSibling.
+        client_fill(&mut reg, sl, "EX140-1A-SL1", 1, 9_500, ts);
+        let sl_part = step_client(&mut orch, &reg, sl, ts);
+        ts += 1;
+        let tp_cxl = match sl_part.actions[0] {
+            ContingentAction::CancelOrder {
+                role: LegRole::TakeProfit,
+                req_cl_ord_id,
+                ..
+            } => req_cl_ord_id,
+            ref other => panic!("expected CancelOrder(TakeProfit), got {other:?}"),
+        };
+        client_send_and_ack_cancel(&mut reg, tp, tp_cxl, ts, ts + 1);
+        let _ = step_client(&mut orch, &reg, tp, ts + 1);
+        ts += 2;
+        assert_eq!(
+            orch.get_group(g).expect("g").status,
+            GroupStatus::CancelingSibling
+        );
+
+        // Entry fills remaining 20 (cum=30) -> surviving SL MUST be resized to 30!
+        client_fill(&mut reg, e, "EX140-1A-E2", 20, 10_000, ts);
+        let grow = step_client(&mut orch, &reg, e, ts);
+        ts += 1;
+        assert_eq!(grow.actions.len(), 1);
+        assert!(matches!(
+            grow.actions[0],
+            ContingentAction::ResizeOrder {
+                role: LegRole::StopLoss,
+                order_key,
+                new_qty,
+                ..
+            } if order_key == sl && new_qty == nz_qty(30)
+        ));
+    }
+
+    // 1b. Bracket (OnFirstFill, OnFirstFill): SL fills 6 of 10, TP cancel is confirmed,
+    //     entry is busted from 10 down to 4 -> SL MUST be canceled + UnprotectedPosition emitted.
+    {
+        let mut orch = ContingentOrchestrator::with_id_prefix("p140b").expect("orch");
+        let e = client_send_and_ack(
+            &mut reg,
+            &limit_spec("E140-1B", Side::Buy, 20, 10_000),
+            "VE140-1B",
+            ts,
+            ts + 1,
+        );
+        ts += 2;
+        let g = orch
+            .register_bracket(
+                e,
+                limit_spec("TP140-1B", Side::Sell, 20, 10_500),
+                limit_spec("SL140-1B", Side::Sell, 20, 9_500),
+                TriggerPolicy::OnFirstFill,
+                OcoCancelPolicy::OnFirstFill,
+            )
+            .expect("register bracket");
+
+        client_fill(&mut reg, e, "EX140-1B-E1", 4, 10_000, ts);
+        let trig = step_client(&mut orch, &reg, e, ts);
+        ts += 1;
+        let tp_spec = match &trig.actions[0] {
+            ContingentAction::SubmitOrder { spec, .. } => **spec,
+            other => panic!("expected TP SubmitOrder, got {other:?}"),
+        };
+        let sl_spec = match &trig.actions[1] {
+            ContingentAction::SubmitOrder { spec, .. } => **spec,
+            other => panic!("expected SL SubmitOrder, got {other:?}"),
+        };
+        let tp = client_send_and_ack(&mut reg, &tp_spec, "VTP140-1B", ts, ts + 1);
+        ts += 2;
+        let sl = client_send_and_ack(&mut reg, &sl_spec, "VSL140-1B", ts, ts + 1);
+        ts += 2;
+        orch.bind_triggered_leg(g, LegRole::TakeProfit, tp)
+            .expect("bind tp");
+        orch.bind_triggered_leg(g, LegRole::StopLoss, sl)
+            .expect("bind sl");
+
+        // Entry fills 6 more (cum=10) -> resize TP and SL to 10 and ack both.
+        client_fill(&mut reg, e, "EX140-1B-E2", 6, 10_000, ts);
+        let up = step_client(&mut orch, &reg, e, ts);
+        ts += 1;
+        assert_eq!(up.actions.len(), 2);
+        for act in &up.actions {
+            if let ContingentAction::ResizeOrder {
+                order_key,
+                req_cl_ord_id,
+                new_qty,
+                ..
+            } = *act
+            {
+                let _ = reg
+                    .apply(
+                        ClientInput::SendReplace {
+                            target: OrderRef::Key(order_key),
+                            req_cl_ord_id,
+                            new_qty,
+                            new_limit_px: FieldUpdate::Keep,
+                            new_stop_px: FieldUpdate::Keep,
+                            new_display_qty: FieldUpdate::Keep,
+                            new_min_qty: FieldUpdate::Keep,
+                            new_price_spec: FieldUpdate::Keep,
+                            new_expire_at: FieldUpdate::Keep,
+                            ts: Timestamp(ts),
+                        },
+                        &mut buf,
+                    )
+                    .expect("send replace");
+                let _ = reg
+                    .apply(
+                        ClientInput::OnReplaced {
+                            target: OrderRef::Key(order_key),
+                            cl_ord_id: Some(req_cl_ord_id),
+                            venue_order_id: None,
+                            obs_boundary: None,
+                            req_cl_ord_id: Some(req_cl_ord_id),
+                            unsolicited: false,
+                            new_venue_order_id: None,
+                            new_qty,
+                            new_limit_px: FieldUpdate::Keep,
+                            new_stop_px: FieldUpdate::Keep,
+                            new_display_qty: FieldUpdate::Keep,
+                            new_min_qty: FieldUpdate::Keep,
+                            new_price_spec: FieldUpdate::Keep,
+                            new_expire_at: FieldUpdate::Keep,
+                            resets_cum_baseline: false,
+                            ts: Timestamp(ts + 1),
+                        },
+                        &mut buf,
+                    )
+                    .expect("ack replace");
+                let _ = step_client(&mut orch, &reg, order_key, ts + 1);
+                ts += 2;
+            }
+        }
+
+        // SL fills 6 of 10 -> TP canceled and confirmed.
+        client_fill(&mut reg, sl, "EX140-1B-SL1", 6, 9_500, ts);
+        let sl_step = step_client(&mut orch, &reg, sl, ts);
+        ts += 1;
+        let tp_cxl = match sl_step.actions[0] {
+            ContingentAction::CancelOrder {
+                role: LegRole::TakeProfit,
+                req_cl_ord_id,
+                ..
+            } => req_cl_ord_id,
+            ref other => panic!("expected CancelOrder(TakeProfit), got {other:?}"),
+        };
+        client_send_and_ack_cancel(&mut reg, tp, tp_cxl, ts, ts + 1);
+        let _ = step_client(&mut orch, &reg, tp, ts + 1);
+        ts += 2;
+        assert_eq!(
+            orch.get_group(g).expect("g").status,
+            GroupStatus::CancelingSibling
+        );
+
+        // Bust the 6-lot entry fill so entry drops from 10 down to 4 (below SL's 6).
+        let _ = reg
+            .apply(
+                ClientInput::OnTradeCancel {
+                    target: OrderRef::Key(e),
+                    cl_ord_id: None,
+                    venue_order_id: None,
+                    obs_boundary: None,
+                    exec_id: ExecId::try_new(b"BUST140-1B").unwrap(),
+                    exec_ref_id: ExecId::try_new(b"EX140-1B-E2").unwrap(),
+                    rev_num: None,
+                    reported_cum: None,
+                    reported_leaves: None,
+                    reported_status: None,
+                    freshness_proven: false,
+                    predecessor_proven: false,
+                    ts: Timestamp(ts),
+                },
+                &mut buf,
+            )
+            .expect("bust entry");
+        let bust = step_client(&mut orch, &reg, e, ts);
+        ts += 1;
+        assert!(
+            bust.actions.iter().any(|act| matches!(
+                act,
+                ContingentAction::CancelOrder {
+                    role: LegRole::StopLoss,
+                    order_key,
+                    ..
+                } if *order_key == sl
+            )),
+            "surviving SL must be canceled on entry bust over-execution: {:?}",
+            bust.actions
+        );
+        assert!(
+            bust.events.iter().any(|ev| matches!(
+                ev,
+                ContingentEvent::UnprotectedPosition {
+                    group_id,
+                    executed_qty,
+                    ..
+                } if *group_id == g && executed_qty.mantissa() == 4
+            )),
+            "must emit UnprotectedPosition on entry bust over-execution: {:?}",
+            bust.events
+        );
+    }
+
+    // 3a. Per-target resize retry budget (#125 / #140): max_cancel_retries = 2.
+    //     Reject resize to 20 twice, then entry fills to 30 -> resize to 30 gets a fresh
+    //     budget of 2 retries (rejecting once emits ResizeRejected + retry, NOT ResizeFailed).
+    {
+        let mut orch = ContingentOrchestrator::with_config(OrchestratorConfig {
+            id_prefix: String::from("r140"),
+            next_group_id: 1,
+            next_cancel_seq: 1,
+            max_cancel_retries: 2,
+        })
+        .expect("orch");
+
+        let e = client_send_and_ack(
+            &mut reg,
+            &limit_spec("E140-3A", Side::Buy, 50, 10_000),
+            "VE140-3A",
+            ts,
+            ts + 1,
+        );
+        ts += 2;
+        let g = orch
+            .register_oto(
+                e,
+                limit_spec("C140-3A", Side::Sell, 50, 10_500),
+                TriggerPolicy::OnFirstFill,
+            )
+            .expect("register oto");
+
+        client_fill(&mut reg, e, "EX140-3A-1", 10, 10_000, ts);
+        let trig = step_client(&mut orch, &reg, e, ts);
+        ts += 1;
+        let c_spec = match &trig.actions[0] {
+            ContingentAction::SubmitOrder { spec, .. } => **spec,
+            other => panic!("expected Child SubmitOrder, got {other:?}"),
+        };
+        let c = client_send_and_ack(&mut reg, &c_spec, "VC140-3A", ts, ts + 1);
+        ts += 2;
+        orch.bind_triggered_leg(g, LegRole::Child, c)
+            .expect("bind child");
+
+        // Entry fills to 20 -> ResizeOrder(20).
+        client_fill(&mut reg, e, "EX140-3A-2", 10, 10_000, ts);
+        let r20 = step_client(&mut orch, &reg, e, ts);
+        ts += 1;
+        assert!(matches!(
+            r20.actions[0],
+            ContingentAction::ResizeOrder { new_qty, .. } if new_qty == nz_qty(20)
+        ));
+
+        // Reject target 20 twice (retries 1 and 2).
+        let rej1 = orch.on_resize_rejected(c, Timestamp(ts)).expect("rej1");
+        ts += 1;
+        assert!(rej1.events.iter().any(|ev| matches!(
+            ev,
+            ContingentEvent::ResizeRejected { requested_qty, .. } if *requested_qty == nz_qty(20)
+        )));
+        assert!(matches!(
+            rej1.actions[0],
+            ContingentAction::ResizeOrder { new_qty, .. } if new_qty == nz_qty(20)
+        ));
+
+        // Entry fills to 30 while retry #1 for 20 is in flight.
+        client_fill(&mut reg, e, "EX140-3A-3", 10, 10_000, ts);
+        let mid = step_client(&mut orch, &reg, e, ts);
+        ts += 1;
+        assert!(mid.actions.is_empty(), "serialized while 20 is in flight");
+
+        // Second rejection of 20 -> emits ResizeRejected(20) and immediately emits ResizeOrder(30)
+        // with a RESET retry budget (0)!
+        let rej2 = orch.on_resize_rejected(c, Timestamp(ts)).expect("rej2");
+        ts += 1;
+        assert!(rej2.events.iter().any(|ev| matches!(
+            ev,
+            ContingentEvent::ResizeRejected { requested_qty, .. } if *requested_qty == nz_qty(20)
+        )));
+        assert_eq!(rej2.actions.len(), 1);
+        assert!(matches!(
+            rej2.actions[0],
+            ContingentAction::ResizeOrder { new_qty, .. } if new_qty == nz_qty(30)
+        ));
+
+        // First rejection of target 30 MUST retry (ResizeRejected, NOT ResizeFailed)!
+        let rej30_1 = orch.on_resize_rejected(c, Timestamp(ts)).expect("rej30_1");
+        ts += 1;
+        assert!(
+            rej30_1.events.iter().any(|ev| matches!(
+                ev,
+                ContingentEvent::ResizeRejected { requested_qty, .. } if *requested_qty == nz_qty(30)
+            )),
+            "target 30 must get its own retry budget: {:?}",
+            rej30_1.events
+        );
+        assert!(
+            !rej30_1
+                .events
+                .iter()
+                .any(|ev| matches!(ev, ContingentEvent::ResizeFailed { .. })),
+            "target 30 must not fail on first reject"
+        );
+        assert_eq!(rej30_1.actions.len(), 1);
+        assert!(matches!(
+            rej30_1.actions[0],
+            ContingentAction::ResizeOrder { new_qty, .. } if new_qty == nz_qty(30)
+        ));
+
+        // Second rejection of target 30 retries once more; third exhausts target 30's budget.
+        let rej30_2 = orch.on_resize_rejected(c, Timestamp(ts)).expect("rej30_2");
+        ts += 1;
+        assert_eq!(rej30_2.actions.len(), 1);
+        let rej30_3 = orch.on_resize_rejected(c, Timestamp(ts)).expect("rej30_3");
+        ts += 1;
+        assert!(rej30_3.events.iter().any(|ev| matches!(
+            ev,
+            ContingentEvent::ResizeFailed {
+                requested_qty,
+                attempts: 3,
+                ..
+            } if *requested_qty == nz_qty(30)
+        )));
+        assert!(rej30_3.actions.is_empty());
+    }
+
+    // 3e. Consistent verdict for oversized exit under OnFullFill:
+    //     entry=10, exit blueprint=20 fills 20 -> Bracket ends Completed (matching OTO).
+    {
+        let mut orch = ContingentOrchestrator::with_id_prefix("p140e").expect("orch");
+        let e = client_send_and_ack(
+            &mut reg,
+            &limit_spec("E140-3E", Side::Buy, 10, 10_000),
+            "VE140-3E",
+            ts,
+            ts + 1,
+        );
+        ts += 2;
+        let g = orch
+            .register_bracket(
+                e,
+                limit_spec("TP140-3E", Side::Sell, 20, 10_500),
+                limit_spec("SL140-3E", Side::Sell, 20, 9_500),
+                TriggerPolicy::OnFullFill,
+                OcoCancelPolicy::OnFullFill,
+            )
+            .expect("register bracket");
+
+        client_fill(&mut reg, e, "EX140-3E-E", 10, 10_000, ts);
+        let trig = step_client(&mut orch, &reg, e, ts);
+        ts += 1;
+        let tp_spec = match &trig.actions[0] {
+            ContingentAction::SubmitOrder { spec, .. } => **spec,
+            other => panic!("expected TP SubmitOrder, got {other:?}"),
+        };
+        let sl_spec = match &trig.actions[1] {
+            ContingentAction::SubmitOrder { spec, .. } => **spec,
+            other => panic!("expected SL SubmitOrder, got {other:?}"),
+        };
+        assert_eq!(tp_spec.qty, nz_qty(20));
+        let tp = client_send_and_ack(&mut reg, &tp_spec, "VTP140-3E", ts, ts + 1);
+        ts += 2;
+        let sl = client_send_and_ack(&mut reg, &sl_spec, "VSL140-3E", ts, ts + 1);
+        ts += 2;
+        orch.bind_triggered_leg(g, LegRole::TakeProfit, tp)
+            .expect("bind tp");
+        orch.bind_triggered_leg(g, LegRole::StopLoss, sl)
+            .expect("bind sl");
+
+        // TP fills its full submitted blueprint (20) -> cancel SL -> Completed.
+        client_fill(&mut reg, tp, "EX140-3E-TP", 20, 10_500, ts);
+        let tp_done = step_client(&mut orch, &reg, tp, ts);
+        ts += 1;
+        let sl_cxl = match tp_done.actions[0] {
+            ContingentAction::CancelOrder {
+                role: LegRole::StopLoss,
+                req_cl_ord_id,
+                ..
+            } => req_cl_ord_id,
+            ref other => panic!("expected CancelOrder(StopLoss), got {other:?}"),
+        };
+        client_send_and_ack_cancel(&mut reg, sl, sl_cxl, ts, ts + 1);
+        let end = step_client(&mut orch, &reg, sl, ts + 1);
+        assert_eq!(orch.get_group(g).expect("g").status, GroupStatus::Completed);
+        assert!(end.events.iter().any(
+            |ev| matches!(ev, ContingentEvent::GroupCompleted { group_id } if *group_id == g)
+        ));
+        assert!(
+            !end.events
+                .iter()
+                .any(|ev| matches!(ev, ContingentEvent::UnprotectedPosition { .. }))
+        );
+    }
+}
