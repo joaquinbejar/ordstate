@@ -3,7 +3,8 @@
 
 use ordstate_contingent::{
     ChildOrderSpec, ContingentAction, ContingentError, ContingentEvent, ContingentOrchestrator,
-    GroupStatus, LegRole, OcoCancelPolicy, OrchestratorConfig, StepOutput, TriggerPolicy,
+    GroupStatus, LegRole, MAX_ORCHESTRATOR_PREFIX_LEN, OcoCancelPolicy, OrchestratorConfig,
+    StepOutput, TriggerPolicy,
 };
 use ordstate_core::prelude::*;
 
@@ -1269,7 +1270,7 @@ fn issue_28_orchestrator_prefix_and_config_prevent_cancel_cl_ord_id_collisions()
     let mut reg = ClientRegistry::try_new(RegistryConfig::for_orders(16, [0x94; 16])).expect("reg");
 
     // Instance 1 with custom prefix "inst1"
-    let mut orch1 = ContingentOrchestrator::with_id_prefix("inst1");
+    let mut orch1 = ContingentOrchestrator::with_id_prefix("inst1").expect("valid prefix");
     let a1 = client_send_and_ack(
         &mut reg,
         &limit_spec("I28-A1", Side::Sell, 10, 10_500),
@@ -1297,7 +1298,7 @@ fn issue_28_orchestrator_prefix_and_config_prevent_cancel_cl_ord_id_collisions()
 
     // Instance 2 restored from persisted config (simulating process restart on same registry!)
     let saved_cfg: OrchestratorConfig = orch1.config();
-    let mut orch2 = ContingentOrchestrator::with_config(saved_cfg);
+    let mut orch2 = ContingentOrchestrator::with_config(saved_cfg).expect("valid config");
     let a2 = client_send_and_ack(
         &mut reg,
         &limit_spec("I28-A2", Side::Sell, 10, 10_500),
@@ -1324,4 +1325,633 @@ fn issue_28_orchestrator_prefix_and_config_prevent_cancel_cl_ord_id_collisions()
     assert_ne!(cxl1, cxl2);
     // Applying cxl2 on the SAME ClientRegistry succeeds without DuplicateClOrdId!
     client_send_and_ack_cancel(&mut reg, b2, cxl2, 25, 26);
+}
+
+#[test]
+fn issue_57_on_first_fill_keeps_group_alive_until_entry_terminates_and_handles_late_fill() {
+    let mut reg = ClientRegistry::try_new(RegistryConfig::for_orders(32, [0x57; 16])).expect("reg");
+    let mut orch = ContingentOrchestrator::new();
+
+    // Case 1a: Bracket OnFirstFill, entry buy 100. Entry fills 10 -> TP/SL submitted for 10.
+    // TP fills 10, SL canceled -> group stays alive and emits CancelOrder for Entry.
+    // Once Entry cancels at cum=10 -> GroupCompleted.
+    let entry1 = client_send_and_ack(
+        &mut reg,
+        &limit_spec("I57-E1", Side::Buy, 100, 10_000),
+        "VE57-1",
+        10,
+        11,
+    );
+    let gid1 = orch
+        .register_bracket(
+            entry1,
+            limit_spec("I57-TP1", Side::Sell, 100, 10_500),
+            stop_spec("I57-SL1", Side::Sell, 100, 9_500),
+            TriggerPolicy::OnFirstFill,
+            OcoCancelPolicy::OnFirstFill,
+        )
+        .expect("register bracket 1");
+
+    client_fill(&mut reg, entry1, "EX57-1A", 10, 10_000, 12);
+    let trig1 = step_client(&mut orch, &reg, entry1, 12);
+    assert_eq!(trig1.actions.len(), 2);
+    let (tp1_spec, sl1_spec) = match (&trig1.actions[0], &trig1.actions[1]) {
+        (
+            ContingentAction::SubmitOrder { spec: tp, .. },
+            ContingentAction::SubmitOrder { spec: sl, .. },
+        ) => (**tp, **sl),
+        other => panic!("expected 2 SubmitOrder actions, got {other:?}"),
+    };
+    let tp1 = client_send_and_ack(&mut reg, &tp1_spec, "VTP57-1", 13, 14);
+    let sl1 = client_send_and_ack(&mut reg, &sl1_spec, "VSL57-1", 13, 14);
+    orch.bind_triggered_leg(gid1, LegRole::TakeProfit, tp1)
+        .expect("bind tp1");
+    orch.bind_triggered_leg(gid1, LegRole::StopLoss, sl1)
+        .expect("bind sl1");
+
+    // TP fills 10 -> SL cancel emitted.
+    client_fill(&mut reg, tp1, "EX57-TP1", 10, 10_500, 15);
+    let s_tp = step_client(&mut orch, &reg, tp1, 15);
+    let sl_cxl = match &s_tp.actions[0] {
+        ContingentAction::CancelOrder {
+            role: LegRole::StopLoss,
+            req_cl_ord_id,
+            ..
+        } => *req_cl_ord_id,
+        other => panic!("expected StopLoss CancelOrder, got {other:?}"),
+    };
+    client_send_and_ack_cancel(&mut reg, sl1, sl_cxl, 16, 17);
+    let s_sl = step_client(&mut orch, &reg, sl1, 17);
+
+    // Group must NOT be Completed while Entry is still open; it must cancel Entry remainder!
+    assert_ne!(
+        orch.get_group(gid1).expect("g1").status,
+        GroupStatus::Completed
+    );
+    assert!(s_sl.events.is_empty());
+    assert_eq!(s_sl.actions.len(), 1);
+    let entry_cxl = match &s_sl.actions[0] {
+        ContingentAction::CancelOrder {
+            role: LegRole::Entry,
+            order_key,
+            req_cl_ord_id,
+            ..
+        } => {
+            assert_eq!(*order_key, entry1);
+            *req_cl_ord_id
+        }
+        other => panic!("expected Entry CancelOrder, got {other:?}"),
+    };
+
+    // Entry cancels cleanly at cum=10 -> GroupCompleted.
+    client_send_and_ack_cancel(&mut reg, entry1, entry_cxl, 18, 19);
+    let s_done = step_client(&mut orch, &reg, entry1, 19);
+    assert_eq!(
+        s_done.events,
+        vec![ContingentEvent::GroupCompleted { group_id: gid1 }]
+    );
+    assert_eq!(
+        orch.get_group(gid1).expect("g1").status,
+        GroupStatus::Completed
+    );
+
+    // Case 1b: Same Bracket OnFirstFill, but Entry fills remaining 90 after exits close
+    // -> must emit UnprotectedPosition (not silently ignored!).
+    let entry2 = client_send_and_ack(
+        &mut reg,
+        &limit_spec("I57-E2", Side::Buy, 100, 10_000),
+        "VE57-2",
+        30,
+        31,
+    );
+    let gid2 = orch
+        .register_bracket(
+            entry2,
+            limit_spec("I57-TP2", Side::Sell, 100, 10_500),
+            stop_spec("I57-SL2", Side::Sell, 100, 9_500),
+            TriggerPolicy::OnFirstFill,
+            OcoCancelPolicy::OnFirstFill,
+        )
+        .expect("register bracket 2");
+    client_fill(&mut reg, entry2, "EX57-2A", 10, 10_000, 32);
+    let trig2 = step_client(&mut orch, &reg, entry2, 32);
+    let (tp2_spec, sl2_spec) = match (&trig2.actions[0], &trig2.actions[1]) {
+        (
+            ContingentAction::SubmitOrder { spec: tp, .. },
+            ContingentAction::SubmitOrder { spec: sl, .. },
+        ) => (**tp, **sl),
+        other => panic!("expected 2 SubmitOrder actions, got {other:?}"),
+    };
+    let tp2 = client_send_and_ack(&mut reg, &tp2_spec, "VTP57-2", 33, 34);
+    let sl2 = client_send_and_ack(&mut reg, &sl2_spec, "VSL57-2", 33, 34);
+    orch.bind_triggered_leg(gid2, LegRole::TakeProfit, tp2)
+        .expect("bind tp2");
+    orch.bind_triggered_leg(gid2, LegRole::StopLoss, sl2)
+        .expect("bind sl2");
+
+    client_fill(&mut reg, tp2, "EX57-TP2", 10, 10_500, 35);
+    let s_tp2 = step_client(&mut orch, &reg, tp2, 35);
+    let sl2_cxl = match &s_tp2.actions[0] {
+        ContingentAction::CancelOrder { req_cl_ord_id, .. } => *req_cl_ord_id,
+        other => panic!("expected SL2 cancel, got {other:?}"),
+    };
+    client_send_and_ack_cancel(&mut reg, sl2, sl2_cxl, 36, 37);
+    let _ = step_client(&mut orch, &reg, sl2, 37);
+
+    // Entry fills remaining 90 before cancel lands!
+    client_fill(&mut reg, entry2, "EX57-2B", 90, 10_000, 38);
+    let s_late = step_client(&mut orch, &reg, entry2, 38);
+    assert_eq!(
+        s_late.events,
+        vec![ContingentEvent::UnprotectedPosition {
+            group_id: gid2,
+            entry_key: entry2,
+            executed_qty: Qty::try_new(100, 0).expect("q"),
+        }]
+    );
+    assert_eq!(
+        orch.get_group(gid2).expect("g2").status,
+        GroupStatus::UnprotectedPosition
+    );
+}
+
+#[test]
+fn issue_57_on_first_fill_resizes_exits_down_on_trade_bust_and_clamps_display_min_qty() {
+    let mut reg = ClientRegistry::try_new(RegistryConfig::for_orders(32, [0x58; 16])).expect("reg");
+    let mut orch = ContingentOrchestrator::new();
+    let mut buf = [None; MAX_OUTPUTS_PER_CALL];
+
+    // Part 2: Exits resize DOWN when an entry fill is busted via OnTradeCancel.
+    let entry = client_send_and_ack(
+        &mut reg,
+        &limit_spec("I57-BUST-E", Side::Buy, 100, 10_000),
+        "VE-BUST",
+        10,
+        11,
+    );
+    let gid = orch
+        .register_bracket(
+            entry,
+            limit_spec("I57-BUST-TP", Side::Sell, 100, 10_500),
+            stop_spec("I57-BUST-SL", Side::Sell, 100, 9_500),
+            TriggerPolicy::OnFirstFill,
+            OcoCancelPolicy::OnFirstFill,
+        )
+        .expect("register bracket");
+
+    // Fill 10 -> exits sized to 10.
+    client_fill(&mut reg, entry, "EX-BUST-1", 10, 10_000, 12);
+    let s1 = step_client(&mut orch, &reg, entry, 12);
+    let (tp_spec, sl_spec) = match (&s1.actions[0], &s1.actions[1]) {
+        (
+            ContingentAction::SubmitOrder { spec: tp, .. },
+            ContingentAction::SubmitOrder { spec: sl, .. },
+        ) => (**tp, **sl),
+        other => panic!("expected 2 SubmitOrder actions, got {other:?}"),
+    };
+    let tp = client_send_and_ack(&mut reg, &tp_spec, "VTP-BUST", 13, 14);
+    let sl = client_send_and_ack(&mut reg, &sl_spec, "VSL-BUST", 13, 14);
+    orch.bind_triggered_leg(gid, LegRole::TakeProfit, tp)
+        .expect("bind tp");
+    orch.bind_triggered_leg(gid, LegRole::StopLoss, sl)
+        .expect("bind sl");
+
+    // Fill 90 (cum=100, Filled) -> ResizeOrder(100) emitted for TP and SL.
+    client_fill(&mut reg, entry, "EX-BUST-2", 90, 10_000, 15);
+    let s2 = step_client(&mut orch, &reg, entry, 15);
+    assert_eq!(s2.actions.len(), 2);
+    for act in &s2.actions {
+        match act {
+            ContingentAction::ResizeOrder { new_qty, .. } => assert_eq!(*new_qty, nz_qty(100)),
+            other => panic!("expected ResizeOrder(100), got {other:?}"),
+        }
+    }
+
+    // Bust the 90 fill via OnTradeCancel -> entry returns to PartiallyFilled cum=10.
+    let _ = reg
+        .apply(
+            ClientInput::OnTradeCancel {
+                target: OrderRef::Key(entry),
+                cl_ord_id: None,
+                venue_order_id: None,
+                obs_boundary: None,
+                exec_id: exec("EX-BUST-CANCEL"),
+                exec_ref_id: exec("EX-BUST-2"),
+                rev_num: None,
+                reported_cum: None,
+                reported_leaves: None,
+                reported_status: None,
+                freshness_proven: false,
+                predecessor_proven: false,
+                ts: Timestamp(16),
+            },
+            &mut buf,
+        )
+        .expect("trade cancel");
+    assert_eq!(
+        reg.get_order(entry).expect("v").cum_executed,
+        Qty::try_new(10, 0).expect("q")
+    );
+
+    // Feeding entry's busted view must emit ResizeOrder(10) for BOTH TP and SL!
+    let s3 = step_client(&mut orch, &reg, entry, 16);
+    assert_eq!(s3.actions.len(), 2);
+    for act in &s3.actions {
+        match act {
+            ContingentAction::ResizeOrder { new_qty, .. } => assert_eq!(*new_qty, nz_qty(10)),
+            other => panic!("expected ResizeOrder(10), got {other:?}"),
+        }
+    }
+    let g = orch.get_group(gid).expect("g");
+    assert_eq!(g.legs[1].synced_qty, Some(nz_qty(10)));
+    assert_eq!(g.legs[2].synced_qty, Some(nz_qty(10)));
+
+    // Part 3: OTO child blueprint with display_qty=50, min_qty=80; entry fills 3 -> clamped to 3!
+    let entry_oto = client_send_and_ack(
+        &mut reg,
+        &limit_spec("I57-OTO-E", Side::Buy, 100, 10_000),
+        "VE-OTO",
+        20,
+        21,
+    );
+    let mut child_bp = limit_spec("I57-OTO-C", Side::Sell, 100, 10_500);
+    child_bp.display_qty = Some(nz_qty(50));
+    child_bp.min_qty = Some(nz_qty(80));
+    let _gid_oto = orch
+        .register_oto(entry_oto, child_bp, TriggerPolicy::OnFirstFill)
+        .expect("register oto");
+
+    client_fill(&mut reg, entry_oto, "EX-OTO-1", 3, 10_000, 22);
+    let s_oto = step_client(&mut orch, &reg, entry_oto, 22);
+    assert_eq!(s_oto.actions.len(), 1);
+    let submitted_spec = match &s_oto.actions[0] {
+        ContingentAction::SubmitOrder { spec, .. } => **spec,
+        other => panic!("expected SubmitOrder, got {other:?}"),
+    };
+    assert_eq!(submitted_spec.qty, nz_qty(3));
+    assert_eq!(submitted_spec.display_qty, Some(nz_qty(3)));
+    assert_eq!(submitted_spec.min_qty, Some(nz_qty(3)));
+    // Must be accepted cleanly by ClientRegistry without validation errors!
+    let _child_key = client_send_and_ack(&mut reg, &submitted_spec, "VC-OTO", 23, 24);
+}
+
+#[test]
+fn issue_58_no_spurious_cancel_reject_before_send_and_bounded_retries() {
+    let mut reg = ClientRegistry::try_new(RegistryConfig::for_orders(32, [0x59; 16])).expect("reg");
+    let mut orch = ContingentOrchestrator::with_config(OrchestratorConfig {
+        id_prefix: String::from("cxl"),
+        next_group_id: 1,
+        next_cancel_seq: 1,
+        max_cancel_retries: 3,
+    })
+    .expect("valid config");
+    let mut buf = [None; MAX_OUTPUTS_PER_CALL];
+
+    let key_a = client_send_and_ack(
+        &mut reg,
+        &limit_spec("I58-A", Side::Sell, 100, 10_500),
+        "VA58",
+        10,
+        11,
+    );
+    let key_b = client_send_and_ack(
+        &mut reg,
+        &stop_spec("I58-B", Side::Sell, 100, 9_500),
+        "VB58",
+        12,
+        13,
+    );
+    let gid = orch
+        .register_oco(key_a, key_b, OcoCancelPolicy::OnFirstFill)
+        .expect("register oco");
+
+    // Fill A -> orchestrator emits first CancelOrder for B.
+    client_fill(&mut reg, key_a, "EX58-A", 100, 10_500, 20);
+    let s1 = step_client(&mut orch, &reg, key_a, 20);
+    assert_eq!(s1.actions.len(), 1);
+    let mut current_cxl_id = match &s1.actions[0] {
+        ContingentAction::CancelOrder { req_cl_ord_id, .. } => *req_cl_ord_id,
+        other => panic!("expected CancelOrder, got {other:?}"),
+    };
+
+    // Part 1: Before SendCancel is applied, feeding B's New view must NOT emit
+    // spurious CancelRejected or a duplicate CancelOrder!
+    let s_before_send = step_client(&mut orch, &reg, key_b, 21);
+    assert!(s_before_send.actions.is_empty());
+    assert!(s_before_send.events.is_empty());
+
+    // Part 2: Venue rejects every cancel -> retries must be bounded by max_cancel_retries (3),
+    // emitting 3 CancelRejected retries and then a single CancelFailed { attempts: 4 }.
+    let mut total_cancels: u32 = 1;
+    let mut cancel_rejected_events: u32 = 0;
+    let mut cancel_failed_events: Vec<ContingentEvent> = Vec::new();
+    let mut ts = 30u64;
+
+    for _ in 0..10 {
+        let _ = reg
+            .apply(
+                ClientInput::SendCancel {
+                    req_cl_ord_id: current_cxl_id,
+                    target: OrderRef::Key(key_b),
+                    ts: Timestamp(ts),
+                },
+                &mut buf,
+            )
+            .expect("send cancel");
+        let s_pending = step_client(&mut orch, &reg, key_b, ts);
+        assert!(s_pending.is_empty());
+        ts += 1;
+
+        let _ = reg
+            .apply(
+                ClientInput::OnCancelReject {
+                    target: OrderRef::Key(key_b),
+                    cl_ord_id: None,
+                    venue_order_id: None,
+                    obs_boundary: None,
+                    req_cl_ord_id: current_cxl_id,
+                    response_to: CxlRejResponseTo::Cancel,
+                    reason: CxlRejReason::BrokerOption,
+                    reported_status: None,
+                    venue_code: 0,
+                    ts: Timestamp(ts),
+                },
+                &mut buf,
+            )
+            .expect("cancel reject");
+        let s_after = step_client(&mut orch, &reg, key_b, ts);
+        ts += 1;
+
+        for ev in &s_after.events {
+            match ev {
+                ContingentEvent::CancelRejected { .. } => cancel_rejected_events += 1,
+                ContingentEvent::CancelFailed { .. } => cancel_failed_events.push(*ev),
+                other => panic!("unexpected event {other:?}"),
+            }
+        }
+        if let Some(ContingentAction::CancelOrder { req_cl_ord_id, .. }) = s_after.actions.first() {
+            total_cancels += 1;
+            current_cxl_id = *req_cl_ord_id;
+        } else {
+            break;
+        }
+    }
+
+    assert_eq!(total_cancels, 4);
+    assert_eq!(cancel_rejected_events, 3);
+    assert_eq!(
+        cancel_failed_events,
+        vec![ContingentEvent::CancelFailed {
+            group_id: gid,
+            role: LegRole::OcoB,
+            order_key: key_b,
+            attempts: 4,
+        }]
+    );
+
+    // Subsequent updates on B produce no further cancels or duplicate CancelFailed events.
+    let s_extra = step_client(&mut orch, &reg, key_b, ts + 1);
+    assert!(s_extra.is_empty());
+}
+
+#[test]
+fn issue_59_cancel_group_oco_on_full_fill_and_degraded_bracket_protective_leg() {
+    let mut reg = ClientRegistry::try_new(RegistryConfig::for_orders(32, [0x5A; 16])).expect("reg");
+    let mut orch = ContingentOrchestrator::new();
+    let mut buf = [None; MAX_OUTPUTS_PER_CALL];
+
+    // Part 1: cancel_group on an OCO with OnFullFill + partial fill on leg A before cancel lands
+    // must NOT emit DualFillAnomaly; group finishes as Canceled once both legs are terminal.
+    let a = client_send_and_ack(
+        &mut reg,
+        &limit_spec("I59-A", Side::Sell, 100, 10_500),
+        "VA59",
+        10,
+        11,
+    );
+    let b = client_send_and_ack(
+        &mut reg,
+        &stop_spec("I59-B", Side::Sell, 100, 9_500),
+        "VB59",
+        12,
+        13,
+    );
+    let gid_oco = orch
+        .register_oco(a, b, OcoCancelPolicy::OnFullFill)
+        .expect("register oco");
+    let cxl_out = orch.cancel_group(gid_oco, Timestamp(14)).expect("cancel");
+    assert_eq!(cxl_out.actions.len(), 2);
+    let (cxl_a, cxl_b) = match (&cxl_out.actions[0], &cxl_out.actions[1]) {
+        (
+            ContingentAction::CancelOrder {
+                req_cl_ord_id: ca, ..
+            },
+            ContingentAction::CancelOrder {
+                req_cl_ord_id: cb, ..
+            },
+        ) => (*ca, *cb),
+        other => panic!("expected 2 CancelOrder actions, got {other:?}"),
+    };
+
+    // SendCancel on A, then partial fill 10 arrives before cancel ack.
+    let _ = reg
+        .apply(
+            ClientInput::SendCancel {
+                req_cl_ord_id: cxl_a,
+                target: OrderRef::Key(a),
+                ts: Timestamp(15),
+            },
+            &mut buf,
+        )
+        .expect("send cancel A");
+    client_fill(&mut reg, a, "EX59-A1", 10, 10_500, 16);
+    let s_partial = step_client(&mut orch, &reg, a, 16);
+    assert!(s_partial.events.is_empty());
+    assert_eq!(
+        orch.get_group(gid_oco).expect("g").status,
+        GroupStatus::CancelingGroup
+    );
+
+    // Ack cancel on A and cancel B -> GroupCanceled.
+    let _ = reg
+        .apply(
+            ClientInput::OnCanceled {
+                target: OrderRef::Key(a),
+                cl_ord_id: None,
+                venue_order_id: None,
+                obs_boundary: None,
+                reported_cum: None,
+                reported_leaves: None,
+                reported_avg_px: None,
+                ts: Timestamp(17),
+            },
+            &mut buf,
+        )
+        .expect("ack cancel A");
+    let _ = step_client(&mut orch, &reg, a, 17);
+    client_send_and_ack_cancel(&mut reg, b, cxl_b, 18, 19);
+    let s_done = step_client(&mut orch, &reg, b, 19);
+    assert_eq!(
+        s_done.events,
+        vec![ContingentEvent::GroupCanceled { group_id: gid_oco }]
+    );
+    assert_eq!(
+        orch.get_group(gid_oco).expect("g").status,
+        GroupStatus::Canceled
+    );
+
+    // Part 2: Bracket whose StopLoss terminates unfilled while TakeProfit is still open
+    // transitions to GroupStatus::Degraded and emits ProtectiveLegClosed; if TP also closes
+    // unfilled, transitions to UnprotectedPosition.
+    let entry = client_send_and_ack(
+        &mut reg,
+        &limit_spec("I59-E", Side::Buy, 100, 10_000),
+        "VE59",
+        30,
+        31,
+    );
+    let gid_b = orch
+        .register_bracket(
+            entry,
+            limit_spec("I59-TP", Side::Sell, 100, 10_500),
+            stop_spec("I59-SL", Side::Sell, 100, 9_500),
+            TriggerPolicy::OnFullFill,
+            OcoCancelPolicy::OnFirstFill,
+        )
+        .expect("register bracket");
+    client_fill(&mut reg, entry, "EX59-E", 100, 10_000, 32);
+    let trig = step_client(&mut orch, &reg, entry, 32);
+    let (tp_spec, sl_spec) = match (&trig.actions[0], &trig.actions[1]) {
+        (
+            ContingentAction::SubmitOrder { spec: tp, .. },
+            ContingentAction::SubmitOrder { spec: sl, .. },
+        ) => (**tp, **sl),
+        other => panic!("expected 2 SubmitOrder, got {other:?}"),
+    };
+    let tp = client_send_and_ack(&mut reg, &tp_spec, "VTP59", 33, 34);
+    let sl = client_send_and_ack(&mut reg, &sl_spec, "VSL59", 33, 34);
+    orch.bind_triggered_leg(gid_b, LegRole::TakeProfit, tp)
+        .expect("bind tp");
+    orch.bind_triggered_leg(gid_b, LegRole::StopLoss, sl)
+        .expect("bind sl");
+
+    // SL cancels unfilled (e.g. triggered into empty book / unsolicited cancel).
+    let _ = reg
+        .apply(
+            ClientInput::OnCanceled {
+                target: OrderRef::Key(sl),
+                cl_ord_id: None,
+                venue_order_id: None,
+                obs_boundary: None,
+                reported_cum: None,
+                reported_leaves: None,
+                reported_avg_px: None,
+                ts: Timestamp(35),
+            },
+            &mut buf,
+        )
+        .expect("unsolicited sl cancel");
+    let s_deg = step_client(&mut orch, &reg, sl, 35);
+    assert_eq!(
+        s_deg.events,
+        vec![ContingentEvent::ProtectiveLegClosed {
+            group_id: gid_b,
+            role: LegRole::StopLoss,
+            order_key: sl,
+        }]
+    );
+    assert_eq!(
+        orch.get_group(gid_b).expect("gb").status,
+        GroupStatus::Degraded
+    );
+    assert!(!orch.get_group(gid_b).expect("gb").status.is_terminal());
+
+    // If TP also closes unfilled, the position is now completely unprotected.
+    let _ = reg
+        .apply(
+            ClientInput::OnCanceled {
+                target: OrderRef::Key(tp),
+                cl_ord_id: None,
+                venue_order_id: None,
+                obs_boundary: None,
+                reported_cum: None,
+                reported_leaves: None,
+                reported_avg_px: None,
+                ts: Timestamp(36),
+            },
+            &mut buf,
+        )
+        .expect("unsolicited tp cancel");
+    let s_unprot = step_client(&mut orch, &reg, tp, 36);
+    assert_eq!(
+        s_unprot.events,
+        vec![ContingentEvent::UnprotectedPosition {
+            group_id: gid_b,
+            entry_key: entry,
+            executed_qty: Qty::try_new(100, 0).expect("q"),
+        }]
+    );
+    assert_eq!(
+        orch.get_group(gid_b).expect("gb").status,
+        GroupStatus::UnprotectedPosition
+    );
+}
+
+#[test]
+fn issue_61_orchestrator_validates_id_prefix_at_construction() {
+    let too_long = "x".repeat(60);
+    let err = ContingentOrchestrator::with_id_prefix(too_long).expect_err("prefix too long");
+    assert_eq!(
+        err,
+        ContingentError::Id(IdError::IdTooLong {
+            len: 60,
+            max: MAX_ORCHESTRATOR_PREFIX_LEN,
+        })
+    );
+
+    let empty_err = ContingentOrchestrator::with_id_prefix("").expect_err("empty prefix");
+    assert_eq!(
+        empty_err,
+        ContingentError::Id(IdError::EmptyId { field: "id_prefix" })
+    );
+
+    let cfg_err = ContingentOrchestrator::with_config(OrchestratorConfig {
+        id_prefix: "x".repeat(MAX_ORCHESTRATOR_PREFIX_LEN + 1),
+        ..Default::default()
+    })
+    .expect_err("config prefix too long");
+    assert!(matches!(
+        cfg_err,
+        ContingentError::Id(IdError::IdTooLong { .. })
+    ));
+
+    // Max-length prefix with u64::MAX counters still fits within 64-byte ClOrdId!
+    let mut reg = ClientRegistry::try_new(RegistryConfig::for_orders(8, [0x61; 16])).expect("reg");
+    let mut orch = ContingentOrchestrator::with_config(OrchestratorConfig {
+        id_prefix: "p".repeat(MAX_ORCHESTRATOR_PREFIX_LEN),
+        next_group_id: u64::MAX,
+        next_cancel_seq: u64::MAX,
+        max_cancel_retries: 3,
+    })
+    .expect("max-len prefix valid");
+    let a = client_send_and_ack(
+        &mut reg,
+        &limit_spec("I61-A", Side::Sell, 10, 10_500),
+        "VA61",
+        1,
+        2,
+    );
+    let b = client_send_and_ack(
+        &mut reg,
+        &stop_spec("I61-B", Side::Sell, 10, 9_500),
+        "VB61",
+        3,
+        4,
+    );
+    let _g = orch
+        .register_oco(a, b, OcoCancelPolicy::OnFirstFill)
+        .expect("register oco");
+    client_fill(&mut reg, a, "EX61-A", 10, 10_500, 5);
+    let out = step_client(&mut orch, &reg, a, 5);
+    assert_eq!(out.actions.len(), 1);
 }
