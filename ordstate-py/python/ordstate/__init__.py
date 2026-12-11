@@ -1,6 +1,7 @@
 """Deterministic, fixed-point order state machine for Python."""
 
 from ordstate._ordstate import (
+    CLEAR,
     ClientRegistry,
     OrderSnapshot,
     OrderView,
@@ -13,6 +14,7 @@ from ordstate._ordstate import (
 )
 
 __all__ = [
+    "CLEAR",
     "ClientRegistry",
     "OrderSnapshot",
     "OrderView",

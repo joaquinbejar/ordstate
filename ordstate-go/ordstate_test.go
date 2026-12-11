@@ -506,3 +506,486 @@ func TestPeggedAndTrailingOrdersWithPriceSpec(t *testing.T) {
 		}
 	}
 }
+
+func TestIssue90VenueCompleteLifecycleAndPayloadDecoding(t *testing.T) {
+	reg, err := NewVenueRegistry(DefaultConfig(16))
+	if err != nil {
+		t.Fatalf("NewVenueRegistry: %v", err)
+	}
+	defer reg.Close()
+
+	// 1. EngineRejectNew
+	r1, err := reg.ClientNewOrder(VenueNewOrder{
+		ClOrdID:        "REJ-1",
+		ReportExecID:   "R-REJ-0",
+		InstrumentID:   "AAPL",
+		Side:           SideBuy,
+		OrdType:        OrdTypeLimit,
+		TIF:            TIFGtc,
+		TermPriceScale: 2,
+		TermQtyScale:   0,
+		Qty:            Qty{Mantissa: 10, Scale: 0},
+		LimitPx:        &Price{Mantissa: 10000, Scale: 2},
+		TS:             100,
+	})
+	if err != nil {
+		t.Fatalf("ClientNewOrder REJ-1: %v", err)
+	}
+	rejOut, err := reg.EngineRejectNew(r1.OrderKey, "E-REJ-1", OrdRejOrderExceedsLimit, 42, 110)
+	if err != nil {
+		t.Fatalf("EngineRejectNew: %v", err)
+	}
+	if len(rejOut.Outputs) == 0 || rejOut.Outputs[0].OrdStatus != OrdStatusRejected || rejOut.Outputs[0].ExecID != "E-REJ-1" || rejOut.Outputs[0].VenueCode != 42 {
+		t.Fatalf("unexpected EngineRejectNew output: %+v", rejOut.Outputs)
+	}
+	v1, err := reg.GetOrder(r1.OrderKey)
+	if err != nil || v1.OrdStatus != OrdStatusRejected {
+		t.Fatalf("expected Rejected, got %+v err=%v", v1, err)
+	}
+	if _, err := reg.PurgeOrder(r1.OrderKey, 120); err != nil {
+		t.Fatalf("PurgeOrder rejected: %v", err)
+	}
+
+	// 2. GTD order: ScheduleTimer payload decoding -> VenueTimer -> ExpiryDue -> EngineExpire
+	r2, err := reg.ClientNewOrder(VenueNewOrder{
+		ClOrdID:        "GTD-LIFE",
+		ReportExecID:   "R-GTD-0",
+		InstrumentID:   "AAPL",
+		Side:           SideBuy,
+		OrdType:        OrdTypeLimit,
+		TIF:            TIFGtd,
+		TermPriceScale: 2,
+		TermQtyScale:   0,
+		Qty:            Qty{Mantissa: 100, Scale: 0},
+		LimitPx:        &Price{Mantissa: 10000, Scale: 2},
+		DisplayQty:     &Qty{Mantissa: 50, Scale: 0},
+		ExpireAt:       10_000,
+		TS:             200,
+	})
+	if err != nil {
+		t.Fatalf("ClientNewOrder GTD-LIFE: %v", err)
+	}
+	k2 := r2.OrderKey
+	acc2, err := reg.EngineAcceptNew(k2, "E-GTD-1", "VID-GTD-1", 210)
+	if err != nil {
+		t.Fatalf("EngineAcceptNew: %v", err)
+	}
+	var schedRev uint64
+	var schedExp uint64
+	for _, o := range acc2.Outputs {
+		if o.Kind == OutputKindEffect && o.SubKind == EffectScheduleTimer {
+			schedRev = o.DeadlineRev
+			schedExp = o.ExpireAt
+		}
+	}
+	if schedRev == 0 || schedExp != 10_000 {
+		t.Fatalf("expected decoded ScheduleTimer (rev>0, expire_at=10000), got rev=%d exp=%d outputs=%+v", schedRev, schedExp, acc2.Outputs)
+	}
+
+	// Replace with tri-state updates (reduce qty + update display_qty + update expire_at)
+	if _, err := reg.ClientReplaceRequest(VenueReplaceRequest{
+		ClOrdID:       "GTD-RPL-1",
+		OrigClOrdID:   "GTD-LIFE",
+		ReportExecID:  "R-RPL-1",
+		NewQty:        Qty{Mantissa: 40, Scale: 0},
+		NewDisplayQty: SetQty(Qty{Mantissa: 20, Scale: 0}),
+		NewExpireAt:   SetUint64(20_000),
+		TS:            220,
+	}); err != nil {
+		t.Fatalf("ClientReplaceRequest: %v", err)
+	}
+	if _, err := reg.EngineAcceptReplace(k2, "E-RPL-1", "GTD-RPL-1", "VID-GTD-2", 230); err != nil {
+		t.Fatalf("EngineAcceptReplace: %v", err)
+	}
+	v2, err := reg.GetOrder(k2)
+	if err != nil {
+		t.Fatalf("GetOrder after replace: %v", err)
+	}
+	if v2.OrderQty.Mantissa != 40 || v2.DisplayQty == nil || v2.DisplayQty.Mantissa != 20 || v2.ExpireAt != 20_000 {
+		t.Fatalf("unexpected view after replace: %+v", v2)
+	}
+
+	// Replace reject + cancel reject payload decoding
+	if _, err := reg.ClientReplaceRequest(VenueReplaceRequest{
+		ClOrdID:      "GTD-RPL-2",
+		OrigClOrdID:  "GTD-RPL-1",
+		ReportExecID: "R-RPL-2",
+		NewQty:       Qty{Mantissa: 50, Scale: 0},
+		TS:           240,
+	}); err != nil {
+		t.Fatalf("ClientReplaceRequest 2: %v", err)
+	}
+	rplRej, err := reg.EngineRejectReplace(k2, "GTD-RPL-2", CxlRejBrokerOption, 7, 250)
+	if err != nil {
+		t.Fatalf("EngineRejectReplace: %v", err)
+	}
+	if len(rplRej.Outputs) == 0 || rplRej.Outputs[0].SubKind != EffectEmitCancelReject || rplRej.Outputs[0].ResponseTo != CxlRejResponseCancelReplace || rplRej.Outputs[0].CxlRejReason != CxlRejBrokerOption {
+		t.Fatalf("unexpected EngineRejectReplace output: %+v", rplRej.Outputs)
+	}
+
+	if _, err := reg.ClientCancelRequest("GTD-CXL-1", "GTD-RPL-1", "R-CXL-1", 260); err != nil {
+		t.Fatalf("ClientCancelRequest: %v", err)
+	}
+	cxlRej, err := reg.EngineRejectCancel(k2, "GTD-CXL-1", CxlRejTooLateToCancel, 9, 270)
+	if err != nil {
+		t.Fatalf("EngineRejectCancel: %v", err)
+	}
+	if len(cxlRej.Outputs) == 0 || cxlRej.Outputs[0].SubKind != EffectEmitCancelReject || cxlRej.Outputs[0].ResponseTo != CxlRejResponseCancel || cxlRej.Outputs[0].CxlRejReason != CxlRejTooLateToCancel {
+		t.Fatalf("unexpected EngineRejectCancel output: %+v", cxlRej.Outputs)
+	}
+
+	// Fill + EngineCorrect + EngineBust
+	if _, err := reg.EngineFill(k2, "F-1", Qty{Mantissa: 40, Scale: 0}, Price{Mantissa: 10000, Scale: 2}, 280); err != nil {
+		t.Fatalf("EngineFill: %v", err)
+	}
+	if _, err := reg.EngineCorrect(k2, "C-1", "F-1", Qty{Mantissa: 30, Scale: 0}, Price{Mantissa: 9990, Scale: 2}, true, 290); err != nil {
+		t.Fatalf("EngineCorrect: %v", err)
+	}
+	if _, err := reg.EngineBust(k2, "B-1", "F-1", true, 300); err != nil {
+		t.Fatalf("EngineBust: %v", err)
+	}
+	v2, _ = reg.GetOrder(k2)
+	if v2.OrdStatus != OrdStatusNew || v2.CumExecuted.Mantissa != 0 {
+		t.Fatalf("expected reopened New after bust, got %+v", v2)
+	}
+
+	// VenueTimer -> ExpiryDue -> EngineExpire
+	tmr, err := reg.VenueTimer(k2, v2.DeadlineRev, 20_000)
+	if err != nil {
+		t.Fatalf("VenueTimer: %v", err)
+	}
+	var expiryDueRev uint64
+	for _, o := range tmr.Outputs {
+		if o.Kind == OutputKindNotification && o.SubKind == NotifyExpiryDue {
+			expiryDueRev = o.DeadlineRev
+		}
+	}
+	if expiryDueRev != v2.DeadlineRev {
+		t.Fatalf("expected ExpiryDue rev=%d, got %d outputs=%+v", v2.DeadlineRev, expiryDueRev, tmr.Outputs)
+	}
+	if _, err := reg.EngineExpire(k2, "E-EXP-1", &expiryDueRev, 20_001); err != nil {
+		t.Fatalf("EngineExpire: %v", err)
+	}
+	v2, _ = reg.GetOrder(k2)
+	if v2.OrdStatus != OrdStatusExpired {
+		t.Fatalf("expected Expired, got %+v", v2)
+	}
+
+	// 3. TrailingStop: EngineRestate + EngineTriggerStop
+	r3, err := reg.ClientNewOrder(VenueNewOrder{
+		ClOrdID:        "TR-1",
+		ReportExecID:   "R-TR-0",
+		InstrumentID:   "AAPL",
+		Side:           SideSell,
+		OrdType:        OrdTypeTrailingStop,
+		TIF:            TIFGtc,
+		TermPriceScale: 2,
+		TermQtyScale:   0,
+		Qty:            Qty{Mantissa: 25, Scale: 0},
+		PriceSpec: PriceSpec{
+			Kind:            PriceSpecTrail,
+			TrailOffsetKind: TrailOffsetAbsolute,
+			OffsetPx:        &Price{Mantissa: 100, Scale: 2},
+		},
+		TS: 300,
+	})
+	if err != nil {
+		t.Fatalf("ClientNewOrder TR-1: %v", err)
+	}
+	k3 := r3.OrderKey
+	if _, err := reg.EngineAcceptNew(k3, "E-TR-1", "VID-TR-1", 310); err != nil {
+		t.Fatalf("EngineAcceptNew TR-1: %v", err)
+	}
+	if _, err := reg.EngineRestate(k3, "E-TR-RST-1", RestateRepricing, 1, Price{Mantissa: 9900, Scale: 2}, 320); err != nil {
+		t.Fatalf("EngineRestate: %v", err)
+	}
+	v3, _ := reg.GetOrder(k3)
+	if v3.LastRestateRev != 1 || v3.StopPx == nil || v3.StopPx.Mantissa != 9900 {
+		t.Fatalf("unexpected trailing stop view after restate: %+v", v3)
+	}
+	if _, err := reg.EngineTriggerStop(VenueTriggerStop{
+		OrderKey:        k3,
+		ExecID:          "E-TR-TRIG-1",
+		TriggeredStopPx: &Price{Mantissa: 9900, Scale: 2},
+		TS:              330,
+	}); err != nil {
+		t.Fatalf("EngineTriggerStop: %v", err)
+	}
+	v3, _ = reg.GetOrder(k3)
+	if !v3.IsTriggered {
+		t.Fatalf("expected IsTriggered=true after EngineTriggerStop")
+	}
+
+	keys, err := reg.IterOrders()
+	if err != nil || len(keys) != 2 {
+		t.Fatalf("expected 2 live venue orders, got %v err=%v", keys, err)
+	}
+}
+
+func TestIssue90ClientCompleteLifecycleAndPayloadDecoding(t *testing.T) {
+	cli, err := NewClientRegistry(DefaultConfig(16))
+	if err != nil {
+		t.Fatalf("NewClientRegistry: %v", err)
+	}
+	defer cli.Close()
+
+	// 1. OnRejectNew
+	r1, err := cli.SendNew(ClientNewOrder{
+		ClOrdID:        "C-REJ-1",
+		InstrumentID:   "AAPL",
+		Side:           SideBuy,
+		OrdType:        OrdTypeLimit,
+		TIF:            TIFGtc,
+		TermPriceScale: 2,
+		TermQtyScale:   0,
+		Qty:            Qty{Mantissa: 10, Scale: 0},
+		LimitPx:        &Price{Mantissa: 10000, Scale: 2},
+		TS:             100,
+	})
+	if err != nil {
+		t.Fatalf("SendNew C-REJ-1: %v", err)
+	}
+	if _, err := cli.OnRejectNew(r1.OrderKey, "C-REJ-1", "", OrdRejExchangeClosed, 12, 110); err != nil {
+		t.Fatalf("OnRejectNew: %v", err)
+	}
+	v1, _ := cli.GetOrder(r1.OrderKey)
+	if v1.OrdStatus != OrdStatusRejected {
+		t.Fatalf("expected Rejected, got %+v", v1)
+	}
+
+	// 2. SendFailed + SendAmbiguous + OrderNotFound
+	r2, _ := cli.SendNew(ClientNewOrder{
+		ClOrdID:        "C-FAIL-1",
+		InstrumentID:   "AAPL",
+		Side:           SideBuy,
+		OrdType:        OrdTypeLimit,
+		TIF:            TIFGtc,
+		TermPriceScale: 2,
+		TermQtyScale:   0,
+		Qty:            Qty{Mantissa: 10, Scale: 0},
+		LimitPx:        &Price{Mantissa: 10000, Scale: 2},
+		TS:             120,
+	})
+	if _, err := cli.SendFailed("C-FAIL-1", LocalRejectTransportDisconnected, 130); err != nil {
+		t.Fatalf("SendFailed: %v", err)
+	}
+	if v, _ := cli.GetOrder(r2.OrderKey); v.OrdStatus != OrdStatusRejected {
+		t.Fatalf("expected Rejected after SendFailed, got %+v", v)
+	}
+
+	r3, _ := cli.SendNew(ClientNewOrder{
+		ClOrdID:        "C-AMB-1",
+		InstrumentID:   "AAPL",
+		Side:           SideBuy,
+		OrdType:        OrdTypeLimit,
+		TIF:            TIFGtc,
+		TermPriceScale: 2,
+		TermQtyScale:   0,
+		Qty:            Qty{Mantissa: 10, Scale: 0},
+		LimitPx:        &Price{Mantissa: 10000, Scale: 2},
+		TS:             140,
+	})
+	if _, err := cli.SendAmbiguous("C-AMB-1", 150); err != nil {
+		t.Fatalf("SendAmbiguous: %v", err)
+	}
+	if _, err := cli.OrderNotFound(r3.OrderKey, "C-AMB-1", true, 160); err != nil {
+		t.Fatalf("OrderNotFound: %v", err)
+	}
+
+	// 3. Full GTD order: ScheduleTimer, SendReplace, OnReplaced, OnCancelReject, OnRestated,
+	//    OnTradeCorrect, OnTradeCancel, ClientTimer, OnOrderSnapshot, OnExpired, AdoptOrder, ExportOrder
+	r4, err := cli.SendNew(ClientNewOrder{
+		ClOrdID:        "C-MAIN",
+		InstrumentID:   "MSFT",
+		Side:           SideBuy,
+		OrdType:        OrdTypeLimit,
+		TIF:            TIFGtd,
+		TermPriceScale: 2,
+		TermQtyScale:   0,
+		Qty:            Qty{Mantissa: 100, Scale: 0},
+		LimitPx:        &Price{Mantissa: 20000, Scale: 2},
+		DisplayQty:     &Qty{Mantissa: 50, Scale: 0},
+		ExpireAt:       10_000,
+		TS:             200,
+	})
+	if err != nil {
+		t.Fatalf("SendNew C-MAIN: %v", err)
+	}
+	k4 := r4.OrderKey
+	var schedRev uint64
+	for _, o := range r4.Outputs {
+		if o.Kind == OutputKindEffect && o.SubKind == EffectScheduleTimer {
+			schedRev = o.DeadlineRev
+		}
+	}
+	if schedRev == 0 {
+		t.Fatalf("expected ScheduleTimer output from SendNew GTD, got %+v", r4.Outputs)
+	}
+
+	if _, err := cli.OnAckNew(k4, "C-MAIN", "V-MAIN-1", 210); err != nil {
+		t.Fatalf("OnAckNew: %v", err)
+	}
+
+	// SendReplace + OnReplaced
+	if _, err := cli.SendReplace(ClientSendReplace{
+		ReqClOrdID:    "C-MAIN-RPL",
+		OrderKey:      k4,
+		NewQty:        Qty{Mantissa: 40, Scale: 0},
+		NewDisplayQty: SetQty(Qty{Mantissa: 20, Scale: 0}),
+		NewExpireAt:   SetUint64(20_000),
+		TS:            220,
+	}); err != nil {
+		t.Fatalf("SendReplace: %v", err)
+	}
+	if _, err := cli.OnReplaced(ClientReplaced{
+		OrderKey:      k4,
+		ReqClOrdID:    "C-MAIN-RPL",
+		NewQty:        Qty{Mantissa: 40, Scale: 0},
+		NewDisplayQty: SetQty(Qty{Mantissa: 20, Scale: 0}),
+		NewExpireAt:   SetUint64(20_000),
+		TS:            230,
+	}); err != nil {
+		t.Fatalf("OnReplaced: %v", err)
+	}
+	v4, _ := cli.GetOrder(k4)
+	if v4.OrderQty.Mantissa != 40 || v4.DisplayQty == nil || v4.DisplayQty.Mantissa != 20 || v4.ExpireAt != 20_000 {
+		t.Fatalf("unexpected client view after OnReplaced: %+v", v4)
+	}
+
+	// SendCancel + OnCancelReject
+	if _, err := cli.SendCancel("C-MAIN-CXL", k4, 240); err != nil {
+		t.Fatalf("SendCancel: %v", err)
+	}
+	if _, err := cli.OnCancelReject(ClientCancelReject{
+		OrderKey:   k4,
+		ReqClOrdID: "C-MAIN-CXL",
+		ResponseTo: CxlRejResponseCancel,
+		Reason:     CxlRejTooLateToCancel,
+		TS:         250,
+	}); err != nil {
+		t.Fatalf("OnCancelReject: %v", err)
+	}
+	if v, _ := cli.GetOrder(k4); v.OrdStatus != OrdStatusNew {
+		t.Fatalf("expected New after OnCancelReject, got %+v", v)
+	}
+
+	// OnRestated
+	if _, err := cli.OnRestated(ClientRestated{
+		OrderKey:          k4,
+		RestatementReason: RestateRepricing,
+		NewLimitPx:        &Price{Mantissa: 20100, Scale: 2},
+		NewDisplayQty:     ClearQty(),
+		TS:                260,
+	}); err != nil {
+		t.Fatalf("OnRestated: %v", err)
+	}
+	if v, _ := cli.GetOrder(k4); v.LimitPx == nil || v.LimitPx.Mantissa != 20100 || v.DisplayQty != nil {
+		t.Fatalf("unexpected view after OnRestated: %+v", v)
+	}
+
+	// OnExecution + OnTradeCorrect + OnTradeCancel
+	if _, err := cli.OnExecution(k4, "EX-1", Qty{Mantissa: 10, Scale: 0}, Price{Mantissa: 20100, Scale: 2}, 270); err != nil {
+		t.Fatalf("OnExecution: %v", err)
+	}
+	if _, err := cli.OnTradeCorrect(ClientTradeCorrect{
+		OrderKey:  k4,
+		ExecID:    "EX-CORR",
+		ExecRefID: "EX-1",
+		NewQty:    Qty{Mantissa: 15, Scale: 0},
+		NewPx:     Price{Mantissa: 20050, Scale: 2},
+		TS:        280,
+	}); err != nil {
+		t.Fatalf("OnTradeCorrect: %v", err)
+	}
+	if v, _ := cli.GetOrder(k4); v.CumExecuted.Mantissa != 15 {
+		t.Fatalf("expected cum=15 after OnTradeCorrect, got %+v", v)
+	}
+	if _, err := cli.OnTradeCancel(ClientTradeCancel{
+		OrderKey:  k4,
+		ExecID:    "EX-BUST",
+		ExecRefID: "EX-CORR",
+		TS:        290,
+	}); err != nil {
+		t.Fatalf("OnTradeCancel: %v", err)
+	}
+	if v, _ := cli.GetOrder(k4); v.CumExecuted.Mantissa != 0 {
+		t.Fatalf("expected cum=0 after OnTradeCancel, got %+v", v)
+	}
+
+	// ClientTimer overdue -> QueryOrder
+	v4, _ = cli.GetOrder(k4)
+	ctmr, err := cli.ClientTimer(k4, v4.DeadlineRev, 20_000)
+	if err != nil {
+		t.Fatalf("ClientTimer: %v", err)
+	}
+	foundQuery := false
+	for _, o := range ctmr.Outputs {
+		if o.Kind == OutputKindEffect && o.SubKind == EffectQueryOrder {
+			foundQuery = true
+		}
+	}
+	if !foundQuery {
+		t.Fatalf("expected QueryOrder from ClientTimer, got %+v", ctmr.Outputs)
+	}
+
+	// OnOrderSnapshot
+	if _, err := cli.OnOrderSnapshot(ClientOrderSnapshot{
+		OrderKey: k4,
+		Snapshot: OrderSnapshot{
+			Side:     SideBuy,
+			OrdType:  OrdTypeLimit,
+			TIF:      TIFGtd,
+			Ack:      AckAcknowledged,
+			Closure:  ClosureOpen,
+			OrderQty: Qty{Mantissa: 40, Scale: 0},
+			CumQty:   Qty{Mantissa: 12, Scale: 0},
+			LimitPx:  &Price{Mantissa: 20100, Scale: 2},
+			ExpireAt: 20_000,
+		},
+		Authoritative: true,
+		CutoverProven: true,
+		TS:            20_100,
+	}); err != nil {
+		t.Fatalf("OnOrderSnapshot: %v", err)
+	}
+
+	// OnExpired
+	if _, err := cli.OnExpired(k4, "C-MAIN-RPL", "V-MAIN-1", nil, 20_200); err != nil {
+		t.Fatalf("OnExpired: %v", err)
+	}
+	if v, _ := cli.GetOrder(k4); v.OrdStatus != OrdStatusExpired {
+		t.Fatalf("expected Expired, got %+v", v)
+	}
+
+	// AdoptOrder + ExportOrder + IterOrders
+	ad, err := cli.AdoptOrder(ClientAdoptOrder{
+		ClOrdID:      "ADOPT-1",
+		VenueOrderID: "VADOPT-1",
+		InstrumentID: "NVDA",
+		Snapshot: OrderSnapshot{
+			Side:     SideSell,
+			OrdType:  OrdTypeLimit,
+			TIF:      TIFGtc,
+			Ack:      AckAcknowledged,
+			Closure:  ClosureOpen,
+			OrderQty: Qty{Mantissa: 80, Scale: 0},
+			CumQty:   Qty{Mantissa: 10, Scale: 0},
+			LimitPx:  &Price{Mantissa: 30000, Scale: 2},
+		},
+		TS: 21_000,
+	})
+	if err != nil {
+		t.Fatalf("AdoptOrder: %v", err)
+	}
+	snap, err := cli.ExportOrder(ad.OrderKey)
+	if err != nil {
+		t.Fatalf("ExportOrder: %v", err)
+	}
+	if snap.OrderQty.Mantissa != 80 || snap.CumQty.Mantissa != 10 {
+		t.Fatalf("unexpected ExportOrder snapshot: %+v", snap)
+	}
+	keys, err := cli.IterOrders()
+	if err != nil || len(keys) != 5 {
+		t.Fatalf("expected 5 client orders, got %v err=%v", keys, err)
+	}
+}

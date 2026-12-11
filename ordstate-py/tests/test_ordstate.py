@@ -1,6 +1,7 @@
 import pytest
 
 from ordstate import (
+    CLEAR,
     ClientRegistry,
     OrderSnapshot,
     Price,
@@ -402,13 +403,13 @@ def test_issue_45_venue_remaining_inputs_and_export_import():
     # Fill + EngineCorrect + EngineBust
     reg.engine_fill(key, "F-1", Qty.from_str("40"), Price.from_str("99.50"), ts=4_000)
     corr = reg.engine_correct(
-        key, "C-1", "F-1", Qty.from_str("50"), Price.from_str("99.60"), ts=4_500
+        key, "C-1", "F-1", Qty.from_str("50"), Price.from_str("99.60"), ts=4_500, reopen=False
     )
     assert corr["outputs"][0]["exec_type"] == "trade_correct"
     assert corr["outputs"][0]["exec_ref_id"] == "F-1"
     assert reg.get_order(key).cum_executed == Qty.from_str("50")
 
-    bust = reg.engine_bust(key, "B-1", "F-1", ts=5_000)
+    bust = reg.engine_bust(key, "B-1", "F-1", ts=5_000, reopen=False)
     assert bust["outputs"][0]["exec_type"] == "trade_cancel"
     assert bust["outputs"][0]["exec_ref_id"] == "F-1"
     assert reg.get_order(key).cum_executed == Qty.from_str("0")
@@ -766,3 +767,301 @@ def test_issue_66_send_replace_terms_price_spec_and_stubs():
         runtime_members = {m for m in dir(cls) if not m.startswith("_")}
         missing = runtime_members - stub_classes[cls_name]
         assert not missing, f"{cls_name} members missing from _ordstate.pyi: {sorted(missing)}"
+
+
+def test_issue_85_tristate_replace_and_restate_terms():
+    Q, P = Qty.from_str, Price.from_str
+
+    # 1. Client iceberg order: reduce qty below previous display_qty by updating display_qty,
+    #    then CLEAR display_qty, and also update min_qty and expire_at.
+    cli = ClientRegistry(RegistryConfig(max_orders=64))
+    r = cli.send_new(
+        "I1",
+        "AAPL",
+        "buy",
+        "limit",
+        "gtd",
+        Q("100"),
+        1,
+        limit_px=P("10.00"),
+        display_qty=Q("50"),
+        min_qty=Q("10"),
+        expire_at=10_000,
+    )
+    k = r["outputs"][0]["order_key"]
+    cli.on_ack_new(k, 2, venue_order_id="V1")
+
+    rep = cli.send_replace(
+        "I2",
+        k,
+        Q("40"),
+        3,
+        new_display_qty=Q("20"),
+        new_min_qty=CLEAR,
+        new_expire_at=20_000,
+    )
+    assert rep["outcome"]["kind"] == "applied"
+    rt = rep["outputs"][0]["replace_terms"]
+    assert rt["new_display_qty"] == {"op": "set", "value": Q("20")}
+    assert rt["new_min_qty"] == {"op": "clear"}
+    assert rt["new_expire_at"] == {"op": "set", "value": 20_000}
+
+    ack_rep = cli.on_replaced(
+        k,
+        Q("40"),
+        4,
+        req_cl_ord_id="I2",
+        new_display_qty=Q("20"),
+        new_min_qty=CLEAR,
+        new_expire_at=20_000,
+    )
+    assert ack_rep["outcome"]["kind"] == "applied"
+    assert not any(o["kind"] == "invalid_terms_for_ord_type" for o in ack_rep["outputs"])
+    v = cli.get_order(k)
+    assert v.order_qty == Q("40")
+    assert v.display_qty == Q("20")
+    assert v.min_qty is None
+    assert v.expire_at == 20_000
+
+    # Unsolicited replace clearing display_qty via CLEAR sentinel
+    unsol = cli.on_replaced(k, Q("30"), 5, unsolicited=True, new_display_qty=CLEAR)
+    assert unsol["outcome"]["kind"] == "applied"
+    assert cli.get_order(k).display_qty is None
+
+    # on_restated updating display_qty, min_qty, and clearing them
+    rst = cli.on_restated(
+        k,
+        6,
+        restatement_reason="broker_option",
+        new_display_qty=Q("15"),
+        new_min_qty=Q("5"),
+    )
+    assert rst["outcome"]["kind"] == "applied"
+    assert cli.get_order(k).display_qty == Q("15")
+    assert cli.get_order(k).min_qty == Q("5")
+
+    rst2 = cli.on_restated(
+        k,
+        7,
+        restatement_reason="broker_option",
+        new_display_qty=CLEAR,
+        new_min_qty=CLEAR,
+    )
+    assert rst2["outcome"]["kind"] == "applied"
+    assert cli.get_order(k).display_qty is None
+    assert cli.get_order(k).min_qty is None
+
+    # 2. Pegged order: amend price_spec via send_replace, on_replaced, on_restated, and clear limit_px
+    r_peg = cli.send_new(
+        "P1",
+        "AAPL",
+        "buy",
+        "pegged",
+        "gtc",
+        Q("50"),
+        10,
+        limit_px=P("101.00"),
+        price_spec={"kind": "peg", "ref_price": "midpoint", "offset": P("0.05")},
+    )
+    kp = r_peg["outputs"][0]["order_key"]
+    cli.on_ack_new(kp, 11, venue_order_id="VP1")
+
+    new_ps = {"kind": "peg", "ref_price": "primary", "offset": P("0.10")}
+    rep_p = cli.send_replace("P2", kp, Q("50"), 12, new_limit_px=CLEAR, new_price_spec=new_ps)
+    assert rep_p["outcome"]["kind"] == "applied"
+    assert rep_p["outputs"][0]["replace_terms"]["new_limit_px"] == {"op": "clear"}
+    assert rep_p["outputs"][0]["replace_terms"]["new_price_spec"] == {"op": "set", "value": new_ps}
+
+    cli.on_replaced(kp, Q("50"), 13, req_cl_ord_id="P2", new_limit_px=CLEAR, new_price_spec=new_ps)
+    vp = cli.get_order(kp)
+    assert vp.limit_px is None
+    assert vp.price_spec == new_ps
+
+    # 3. VenueRegistry.client_replace_request with tri-state terms
+    ven = VenueRegistry(RegistryConfig(max_orders=64))
+    vr = ven.client_new_order(
+        "VI1",
+        "VR0",
+        "AAPL",
+        "buy",
+        "limit",
+        "gtd",
+        Q("100"),
+        1,
+        limit_px=P("10.00"),
+        display_qty=Q("50"),
+        min_qty=Q("10"),
+        expire_at=10_000,
+    )
+    vk = vr["outputs"][0]["order_key"]
+    ven.engine_accept_new(vk, "VE1", "VV1", 2)
+
+    vrep = ven.client_replace_request(
+        "VI2",
+        "VI1",
+        "VR1",
+        Q("40"),
+        3,
+        new_display_qty=Q("20"),
+        new_min_qty=CLEAR,
+        new_expire_at=25_000,
+    )
+    assert vrep["outcome"]["kind"] == "applied"
+    ven.engine_accept_replace(vk, "VE2", "VI2", ts=4)
+    vv = ven.get_order(vk)
+    assert vv.order_qty == Q("40")
+    assert vv.display_qty == Q("20")
+    assert vv.min_qty is None
+    assert vv.expire_at == 25_000
+
+    # Reject bool for new_expire_at
+    with pytest.raises(ValueError):
+        cli.send_replace("I3", k, Q("30"), 20, new_expire_at=True)
+
+    assert repr(CLEAR) == "CLEAR"
+
+
+def test_issue_86_empty_ids_price_spec_validation_reopen_and_hash_pickle():
+    import copy
+    import pickle
+
+    Q, P = Qty.from_str, Price.from_str
+
+    # 1. Empty identifiers rejected with ValueError
+    cli = ClientRegistry(RegistryConfig(max_orders=64))
+    with pytest.raises(ValueError):
+        cli.send_new("", "AAPL", "buy", "limit", "gtc", Q("100"), 1, limit_px=P("10.00"))
+    with pytest.raises(ValueError):
+        cli.send_new("A", "", "buy", "limit", "gtc", Q("100"), 1, limit_px=P("10.00"))
+
+    k = cli.send_new("A", "AAPL", "buy", "limit", "gtc", Q("100"), 1, limit_px=P("10.00"))[
+        "outputs"
+    ][0]["order_key"]
+    with pytest.raises(ValueError):
+        cli.on_ack_new(k, 2, cl_ord_id="")
+    with pytest.raises(ValueError):
+        cli.on_ack_new(k, 2, venue_order_id="")
+    cli.on_ack_new(k, 2, cl_ord_id="A", venue_order_id="V1")
+    with pytest.raises(ValueError):
+        cli.on_execution(k, "", Q("10"), P("10.00"), 3)
+    with pytest.raises(ValueError):
+        cli.resolve_cl_ord_id("")
+    with pytest.raises(ValueError):
+        cli.resolve_venue_order_id("")
+
+    ven = VenueRegistry(RegistryConfig(max_orders=64))
+    with pytest.raises(ValueError):
+        ven.client_new_order("", "R0", "AAPL", "buy", "limit", "gtc", Q("100"), 1, limit_px=P("10.00"))
+    with pytest.raises(ValueError):
+        ven.client_new_order("O1", "", "AAPL", "buy", "limit", "gtc", Q("100"), 1, limit_px=P("10.00"))
+    with pytest.raises(ValueError):
+        ven.client_new_order("O1", "R0", "", "buy", "limit", "gtc", Q("100"), 1, limit_px=P("10.00"))
+
+    # 2. price_spec dict validation: unknown keys, bool offset_bps, unified offset / offset_px
+    r_peg_px = cli.send_new(
+        "P-PX",
+        "AAPL",
+        "buy",
+        "pegged",
+        "gtc",
+        Q("1"),
+        1,
+        price_spec={"kind": "peg", "ref_price": "mid", "offset_px": P("0.05")},
+    )
+    k_peg_px = r_peg_px["outputs"][0]["order_key"]
+    assert cli.get_order(k_peg_px).price_spec == {
+        "kind": "peg",
+        "ref_price": "midpoint",
+        "offset": P("0.05"),
+    }
+
+    r_tr_off = cli.send_new(
+        "T-OFF",
+        "AAPL",
+        "sell",
+        "trailing_stop",
+        "gtc",
+        Q("1"),
+        1,
+        price_spec={"kind": "trail", "offset": P("0.25")},
+    )
+    k_tr_off = r_tr_off["outputs"][0]["order_key"]
+    assert cli.get_order(k_tr_off).price_spec["offset_px"] == P("0.25")
+
+    with pytest.raises(ValueError):
+        cli.send_new(
+            "P-BAD",
+            "AAPL",
+            "buy",
+            "pegged",
+            "gtc",
+            Q("1"),
+            1,
+            price_spec={"kind": "peg", "ref_price": "mid", "bogus": 1},
+        )
+    with pytest.raises(ValueError):
+        cli.send_new(
+            "T-BOOL",
+            "AAPL",
+            "sell",
+            "trailing_stop",
+            "gtc",
+            Q("1"),
+            1,
+            price_spec={"kind": "trail", "offset_bps": True},
+        )
+    with pytest.raises(ValueError):
+        cli.send_new(
+            "T-TYPO",
+            "AAPL",
+            "sell",
+            "trailing_stop",
+            "gtc",
+            Q("1"),
+            1,
+            price_spec={"kind": "trail", "offset_bps": 50, "limit_ofset": P("0.1")},
+        )
+    with pytest.raises(ValueError):
+        cli.send_new(
+            "P-BOTH",
+            "AAPL",
+            "buy",
+            "pegged",
+            "gtc",
+            Q("1"),
+            1,
+            price_spec={"kind": "peg", "ref_price": "mid", "offset": P("0.01"), "offset_px": P("0.02")},
+        )
+
+    # 3. engine_bust and engine_correct require reopen keyword
+    vk = ven.client_new_order(
+        "B-ORD", "BR-0", "AAPL", "buy", "limit", "gtc", Q("100"), 1, limit_px=P("10.00")
+    )["outputs"][0]["order_key"]
+    ven.engine_accept_new(vk, "BE-1", "BV-1", 2)
+    ven.engine_fill(vk, "BF-1", Q("100"), P("10.00"), 3)
+    assert ven.get_order(vk).ord_status == "filled"
+
+    with pytest.raises(TypeError):
+        ven.engine_bust(vk, "BB-1", "BF-1", 4)
+    with pytest.raises(TypeError):
+        ven.engine_bust(vk, "BB-1", "BF-1", 4, True)
+    with pytest.raises(TypeError):
+        ven.engine_correct(vk, "BC-1", "BF-1", Q("80"), P("10.00"), 4)
+    with pytest.raises(TypeError):
+        ven.engine_correct(vk, "BC-1", "BF-1", Q("80"), P("10.00"), 4, True)
+
+    ven.engine_correct(vk, "BC-1", "BF-1", Q("80"), P("10.00"), 4, reopen=True)
+    assert ven.get_order(vk).ord_status == "partially_filled"
+    ven.engine_bust(vk, "BB-1", "BF-1", 5, reopen=True)
+    assert ven.get_order(vk).ord_status == "new"
+
+    # 4. Price and Qty hashability, pickle, and deepcopy
+    assert hash(P("101.25")) == hash(Price(1012500, 4))
+    assert hash(Q("50.5")) == hash(Qty(50500, 3))
+    assert hash(P("0")) == hash(P("0.00"))
+    assert {P("10.0"), P("10.00")} == {P("10")}
+    assert {Q("5.0"), Q("5.000")} == {Q("5")}
+    assert pickle.loads(pickle.dumps(P("101.25"))) == P("101.25")
+    assert pickle.loads(pickle.dumps(Q("50.5"))) == Q("50.5")
+    res_copy = copy.deepcopy(r_peg_px)
+    assert res_copy["outputs"][0]["qty"] == Q("1")

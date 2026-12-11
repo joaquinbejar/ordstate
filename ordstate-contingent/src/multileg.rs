@@ -49,13 +49,17 @@ pub enum MultiLegStatus {
 }
 
 impl MultiLegStatus {
-    /// Returns `true` when the multi-leg order is in a terminal state (`Filled`,
-    /// `PartiallyFilledClosed`, `Canceled`, or `LeggedOut` once all legs have terminated).
+    /// Returns `true` when the status is unconditionally terminal (`Filled`,
+    /// `PartiallyFilledClosed`, or `Canceled`).
+    ///
+    /// [`MultiLegStatus::LeggedOut`] returns `false` here because other legs may still be open;
+    /// check [`MultiLegOrder::is_terminal`] to test whether a strategy (including `LeggedOut`)
+    /// has all legs terminal and may be purged via [`MultiLegTracker::purge_terminal`].
     #[must_use]
     pub const fn is_terminal(self) -> bool {
         matches!(
             self,
-            Self::Filled | Self::PartiallyFilledClosed | Self::Canceled | Self::LeggedOut
+            Self::Filled | Self::PartiallyFilledClosed | Self::Canceled
         )
     }
 }
@@ -144,6 +148,19 @@ pub struct MultiLegOrder {
 }
 
 impl MultiLegOrder {
+    /// Returns `true` when the strategy is in a terminal state and all legs have terminated,
+    /// matching the exact precondition required by [`MultiLegTracker::purge_terminal`].
+    #[must_use]
+    pub fn is_terminal(&self) -> bool {
+        matches!(
+            self.status,
+            MultiLegStatus::Filled
+                | MultiLegStatus::PartiallyFilledClosed
+                | MultiLegStatus::Canceled
+                | MultiLegStatus::LeggedOut
+        ) && self.legs.iter().all(|l| l.is_terminal)
+    }
+
     /// Returns `(min_completed_units, max_completed_units)` across all legs.
     #[must_use]
     pub fn unit_bounds(&self) -> (i64, i64) {
@@ -367,6 +384,7 @@ pub struct MultiLegTracker {
     max_cancel_retries: u32,
     orders: BTreeMap<MultiLegId, MultiLegOrder>,
     order_index: BTreeMap<OrderKey, (MultiLegId, LegId)>,
+    pending_events: BTreeMap<MultiLegId, Vec<MultiLegEvent>>,
 }
 
 impl Default for MultiLegTracker {
@@ -387,6 +405,7 @@ impl MultiLegTracker {
             max_cancel_retries: DEFAULT_MAX_CANCEL_RETRIES,
             orders: BTreeMap::new(),
             order_index: BTreeMap::new(),
+            pending_events: BTreeMap::new(),
         }
     }
 
@@ -406,6 +425,7 @@ impl MultiLegTracker {
             max_cancel_retries: DEFAULT_MAX_CANCEL_RETRIES,
             orders: BTreeMap::new(),
             order_index: BTreeMap::new(),
+            pending_events: BTreeMap::new(),
         })
     }
 
@@ -424,6 +444,7 @@ impl MultiLegTracker {
             max_cancel_retries: config.max_cancel_retries,
             orders: BTreeMap::new(),
             order_index: BTreeMap::new(),
+            pending_events: BTreeMap::new(),
         })
     }
 
@@ -541,6 +562,12 @@ impl MultiLegTracker {
     /// When exact cashflow accounting is required across non-integer average fill prices, prefer
     /// [`Self::on_order_update_with_notional`] using `registry.order_notional(order_key)`.
     ///
+    /// Automatic cancel-rejection detection via `on_order_update` observes transitions where
+    /// `view.has_pending_cancel` is first seen as `true` and later clears to `false` while the
+    /// leg remains open. Hosts that only feed views on venue reports (without feeding the
+    /// intermediate `PendingCancel` view after sending a cancel) must call
+    /// [`Self::on_cancel_rejected_with_event`] or [`Self::on_cancel_rejected`] explicitly.
+    ///
     /// Orders not belonging to any registered multi-leg strategy are ignored and return an empty
     /// event list.
     ///
@@ -581,6 +608,9 @@ impl MultiLegTracker {
         let Some(&(id, leg_id)) = self.order_index.get(&order_key) else {
             return Ok(events);
         };
+        if let Some(pending) = self.pending_events.remove(&id) {
+            events.extend(pending);
+        }
         let max_cancel_retries = self.max_cancel_retries;
         let Some(order) = self.orders.get_mut(&id) else {
             return Ok(events);
@@ -803,15 +833,20 @@ impl MultiLegTracker {
     /// [`Self::cancel_remaining_legs`] call emits a fresh cancel action with a new `ClOrdId`,
     /// provided the leg has not exceeded `max_cancel_retries`.
     ///
-    /// Returns `true` if `order_key` was an open tracked leg with `cancel_requested == true`
-    /// and remaining retry budget.
-    pub fn on_cancel_rejected(&mut self, order_key: OrderKey) -> bool {
+    /// Returns `(retry_allowed, event)`:
+    /// - `(true, None)` if the latch was cleared and a retry is allowed;
+    /// - `(false, Some(MultiLegEvent::CancelFailed { .. }))` on the call that exhausts retries;
+    /// - `(false, None)` otherwise (unknown key, terminal leg, no cancel in flight, or already failed).
+    pub fn on_cancel_rejected_with_event(
+        &mut self,
+        order_key: OrderKey,
+    ) -> (bool, Option<MultiLegEvent>) {
         let max_cancel_retries = self.max_cancel_retries;
         let Some(&(id, leg_id)) = self.order_index.get(&order_key) else {
-            return false;
+            return (false, None);
         };
         let Some(order) = self.orders.get_mut(&id) else {
-            return false;
+            return (false, None);
         };
         let leg = &mut order.legs[usize::from(leg_id.0)];
         if leg.cancel_requested && !leg.is_terminal {
@@ -819,11 +854,54 @@ impl MultiLegTracker {
             if leg.cancel_retry_count < max_cancel_retries {
                 leg.cancel_retry_count = leg.cancel_retry_count.saturating_add(1);
                 leg.cancel_requested = false;
-                return true;
+                return (true, None);
             }
-            leg.cancel_failed = true;
+            if !leg.cancel_failed {
+                leg.cancel_failed = true;
+                return (
+                    false,
+                    Some(MultiLegEvent::CancelFailed {
+                        multi_leg_id: id,
+                        leg_id,
+                        order_key,
+                        attempts: leg.cancel_retry_count.saturating_add(1),
+                    }),
+                );
+            }
         }
-        false
+        (false, None)
+    }
+
+    /// Explicitly notifies the tracker that a previously requested cancel for `order_key`
+    /// was rejected or failed to send, clearing its `cancel_requested` latch so a subsequent
+    /// [`Self::cancel_remaining_legs`] call emits a fresh cancel action with a new `ClOrdId`,
+    /// provided the leg has not exceeded `max_cancel_retries`.
+    ///
+    /// Returns `true` if `order_key` was an open tracked leg with `cancel_requested == true`
+    /// and remaining retry budget. If retries are exhausted, the resulting
+    /// [`MultiLegEvent::CancelFailed`] event is buffered and can be retrieved via
+    /// [`Self::drain_pending_events`] (or on the next [`Self::on_order_update`] for this
+    /// strategy). Callers that want the event inline should prefer
+    /// [`Self::on_cancel_rejected_with_event`].
+    pub fn on_cancel_rejected(&mut self, order_key: OrderKey) -> bool {
+        let (retry_allowed, event) = self.on_cancel_rejected_with_event(order_key);
+        if let Some(ev) = event
+            && let Some(&(id, _)) = self.order_index.get(&order_key)
+        {
+            self.pending_events.entry(id).or_default().push(ev);
+        }
+        retry_allowed
+    }
+
+    /// Drains any buffered [`MultiLegEvent`]s (such as [`MultiLegEvent::CancelFailed`] queued by
+    /// [`Self::on_cancel_rejected`]) in deterministic [`MultiLegId`] order.
+    #[must_use]
+    pub fn drain_pending_events(&mut self) -> Vec<MultiLegEvent> {
+        let mut out = Vec::new();
+        for (_, evs) in std::mem::take(&mut self.pending_events) {
+            out.extend(evs);
+        }
+        out
     }
 
     /// Emits deterministic [`MultiLegAction::CancelLeg`] actions for all non-terminal legs
@@ -896,9 +974,10 @@ impl MultiLegTracker {
         let Some(order) = self.orders.get(&id) else {
             return Err(MultiLegError::UnknownMultiLeg(id));
         };
-        if !order.status.is_terminal() || !order.legs.iter().all(|l| l.is_terminal) {
+        if !order.is_terminal() {
             return Err(MultiLegError::NotTerminal(id));
         }
+        self.pending_events.remove(&id);
         if let Some(removed) = self.orders.remove(&id) {
             for leg in removed.legs {
                 self.order_index.remove(&leg.order_key);
