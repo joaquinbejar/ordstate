@@ -2374,3 +2374,235 @@ fn issue_101_iceberg_preflight_fifo_preserves_last_replenishment_order() {
         0
     );
 }
+
+#[test]
+fn issue_113_passive_submit_and_crossing_ioc_scale_sublinearly_with_level_depth() {
+    use std::time::Instant;
+
+    let measure = |n: u32| -> (std::time::Duration, std::time::Duration) {
+        let cfg = RegistryConfig::for_orders(n + 2_000, [7; 16]);
+        let mut v = OrderBookVenue::try_new("X", 0, 0, cfg).expect("venue");
+        for i in 0..n {
+            v.submit_limit(
+                &format!("M{i}"),
+                Side::Sell,
+                10,
+                100,
+                TimeInForce::Gtc,
+                Timestamp(1),
+            )
+            .expect("rest");
+        }
+        let t_passive = Instant::now();
+        for i in 0..50u32 {
+            v.submit_limit(
+                &format!("JOIN{i}"),
+                Side::Sell,
+                10,
+                100,
+                TimeInForce::Gtc,
+                Timestamp(2),
+            )
+            .expect("join level");
+        }
+        let passive_elapsed = t_passive.elapsed();
+
+        let t_ioc = Instant::now();
+        for i in 0..20u32 {
+            v.submit_limit(
+                &format!("IOC{i}"),
+                Side::Buy,
+                1,
+                100,
+                TimeInForce::Ioc,
+                Timestamp(3),
+            )
+            .expect("ioc");
+        }
+        let ioc_elapsed = t_ioc.elapsed();
+        (passive_elapsed, ioc_elapsed)
+    };
+
+    let (p_small, ioc_small) = measure(500);
+    let (p_large, ioc_large) = measure(10_000);
+
+    // 20x deeper level must NOT produce a 20x linear slowdown (previously ~10x-20x slower).
+    // Allow generous 6x headroom for debug-mode / CI jitter while catching O(N) regressions.
+    assert!(
+        p_large
+            <= p_small
+                .saturating_mul(6)
+                .max(std::time::Duration::from_millis(25)),
+        "passive submit scaled linearly with level depth: small={p_small:?}, large={p_large:?}"
+    );
+    assert!(
+        ioc_large
+            <= ioc_small
+                .saturating_mul(6)
+                .max(std::time::Duration::from_millis(25)),
+        "crossing IOC scaled linearly with level depth: small={ioc_small:?}, large={ioc_large:?}"
+    );
+}
+
+#[test]
+fn issue_114_bracket_immediate_exit_fill_and_multileg_seeding_and_oco_policy_violation() {
+    // 1. Bracket: first exit fills completely at submission -> sibling is NOT submitted.
+    let mut v =
+        OrderBookVenue::try_new("X", 2, 0, RegistryConfig::for_orders(64, [7; 16])).expect("venue");
+    v.submit_limit("BID", Side::Buy, 100, 95, TimeInForce::Gtc, Timestamp(1))
+        .expect("bid");
+    let e = v
+        .submit_limit("E", Side::Buy, 10, 100, TimeInForce::Gtc, Timestamp(2))
+        .expect("entry");
+    let tp = child_limit("TP", "X", Side::Sell, 10, 95);
+    let sl = child_limit("SL", "X", Side::Sell, 10, 95);
+    let g = v
+        .register_bracket(
+            e.order_key,
+            tp,
+            sl,
+            TriggerPolicy::OnFullFill,
+            OcoCancelPolicy::OnFirstFill,
+        )
+        .expect("register bracket");
+    let h = v
+        .submit_limit("H", Side::Sell, 10, 100, TimeInForce::Ioc, Timestamp(3))
+        .expect("hit entry");
+
+    let grp = v.contingent().get_group(g).expect("group");
+    assert_eq!(grp.status, GroupStatus::Completed);
+    assert!(
+        !h.contingent_events
+            .iter()
+            .any(|ev| matches!(ev, ContingentEvent::DualFillAnomaly { .. })),
+        "must not emit DualFillAnomaly: {:?}",
+        h.contingent_events
+    );
+    assert!(
+        h.contingent_events
+            .iter()
+            .any(|ev| matches!(ev, ContingentEvent::GroupCompleted { group_id } if *group_id == g))
+    );
+    // Entry bought 10, TP sold 10, SL was never submitted.
+    assert_eq!(grp.legs[0].cum_executed.mantissa(), 10);
+    assert_eq!(grp.legs[1].cum_executed.mantissa(), 10);
+    assert_eq!(grp.legs[2].order_key, None);
+    assert_eq!(grp.legs[2].cum_executed.mantissa(), 0);
+
+    // 2. register_multileg with a leg that is already filled seeds it, completes, and purges cleanly.
+    let mut v2 =
+        OrderBookVenue::try_new("X", 0, 0, RegistryConfig::for_orders(64, [7; 16])).expect("v2");
+    let a = v2
+        .submit_limit("ML-A", Side::Sell, 10, 100, TimeInForce::Gtc, Timestamp(10))
+        .expect("ml a");
+    let b = v2
+        .submit_limit("ML-B", Side::Buy, 10, 90, TimeInForce::Gtc, Timestamp(10))
+        .expect("ml b");
+    v2.submit_limit("HIT-A", Side::Buy, 10, 100, TimeInForce::Ioc, Timestamp(11))
+        .expect("hit a");
+    let inst_x = InstrumentId::try_new(b"X").expect("inst");
+    let ml_id = v2
+        .register_multileg(&[
+            MultiLegLegSpec {
+                order_key: a.order_key,
+                instrument_id: inst_x,
+                side: Side::Sell,
+                ratio: 1,
+                target_qty: NonZeroQty::try_new(10, 0).expect("q"),
+            },
+            MultiLegLegSpec {
+                order_key: b.order_key,
+                instrument_id: inst_x,
+                side: Side::Buy,
+                ratio: 1,
+                target_qty: NonZeroQty::try_new(10, 0).expect("q"),
+            },
+        ])
+        .expect("register multileg");
+    v2.submit_limit("HIT-B", Side::Sell, 10, 90, TimeInForce::Ioc, Timestamp(12))
+        .expect("hit b");
+    assert_eq!(
+        v2.multileg().get(ml_id).expect("ml").status,
+        MultiLegStatus::Filled
+    );
+    v2.purge_terminal_multileg(ml_id).expect("purge multileg");
+    v2.purge_terminal_order(a.order_key, true, Timestamp(13))
+        .expect("purge A");
+    v2.purge_terminal_order(b.order_key, true, Timestamp(13))
+        .expect("purge B");
+
+    // 3. register_oco with both legs already partially filled under OnFirstFill fails and touches nothing.
+    let mut v3 =
+        OrderBookVenue::try_new("X", 0, 0, RegistryConfig::for_orders(64, [7; 16])).expect("v3");
+    let oa = v3
+        .submit_limit(
+            "OCO-A",
+            Side::Sell,
+            10,
+            100,
+            TimeInForce::Gtc,
+            Timestamp(20),
+        )
+        .expect("oco a");
+    let ob = v3
+        .submit_limit("OCO-B", Side::Buy, 10, 90, TimeInForce::Gtc, Timestamp(20))
+        .expect("oco b");
+    v3.submit_limit("HIT-OA", Side::Buy, 5, 100, TimeInForce::Ioc, Timestamp(21))
+        .expect("hit oa");
+    v3.submit_limit("HIT-OB", Side::Sell, 5, 90, TimeInForce::Ioc, Timestamp(22))
+        .expect("hit ob");
+    let oco_err = v3
+        .register_oco(oa.order_key, ob.order_key, OcoCancelPolicy::OnFirstFill)
+        .expect_err("register_oco on policy-violating legs must fail");
+    assert!(matches!(oco_err, BridgeError::Unsupported(_)));
+    assert_eq!(
+        v3.view(oa.order_key).expect("oa").ord_status,
+        OrdStatus::PartiallyFilled
+    );
+    assert_eq!(
+        v3.view(ob.order_key).expect("ob").ord_status,
+        OrdStatus::PartiallyFilled
+    );
+    assert_eq!(v3.book().best_ask(), Some(100));
+    assert_eq!(v3.book().best_bid(), Some(90));
+}
+
+#[test]
+fn issue_115_passive_limit_rejected_when_shared_ledger_pool_exhausted() {
+    let mut c = RegistryConfig::for_orders(64, [7; 16]);
+    c.max_ledger_entries = 8; // room for 4 trades (2 ledger entries per trade)
+    let mut v = OrderBookVenue::try_new("X", 0, 0, c).expect("venue");
+
+    let _rest = v
+        .submit_limit("REST", Side::Sell, 50, 120, TimeInForce::Gtc, Timestamp(1))
+        .expect("rest");
+    let _mk = v
+        .submit_limit("MK", Side::Sell, 100, 100, TimeInForce::Gtc, Timestamp(1))
+        .expect("mk");
+    for i in 0..4u64 {
+        v.submit_market(&format!("T{i}"), Side::Buy, 1, Timestamp(2 + i))
+            .expect("trade");
+    }
+
+    // Shared ledger pool is now exhausted (8/8 used). A new passive limit order must fail
+    // atomically with LedgerCapacityExceeded instead of returning Ok and canceling itself.
+    let err = v
+        .submit_limit(
+            "PASSIVE",
+            Side::Buy,
+            10,
+            50,
+            TimeInForce::Gtc,
+            Timestamp(20),
+        )
+        .expect_err("passive order with exhausted ledger pool must fail");
+    assert!(matches!(
+        err,
+        BridgeError::Ordstate(OrdstateError::Storage(
+            StorageError::LedgerCapacityExceeded {
+                resource: "ledger_entries"
+            }
+        ))
+    ));
+    assert_eq!(v.book().best_bid(), None);
+}

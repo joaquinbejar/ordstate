@@ -720,6 +720,21 @@ impl OrderBookVenue {
     ) -> Result<GroupId, BridgeError> {
         let view_a = self.registry.get_order(leg_a)?;
         let view_b = self.registry.get_order(leg_b)?;
+        let a_has_fill =
+            view_a.cum_executed.mantissa() > 0 || view_a.ord_status == OrdStatus::Filled;
+        let b_has_fill =
+            view_b.cum_executed.mantissa() > 0 || view_b.ord_status == OrdStatus::Filled;
+        let violates_policy = match policy {
+            OcoCancelPolicy::OnFirstFill => a_has_fill && b_has_fill,
+            OcoCancelPolicy::OnFullFill => {
+                view_a.ord_status == OrdStatus::Filled && view_b.ord_status == OrdStatus::Filled
+            }
+        };
+        if violates_policy {
+            return Err(BridgeError::Unsupported(
+                "both OCO legs already violate the OCO cancel policy",
+            ));
+        }
         let gid = self.contingent.register_oco(leg_a, leg_b, policy)?;
         let mut initial = Vec::new();
         if view_a.cum_executed.mantissa() > 0 || is_terminal(view_a.ord_status) {
@@ -828,13 +843,31 @@ impl OrderBookVenue {
 
     /// Registers `N >= 2` active orders as a native multi-leg strategy with per-leg fill tracking.
     ///
+    /// If any leg has already recorded fills or reached a terminal state, the bridge immediately
+    /// seeds the tracker from the leg's current view so the strategy reflects prior executions
+    /// and can reach a terminal purgeable state.
+    ///
     /// # Errors
-    /// Returns [`BridgeError::MultiLeg`] if registration violates multi-leg invariants.
+    /// Returns [`BridgeError::Ordstate`] if any leg key is unknown, or [`BridgeError::MultiLeg`]
+    /// if registration violates multi-leg invariants.
     pub fn register_multileg(
         &mut self,
         specs: &[MultiLegLegSpec],
     ) -> Result<MultiLegId, BridgeError> {
-        Ok(self.multileg.register_multileg(specs)?)
+        let mut initial = Vec::new();
+        for spec in specs {
+            let view = self.registry.get_order(spec.order_key)?;
+            if view.cum_executed.mantissa() > 0 || is_terminal(view.ord_status) {
+                initial.push(spec.order_key);
+            }
+        }
+        let id = self.multileg.register_multileg(specs)?;
+        if !initial.is_empty() {
+            let (c_ev, m_ev) = self.cascade_updates(initial, self.last_ts)?;
+            self.pending_contingent_events.extend(c_ev);
+            self.pending_multileg_events.extend(m_ev);
+        }
+        Ok(id)
     }
 
     /// Purges a terminal contingent group from the embedded [`ContingentOrchestrator`].
@@ -934,7 +967,18 @@ impl OrderBookVenue {
         };
         let ob_id = self.alloc_book_id(key, cl_ord_id);
 
-        // Preflight ledger capacity BEFORE matching on the book.
+        // Preflight ledger capacity BEFORE matching or resting on the book (#115).
+        if !self.allow_venue_ledger_eviction
+            && tif != TimeInForce::Ioc
+            && self.total_ledger_used >= self.max_ledger_entries
+        {
+            self.reject_staged_order(key, OrdRejReason::Other, ts)?;
+            return Err(BridgeError::Ordstate(OrdstateError::Storage(
+                StorageError::LedgerCapacityExceeded {
+                    resource: "ledger_entries",
+                },
+            )));
+        }
         if let Err(err) =
             self.preflight_match_capacity(key, side, Some(price), qty, tif == TimeInForce::Fok)
         {
@@ -947,44 +991,51 @@ impl OrderBookVenue {
 
         // IOC limit orders match immediately without resting and must preserve partial fills
         // rather than discarding them on `InsufficientLiquidity`.
-        let maybe_match: Option<ObMatchResult> = if tif == TimeInForce::Ioc {
-            match self
-                .book
-                .match_limit_order(ob_id, qty, to_ob_side(side), price)
-            {
-                Ok(mr) => Some(mr),
-                Err(OrderBookError::InsufficientLiquidity { .. }) => None,
-                Err(err) => {
-                    self.reject_staged_order(key, OrdRejReason::Other, ts)?;
-                    return Err(BridgeError::OrderBook(err));
+        let (resting_vis_hid, maybe_match): (Option<(u64, u64)>, Option<ObMatchResult>) =
+            if tif == TimeInForce::Ioc {
+                match self
+                    .book
+                    .match_limit_order(ob_id, qty, to_ob_side(side), price)
+                {
+                    Ok(mr) => (None, Some(mr)),
+                    Err(OrderBookError::InsufficientLiquidity { .. }) => (None, None),
+                    Err(err) => {
+                        self.reject_staged_order(key, OrdRejReason::Other, ts)?;
+                        return Err(BridgeError::OrderBook(err));
+                    }
                 }
-            }
-        } else {
-            // Submit to OrderBook BEFORE EngineAcceptNew so FOK / book rejections resolve cleanly
-            // to terminal Rejected without leaving a live New order or active book mapping.
-            let book_outcome = if let Some(visible) = display_qty {
-                let hidden = qty - visible;
-                let order = make_iceberg_order(ob_id, price, visible, hidden, side, ts, ob_tif);
-                self.book.add_order_with_result(order)
             } else {
-                self.book.add_limit_order_with_result(
-                    ob_id,
-                    price,
-                    qty,
-                    to_ob_side(side),
-                    ob_tif,
-                    None,
-                )
-            };
+                // Submit to OrderBook BEFORE EngineAcceptNew so FOK / book rejections resolve cleanly
+                // to terminal Rejected without leaving a live New order or active book mapping.
+                let book_outcome = if let Some(visible) = display_qty {
+                    let hidden = qty - visible;
+                    let order = make_iceberg_order(ob_id, price, visible, hidden, side, ts, ob_tif);
+                    self.book.add_order_with_result(order)
+                } else {
+                    self.book.add_limit_order_with_result(
+                        ob_id,
+                        price,
+                        qty,
+                        to_ob_side(side),
+                        ob_tif,
+                        None,
+                    )
+                };
 
-            match book_outcome {
-                Ok((_resting, maybe_trade)) => maybe_trade.map(|tr| tr.match_result),
-                Err(err) => {
-                    self.reject_staged_order(key, OrdRejReason::Other, ts)?;
-                    return Err(BridgeError::OrderBook(err));
+                match book_outcome {
+                    Ok((resting, maybe_trade)) => (
+                        Some((
+                            resting.visible_quantity().as_u64(),
+                            resting.hidden_quantity().as_u64(),
+                        )),
+                        maybe_trade.map(|tr| tr.match_result),
+                    ),
+                    Err(err) => {
+                        self.reject_staged_order(key, OrdRejReason::Other, ts)?;
+                        return Err(BridgeError::OrderBook(err));
+                    }
                 }
-            }
-        };
+            };
 
         let accept_exec = self.next_exec_id()?;
         let vo_id = self.venue_order_id_for(ob_id)?;
@@ -1027,7 +1078,17 @@ impl OrderBookVenue {
             if !self.allow_venue_ledger_eviction && view.ledger_remaining_share == 0 {
                 self.cancel_order_unsolicited(key, ts)?;
             } else {
-                self.sync_new_resting_order(ob_id, key, side, price, display_qty.unwrap_or(0));
+                if let Some((vis, hid)) = resting_vis_hid {
+                    self.sync_new_resting_order(
+                        ob_id,
+                        key,
+                        side,
+                        price,
+                        vis,
+                        hid,
+                        display_qty.unwrap_or(0),
+                    );
+                }
                 if let Some(exp) = expire_at {
                     self.track_expiry(key, exp);
                 }
@@ -1399,15 +1460,20 @@ impl OrderBookVenue {
                     OrdType::StopLimit => stop.limit_px,
                     _ => continue,
                 };
-                if self
-                    .preflight_match_capacity(
-                        stop.key,
-                        stop.side,
-                        limit_px_opt,
-                        stop.qty,
-                        stop.tif == TimeInForce::Fok,
-                    )
-                    .is_err()
+                let pool_exhausted_for_resting = !self.allow_venue_ledger_eviction
+                    && stop.ord_type == OrdType::StopLimit
+                    && stop.tif != TimeInForce::Ioc
+                    && self.total_ledger_used >= self.max_ledger_entries;
+                if pool_exhausted_for_resting
+                    || self
+                        .preflight_match_capacity(
+                            stop.key,
+                            stop.side,
+                            limit_px_opt,
+                            stop.qty,
+                            stop.tif == TimeInForce::Fok,
+                        )
+                        .is_err()
                 {
                     if deferred_keys.insert(stop.key)
                         && let Some((group_id, role)) = self.contingent.group_for_order(stop.key)
@@ -1519,7 +1585,9 @@ impl OrderBookVenue {
                 };
 
                 match book_outcome {
-                    Ok((_resting, maybe_trade)) => {
+                    Ok((resting, maybe_trade)) => {
+                        let resting_vis = resting.visible_quantity().as_u64();
+                        let resting_hid = resting.hidden_quantity().as_u64();
                         let trade_prices = if let Some(tr) = maybe_trade {
                             self.apply_match_result(stop.key, &tr.match_result, ts, touched_keys)?
                         } else {
@@ -1536,6 +1604,8 @@ impl OrderBookVenue {
                                     stop.key,
                                     stop.side,
                                     price,
+                                    resting_vis,
+                                    resting_hid,
                                     stop.display_qty.unwrap_or(0),
                                 );
                                 if let Some(exp) = stop.expire_at {
@@ -1971,6 +2041,8 @@ impl OrderBookVenue {
         key: OrderKey,
         req_cl_ord_id: ClOrdId,
         new_qty: NonZeroQty,
+        new_display_qty: FieldUpdate<NonZeroQty>,
+        new_min_qty: FieldUpdate<NonZeroQty>,
         ts: Timestamp,
     ) -> Result<(), BridgeError> {
         let view = self.registry.get_order(key)?;
@@ -1984,6 +2056,16 @@ impl OrderBookVenue {
         let actual_req_cl = self.next_internal_cl_ord_id("rpl")?;
 
         let new_qty_val = Qty::try_new(new_qty.mantissa(), new_qty.scale())?;
+        let new_display_val = match new_display_qty {
+            FieldUpdate::Keep => FieldUpdate::Keep,
+            FieldUpdate::Clear => FieldUpdate::Clear,
+            FieldUpdate::Set(nz) => FieldUpdate::Set(Qty::try_new(nz.mantissa(), nz.scale())?),
+        };
+        let new_min_val = match new_min_qty {
+            FieldUpdate::Keep => FieldUpdate::Keep,
+            FieldUpdate::Clear => FieldUpdate::Clear,
+            FieldUpdate::Set(nz) => FieldUpdate::Set(Qty::try_new(nz.mantissa(), nz.scale())?),
+        };
         let new_leaves_i64 = new_qty
             .mantissa()
             .checked_sub(view.cum_executed.mantissa())
@@ -1993,6 +2075,14 @@ impl OrderBookVenue {
         }
         let new_leaves = u64::try_from(new_leaves_i64)
             .map_err(|_| BridgeError::Conversion("negative resize leaves qty"))?;
+
+        let effective_display: Option<u64> = match new_display_qty {
+            FieldUpdate::Keep => view
+                .display_qty
+                .and_then(|d| u64::try_from(d.mantissa()).ok()),
+            FieldUpdate::Clear => None,
+            FieldUpdate::Set(nz) => Some(u64::try_from(nz.mantissa()).unwrap_or(new_leaves)),
+        };
 
         let mut buf = [None; MAX_OUTPUTS_PER_CALL];
         let rep_id = self.next_exec_id()?;
@@ -2005,8 +2095,8 @@ impl OrderBookVenue {
                 new_limit_px: FieldUpdate::Keep,
                 new_stop_px: FieldUpdate::Keep,
                 new_expire_at: FieldUpdate::Keep,
-                new_display_qty: FieldUpdate::Keep,
-                new_min_qty: FieldUpdate::Keep,
+                new_display_qty: new_display_val,
+                new_min_qty: new_min_val,
                 new_price_spec: FieldUpdate::Keep,
                 ts,
             },
@@ -2023,14 +2113,14 @@ impl OrderBookVenue {
 
         if let Some(stop) = self.stop_orders.get_mut(&key) {
             stop.qty = new_leaves;
+            stop.display_qty = effective_display;
         } else {
             let ob_id = *self
                 .key_to_book
                 .get(&key)
                 .ok_or(BridgeError::UnknownOrder(key))?;
             self.clock.set_ts(ts);
-            let book_res = if let Some(disp) = view.display_qty {
-                let disp_u64 = u64::try_from(disp.mantissa()).unwrap_or(new_leaves);
+            let book_res = if let Some(disp_u64) = effective_display {
                 let price = view
                     .limit_px
                     .and_then(|p| u128::try_from(p.mantissa()).ok())
@@ -2079,8 +2169,7 @@ impl OrderBookVenue {
                 return Err(BridgeError::OrderBook(err));
             }
             // Synchronize our bridge FIFO with the resized resting order.
-            if let Some(disp) = view.display_qty {
-                let disp_u64 = u64::try_from(disp.mantissa()).unwrap_or(new_leaves);
+            if let Some(disp_u64) = effective_display {
                 if let Some(price) = view
                     .limit_px
                     .and_then(|p| u128::try_from(p.mantissa()).ok())
@@ -2153,17 +2242,15 @@ impl OrderBookVenue {
         let mut trade_prices = Vec::with_capacity(trades.len());
         let mut first_err: Option<BridgeError> = None;
         let mut exhausted_makers: Vec<OrderKey> = Vec::new();
-        let mut touched_maker_ob_ids: Vec<ObId> = Vec::with_capacity(trades.len());
 
         for tx in trades {
             let px_u128 = tx.price().as_u128();
             trade_prices.push(px_u128);
             let maker_ob_id = tx.maker_order_id();
             let fill_qty_u64 = tx.quantity().as_u64();
-            // Advance bridge FIFO per trade so repeated iceberg replenishments in one sweep
-            // preserve last-replenishment priority (#101), then reconcile against the book below.
+            // Advance bridge FIFO per trade in O(log N) so repeated iceberg replenishments
+            // in one sweep preserve last-replenishment priority without O(N) book scans (#101, #113).
             self.apply_trade_to_resting_maker(maker_ob_id, fill_qty_u64);
-            touched_maker_ob_ids.push(maker_ob_id);
 
             let fill_qty_i64 = match i64::try_from(fill_qty_u64) {
                 Ok(v) => v,
@@ -2269,12 +2356,6 @@ impl OrderBookVenue {
             }
         }
 
-        // Reconcile final resting quantities against the book without disturbing
-        // the per-trade last-replenishment FIFO ordering established above (#101).
-        for maker_ob_id in touched_maker_ob_ids {
-            self.sync_resting_maker_from_book(maker_ob_id);
-        }
-
         // Unsolicited-cancel any resting maker whose execution-ledger share hit 0 so it
         // cannot freeze its price level for subsequent orders (#76).
         for maker_key in exhausted_makers {
@@ -2322,7 +2403,10 @@ impl OrderBookVenue {
             let step = self.contingent.on_order_update(key, &view, ts)?;
             all_c_events.extend(step.events);
 
-            for action in step.actions {
+            let mut pending_actions: VecDeque<ContingentAction> =
+                step.actions.into_iter().collect();
+
+            while let Some(action) = pending_actions.pop_front() {
                 match action {
                     ContingentAction::SubmitOrder {
                         group_id,
@@ -2330,14 +2414,13 @@ impl OrderBookVenue {
                         spec,
                         ts: action_ts,
                     } => {
-                        // Submit children only while the group is `Active` (not CancelingGroup
-                        // or terminal), preventing orphaned siblings after an earlier child
-                        // failure (#74).
-                        if self
-                            .contingent
-                            .get_group(group_id)
-                            .is_none_or(|g| g.status != GroupStatus::Active)
-                        {
+                        // Submit children only while the group is `Active` and the target leg is
+                        // not already terminal/disarmed, preventing orphaned or dual-filled
+                        // siblings when an earlier exit already filled synchronously (#74, #114).
+                        if self.contingent.get_group(group_id).is_none_or(|g| {
+                            g.status != GroupStatus::Active
+                                || g.legs.iter().any(|l| l.role == role && l.is_terminal())
+                        }) {
                             continue;
                         }
                         let submit_res = self.submit_contingent_child(&spec, action_ts);
@@ -2350,7 +2433,23 @@ impl OrderBookVenue {
                                 )?;
                                 all_c_events.extend(child_outcome.contingent_events);
                                 all_m_events.extend(child_outcome.multileg_events);
-                                queue.push_back(child_outcome.order_key);
+                                let child_view =
+                                    self.registry.get_order(child_outcome.order_key)?;
+                                if child_view.cum_executed.mantissa() > 0
+                                    || is_terminal(child_view.ord_status)
+                                {
+                                    // Immediately evaluate synchronous fills/closures on the new
+                                    // child before submitting any remaining sibling exit (#114).
+                                    let child_step = self.contingent.on_order_update(
+                                        child_outcome.order_key,
+                                        &child_view,
+                                        action_ts,
+                                    )?;
+                                    all_c_events.extend(child_step.events);
+                                    pending_actions.extend(child_step.actions);
+                                } else {
+                                    queue.push_back(child_outcome.order_key);
+                                }
                             }
                             Err(_) => {
                                 // Isolate child submission failure: cancel the group (and any
@@ -2393,14 +2492,30 @@ impl OrderBookVenue {
                         order_key,
                         req_cl_ord_id,
                         new_qty,
+                        new_display_qty,
+                        new_min_qty,
                         ts: action_ts,
                         ..
                     } => {
-                        if self
-                            .resize_order_inner(order_key, req_cl_ord_id, new_qty, action_ts)
-                            .is_ok()
-                        {
-                            queue.push_back(order_key);
+                        match self.resize_order_inner(
+                            order_key,
+                            req_cl_ord_id,
+                            new_qty,
+                            new_display_qty,
+                            new_min_qty,
+                            action_ts,
+                        ) {
+                            Ok(()) => {
+                                queue.push_back(order_key);
+                            }
+                            Err(_) => {
+                                // Route synchronous bridge resize failure through the same
+                                // bounded recovery/notification path (#107).
+                                let rej_step =
+                                    self.contingent.on_resize_rejected(order_key, action_ts)?;
+                                all_c_events.extend(rej_step.events);
+                                pending_actions.extend(rej_step.actions);
+                            }
                         }
                     }
                     _ => {
@@ -2543,59 +2658,26 @@ impl OrderBookVenue {
         }
     }
 
-    fn sync_resting_maker_from_book(&mut self, ob_id: ObId) {
-        let Some((side, price, seq)) = self.resting_index.get(&ob_id).copied() else {
-            return;
-        };
-        let Some(ob_order) = self.book.get_order(ob_id) else {
-            self.remove_resting_maker(ob_id);
-            return;
-        };
-        let new_vis = ob_order.visible_quantity().as_u64();
-        let new_hid = ob_order.hidden_quantity().as_u64();
-        let levels = match side {
-            Side::Buy => &mut self.bid_levels,
-            Side::Sell => &mut self.ask_levels,
-        };
-        let Some(old) = levels.get(&price).and_then(|l| l.get(&seq)).copied() else {
-            return;
-        };
-        if new_hid < old.hidden {
-            // Replenished from hidden reserve -> demoted to the back of the price level FIFO.
-            self.insert_resting_maker(
-                ob_id,
-                side,
-                price,
-                RestingMaker {
-                    key: old.key,
-                    visible: new_vis,
-                    hidden: new_hid,
-                    replenish_amount: old.replenish_amount,
-                },
-            );
-        } else if let Some(entry) = levels.get_mut(&price).and_then(|l| l.get_mut(&seq)) {
-            entry.visible = new_vis;
-            entry.hidden = new_hid;
-        }
-    }
-
+    #[allow(clippy::too_many_arguments)]
     fn sync_new_resting_order(
         &mut self,
         ob_id: ObId,
         key: OrderKey,
         side: Side,
         price: u128,
+        visible: u64,
+        hidden: u64,
         replenish_amount: u64,
     ) {
-        if let Some(ob_order) = self.book.get_order(ob_id) {
+        if visible > 0 || hidden > 0 {
             self.insert_resting_maker(
                 ob_id,
                 side,
                 price,
                 RestingMaker {
                     key,
-                    visible: ob_order.visible_quantity().as_u64(),
-                    hidden: ob_order.hidden_quantity().as_u64(),
+                    visible,
+                    hidden,
                     replenish_amount,
                 },
             );
