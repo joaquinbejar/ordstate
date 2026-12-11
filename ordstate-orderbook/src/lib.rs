@@ -146,6 +146,9 @@ pub struct OrderBookVenue {
     book: OrderBook<()>,
     registry: VenueRegistry,
     max_ledger_entries: u32,
+    max_execs_per_order: u32,
+    max_seen_reports: u32,
+    allow_venue_ledger_eviction: bool,
     ledger_used_by_order: HashMap<OrderKey, u32>,
     total_ledger_used: u32,
     contingent: ContingentOrchestrator,
@@ -216,6 +219,9 @@ impl OrderBookVenue {
     ) -> Result<Self, BridgeError> {
         let instrument_id = InstrumentId::try_new(symbol.as_bytes())?;
         let max_ledger_entries = config.max_ledger_entries;
+        let max_execs_per_order = config.max_execs_per_order;
+        let max_seen_reports = config.max_seen_reports;
+        let allow_venue_ledger_eviction = config.allow_venue_ledger_eviction;
         let registry = VenueRegistry::try_new(config)?;
         let clock = Arc::new(BridgeClock::new());
         let book = OrderBook::with_clock(symbol, clock.clone());
@@ -228,6 +234,9 @@ impl OrderBookVenue {
             book,
             registry,
             max_ledger_entries,
+            max_execs_per_order,
+            max_seen_reports,
+            allow_venue_ledger_eviction,
             ledger_used_by_order: HashMap::new(),
             total_ledger_used: 0,
             contingent,
@@ -1548,6 +1557,48 @@ impl OrderBookVenue {
             return Ok(());
         }
 
+        if self.allow_venue_ledger_eviction {
+            if self.max_execs_per_order == 0 {
+                return Err(BridgeError::Ordstate(OrdstateError::Storage(
+                    StorageError::LedgerCapacityExceeded {
+                        resource: "ledger_entries",
+                    },
+                )));
+            }
+            // Under eviction, an order with >= 1 existing ledger entry can self-evict its own
+            // oldest entry; only orders without any ledger entry yet require a free global slot.
+            let mut first_slots_needed: u32 = 1; // taker is newly staged with 0 fills
+            for maker_key in maker_fills.keys() {
+                if self
+                    .ledger_used_by_order
+                    .get(maker_key)
+                    .copied()
+                    .unwrap_or(0)
+                    == 0
+                {
+                    first_slots_needed = first_slots_needed.saturating_add(1);
+                }
+            }
+            let free_ledger_pool = self
+                .max_ledger_entries
+                .saturating_sub(self.total_ledger_used);
+            if free_ledger_pool < first_slots_needed {
+                return Err(BridgeError::Ordstate(OrdstateError::Storage(
+                    StorageError::LedgerCapacityExceeded {
+                        resource: "ledger_entries",
+                    },
+                )));
+            }
+            if self.max_seen_reports < self.total_ledger_used.saturating_add(first_slots_needed) {
+                return Err(BridgeError::Ordstate(OrdstateError::Storage(
+                    StorageError::LedgerCapacityExceeded {
+                        resource: "seen_reports",
+                    },
+                )));
+            }
+            return Ok(());
+        }
+
         let taker_view = self.registry.get_order(taker_key)?;
         if taker_view.ledger_remaining_share < taker_fills {
             return Err(BridgeError::Ordstate(OrdstateError::Storage(
@@ -2119,6 +2170,13 @@ impl OrderBookVenue {
 
     fn record_ledger_fill(&mut self, key: OrderKey) {
         let count = self.ledger_used_by_order.entry(key).or_insert(0);
+        if self.allow_venue_ledger_eviction
+            && (*count >= self.max_execs_per_order
+                || self.total_ledger_used >= self.max_ledger_entries)
+        {
+            // VenueRegistry self-evicted an older entry of this order; net slot count unchanged.
+            return;
+        }
         *count = count.saturating_add(1);
         self.total_ledger_used = self.total_ledger_used.saturating_add(1);
     }

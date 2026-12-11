@@ -1433,3 +1433,67 @@ fn issue_61_multileg_validates_id_prefix_at_construction() {
         .expect("cancel fits 64 bytes");
     assert_eq!(acts.len(), 2);
 }
+
+#[test]
+fn multileg_rejects_above_max_legs_and_maps_last_leg_without_wrapping() {
+    use ordstate_contingent::MAX_MULTILEG_LEGS;
+
+    let mut tracker = MultiLegTracker::new();
+    let sym = inst("LEG");
+    let qty1 = nz_qty(1);
+
+    // 1. Registering 65,537 legs (above MAX_MULTILEG_LEGS = 65,535) must fail cleanly
+    //    without mutating the tracker.
+    let too_many: Vec<MultiLegLegSpec> = (0..65_537u32)
+        .map(|i| MultiLegLegSpec {
+            order_key: OrderKey::try_new(i, 1).expect("valid key"),
+            instrument_id: sym,
+            side: Side::Buy,
+            ratio: 1,
+            target_qty: qty1,
+        })
+        .collect();
+    assert_eq!(
+        tracker.register_multileg(&too_many),
+        Err(MultiLegError::TooManyLegs {
+            count: 65_537,
+            max: MAX_MULTILEG_LEGS,
+        })
+    );
+    assert_eq!(tracker.active_count(), 0);
+
+    // 2. Registering exactly MAX_MULTILEG_LEGS (65,535) succeeds and updating the last leg
+    //    updates ONLY leg 65,534 (never wraps onto leg 0).
+    let exact_max: Vec<MultiLegLegSpec> = (0..MAX_MULTILEG_LEGS as u32)
+        .map(|i| MultiLegLegSpec {
+            order_key: OrderKey::try_new(i, 1).expect("valid key"),
+            instrument_id: sym,
+            side: Side::Buy,
+            ratio: 1,
+            target_qty: qty1,
+        })
+        .collect();
+    let ml_id = tracker
+        .register_multileg(&exact_max)
+        .expect("max legs succeeds");
+    assert_eq!(tracker.active_count(), 1);
+
+    let last_key = exact_max[MAX_MULTILEG_LEGS - 1].order_key;
+    let mut reg = ClientRegistry::try_new(RegistryConfig::for_orders(4, [0xE2; 16])).expect("reg");
+    let sample_k = submit_and_ack(&mut reg, "ML-MAX", "LEG", Side::Buy, 1, 100, "VMAX", 1);
+    fill(&mut reg, sample_k, "EMAX", 1, 100, 2);
+    let filled_view = reg.get_order(sample_k).expect("view");
+
+    let evs = tracker
+        .on_order_update(last_key, &filled_view)
+        .expect("update last leg");
+    assert!(evs.iter().any(|e| matches!(
+        e,
+        MultiLegEvent::LegFillProgress { leg_id, order_key, cum_qty_raw: 1, .. }
+        if *leg_id == LegId((MAX_MULTILEG_LEGS - 1) as u16) && *order_key == last_key
+    )));
+
+    let ml = tracker.get(ml_id).expect("ml");
+    assert_eq!(ml.legs[0].cum_qty_raw, 0);
+    assert_eq!(ml.legs[MAX_MULTILEG_LEGS - 1].cum_qty_raw, 1);
+}
