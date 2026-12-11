@@ -1065,3 +1065,124 @@ def test_issue_86_empty_ids_price_spec_validation_reopen_and_hash_pickle():
     assert pickle.loads(pickle.dumps(Q("50.5"))) == Q("50.5")
     res_copy = copy.deepcopy(r_peg_px)
     assert res_copy["outputs"][0]["qty"] == Q("1")
+
+
+def test_issue_102_obs_boundary_snapshots_and_client_facts():
+    from ordstate import ObsBoundary
+
+    b1 = ObsBoundary(1, 100)
+    assert b1.epoch == 1
+    assert b1.seq == 100
+    assert b1 == ObsBoundary(1, 100)
+    assert hash(b1) == hash(ObsBoundary(1, 100))
+    assert b1 != ObsBoundary(1, 101)
+
+    cli = ClientRegistry(RegistryConfig(max_orders=16))
+    r = cli.send_new(
+        cl_ord_id="PY-OBS-1",
+        instrument_id="AAPL",
+        side="buy",
+        ord_type="limit",
+        tif="day",
+        qty=Qty.from_str("100"),
+        limit_px=Price.from_str("100.00"),
+        expire_at=10_000,
+        ts=100,
+    )
+    k = r["outputs"][0]["order_key"]
+
+    # Bounded ack via ObsBoundary instance
+    ack = cli.on_ack_new(
+        k, ts=110, cl_ord_id="PY-OBS-1", venue_order_id="V-PY-1", obs_boundary=ObsBoundary(1, 10)
+    )
+    assert ack["outcome"]["kind"] == "applied"
+
+    # Authoritative bounded snapshot at (1, 100) establishes cutover & watermark
+    snap1 = OrderSnapshot(
+        side="buy",
+        ord_type="limit",
+        tif="day",
+        order_qty=Qty.from_str("100"),
+        cum_qty=Qty.from_str("10"),
+        limit_px=Price.from_str("100.00"),
+        expire_at=10_000,
+        obs_boundary=ObsBoundary(1, 100),
+    )
+    assert snap1.obs_boundary == ObsBoundary(1, 100)
+    res1 = cli.on_order_snapshot(k, snap1, ts=120, authoritative=True, cutover_proven=True)
+    assert res1["outcome"]["kind"] == "applied"
+
+    # Newer bounded snapshot at (1, 101) with cutover_proven=False applies (also accepts tuple)
+    snap2 = OrderSnapshot(
+        side="buy",
+        ord_type="limit",
+        tif="day",
+        order_qty=Qty.from_str("100"),
+        cum_qty=Qty.from_str("25"),
+        limit_px=Price.from_str("100.00"),
+        expire_at=10_000,
+        obs_boundary=(1, 101),
+    )
+    assert snap2.obs_boundary == ObsBoundary(1, 101)
+    res2 = cli.on_order_snapshot(k, snap2, ts=130, authoritative=True, cutover_proven=False)
+    assert res2["outcome"]["kind"] == "applied"
+
+    # Stale bounded snapshot at (1, 99) is ignored
+    stale = OrderSnapshot(
+        side="buy",
+        ord_type="limit",
+        tif="day",
+        order_qty=Qty.from_str("100"),
+        cum_qty=Qty.from_str("5"),
+        limit_px=Price.from_str("100.00"),
+        expire_at=10_000,
+        obs_boundary=ObsBoundary(1, 99),
+    )
+    res_stale = cli.on_order_snapshot(k, stale, ts=140, authoritative=True, cutover_proven=False)
+    assert res_stale["outcome"]["kind"] == "ignored"
+
+    # Exported snapshot exposes obs_boundary (1, 101)
+    exported = cli.export_order(k)
+    assert exported.obs_boundary == ObsBoundary(1, 101)
+    assert exported.cum_qty == Qty.from_str("25")
+
+    # Pre-cutover execution at (1, 95) is ignored; post-cutover execution at (1, 102) applies
+    ex_stale = cli.on_execution(
+        k,
+        exec_id="PY-EX-STALE",
+        last_qty=Qty.from_str("5"),
+        last_px=Price.from_str("100.00"),
+        ts=145,
+        obs_boundary=ObsBoundary(1, 95),
+    )
+    assert ex_stale["outcome"]["kind"] == "ignored"
+
+    ex_new = cli.on_execution(
+        k,
+        exec_id="PY-EX-NEW",
+        last_qty=Qty.from_str("10"),
+        last_px=Price.from_str("100.00"),
+        ts=150,
+        obs_boundary=(1, 102),
+    )
+    assert ex_new["outcome"]["kind"] == "applied"
+    assert cli.get_order(k).cum_accounted == Qty.from_str("35")
+
+    # Bounded cancel at (1, 103) closes order
+    cxl = cli.on_canceled(
+        k, ts=160, cl_ord_id="PY-OBS-1", venue_order_id="V-PY-1", obs_boundary=ObsBoundary(1, 103)
+    )
+    assert cxl["outcome"]["kind"] == "applied"
+    assert cli.get_order(k).ord_status == "canceled"
+
+    # Invalid obs_boundary type raises ValueError
+    with pytest.raises(ValueError):
+        OrderSnapshot(
+            side="buy",
+            ord_type="limit",
+            tif="day",
+            order_qty=Qty.from_str("10"),
+            cum_qty=Qty.from_str("0"),
+            limit_px=Price.from_str("100.00"),
+            obs_boundary="bad",  # type: ignore[arg-type]
+        )
