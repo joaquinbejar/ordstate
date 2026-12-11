@@ -13,5 +13,5 @@ categories.workspace = true
 description = "Deterministic OCO, OTO, Bracket (OTOCO), and native Multi-Leg orchestration layered above ordstate-core"
 
 [dependencies]
-ordstate-core = { path = "../ordstate-core", version = "1.2.1" }
+ordstate-core = { path = "../ordstate-core", version = "1.3.0" }
 thiserror.workspace = true
