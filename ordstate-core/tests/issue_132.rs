@@ -666,7 +666,8 @@ fn issue_132_item3_finer_scale_cum_qty_widens_instead_of_zero() {
     assert_eq!(r_eq.outcome, Outcome::Applied);
     assert_eq!(r_eq.outputs_written, 0);
 
-    // Closing snapshot with cum_qty = 40.0 written as Qty(400, 1).
+    // Closing snapshot with cum_qty = 40.0 written as Qty(400, 1):
+    // exactly representable at scale 0, so it applies without widening acct_qty_scale.
     let mut snap_close = reg.export_order(k1).expect("export k1");
     snap_close.closure = ClosureState::Canceled;
     snap_close.cum_qty = qty(400, 1);
@@ -696,7 +697,7 @@ fn issue_132_item3_finer_scale_cum_qty_widens_instead_of_zero() {
     assert_eq!(emitted.len(), 3, "got {emitted:?}");
     assert!(emitted.iter().any(|o| matches!(
         o,
-        ClientOutput::Gap { missing_qty, .. } if *missing_qty == qty(300, 1)
+        ClientOutput::Gap { missing_qty, .. } if *missing_qty == qty(30, 0)
     )));
     assert!(emitted.iter().any(|o| matches!(
         o,
@@ -704,8 +705,9 @@ fn issue_132_item3_finer_scale_cum_qty_widens_instead_of_zero() {
             cum_qty,
             order_qty,
             ..
-        } if *cum_qty == qty(400, 1) && *order_qty == qty(1000, 1)
+        } if *cum_qty == qty(40, 0) && *order_qty == qty(100, 0)
     )));
+    assert_eq!(reg.get_order(k1).expect("v1").acct_qty_scale, 0);
 
     // No fills, Canceled snapshot with cum_qty = 40.5 (Qty(405, 1)).
     let k2 = submit_and_ack(
@@ -765,7 +767,8 @@ fn issue_132_item3_unwidenable_cum_qty_emits_numeric_overflow() {
     let mut reg = ClientRegistry::try_new(cfg).expect("reg");
     let mut out = [None; MAX_OUTPUTS_PER_CALL];
 
-    // Large fill at scale 0 so widening by 12 decimal places overflows i64.
+    // Non-regressed finer-scale cum_qty that genuinely requires widening (scale 9)
+    // where widening order_qty (10_000_000_000 * 10^9) overflows i64.
     let key = submit_and_ack(
         &mut reg,
         "OVF-1",
@@ -779,15 +782,15 @@ fn issue_132_item3_unwidenable_cum_qty_emits_numeric_overflow() {
         "OVF-1",
         "VO-1",
         "EO-1",
-        nz_qty(1_000_000_000, 0),
+        nz_qty(10_000_000, 0),
         px(100, 2),
-        Some(qty(1_000_000_000, 0)),
+        Some(qty(10_000_000, 0)),
         3,
     );
 
     let mut snap = reg.export_order(key).expect("export");
     snap.closure = ClosureState::Canceled;
-    snap.cum_qty = qty(1, 12);
+    snap.cum_qty = qty(10_000_000_000_000_001, 9);
 
     let res = reg
         .apply(

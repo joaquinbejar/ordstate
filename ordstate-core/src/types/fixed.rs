@@ -436,6 +436,52 @@ impl Qty {
     pub fn widen_to(self, target_scale: u8) -> Result<RawQty, MathError> {
         self.rescale_to_command_scale(target_scale)
     }
+
+    /// Minimal decimal scale (`0..=self.scale`) required to represent this quantity losslessly.
+    ///
+    /// Trailing base-10 zeros are stripped; zero has minimal scale `0`.
+    #[inline]
+    #[must_use]
+    pub const fn minimal_scale(self) -> u8 {
+        if self.mantissa == 0 {
+            return 0;
+        }
+        let mut m = self.mantissa;
+        let mut s = self.scale;
+        while s > 0 && m % 10 == 0 {
+            m /= 10;
+            s -= 1;
+        }
+        s
+    }
+
+    /// Rescales this quantity losslessly to `target_scale` if exact.
+    ///
+    /// - If `self.scale <= target_scale`, widens (`self.mantissa * 10^(target_scale - self.scale)`).
+    /// - If `self.scale > target_scale`, narrows (`self.mantissa / 10^(self.scale - target_scale)`)
+    ///   when `self.mantissa` is an exact multiple of `10^(self.scale - target_scale)`.
+    ///
+    /// # Errors
+    /// Returns [`MathError::ScaleOutOfRange`] if `target_scale > 12`,
+    /// [`MathError::ScaleMismatch`] if narrowing would lose precision, or
+    /// [`MathError::ArithmeticOverflow`] if widening overflows `i64`.
+    #[inline]
+    pub fn rescale_exact(self, target_scale: u8) -> Result<RawQty, MathError> {
+        validate_scale(target_scale)?;
+        if self.scale <= target_scale {
+            RawQty(self.mantissa).checked_widen(target_scale - self.scale)
+        } else {
+            let factor = pow10_i64(self.scale - target_scale)?;
+            if self.mantissa % factor == 0 {
+                Ok(RawQty(self.mantissa / factor))
+            } else {
+                Err(MathError::ScaleMismatch {
+                    got: self.scale,
+                    expected: target_scale,
+                })
+            }
+        }
+    }
 }
 
 /// Strictly positive fixed-point quantity (`mantissa > 0`, `scale <= 12`).

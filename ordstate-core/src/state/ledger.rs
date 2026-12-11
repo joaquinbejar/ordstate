@@ -361,6 +361,7 @@ impl Default for SeenSlot {
 struct ExecSlot {
     entry: Option<ExecEntry>,
     anchor_epoch: u64,
+    baseline_epoch: u64,
     order_prev: u32,
     order_next: u32,
 }
@@ -370,6 +371,7 @@ impl Default for ExecSlot {
         Self {
             entry: None,
             anchor_epoch: 0,
+            baseline_epoch: 0,
             order_prev: NONE_IDX,
             order_next: NONE_IDX,
         }
@@ -384,6 +386,7 @@ struct OrderLedgerHead {
     seen_head: u32,
     seen_tail: u32,
     anchor_epoch: u64,
+    baseline_epoch: u64,
 }
 
 impl Default for OrderLedgerHead {
@@ -395,6 +398,7 @@ impl Default for OrderLedgerHead {
             seen_head: NONE_IDX,
             seen_tail: NONE_IDX,
             anchor_epoch: 0,
+            baseline_epoch: 0,
         }
     }
 }
@@ -643,6 +647,25 @@ impl LedgerPool {
         slot.anchor_epoch < cur_epoch
     }
 
+    /// Returns `true` if the active [`ExecEntry`] at `exec_slot` was recorded before a
+    /// `resets_cum_baseline` replace on its owning order (and is therefore included in
+    /// `OrderState::cum_baseline`).
+    #[inline]
+    #[must_use]
+    pub fn is_exec_in_baseline(&self, exec_slot: u32) -> bool {
+        let Some(slot) = self.exec_slots.get(exec_slot as usize) else {
+            return false;
+        };
+        let Some(entry) = slot.entry.as_ref() else {
+            return false;
+        };
+        let cur_epoch = self
+            .per_order
+            .get(entry.order_key.slot_index() as usize)
+            .map_or(0, |h| h.baseline_epoch);
+        slot.baseline_epoch < cur_epoch
+    }
+
     /// Returns a shared reference to a seen report by slot index.
     #[inline]
     #[must_use]
@@ -861,14 +884,15 @@ impl LedgerPool {
             s.exec_slot = slot;
         }
 
-        let cur_epoch = self
+        let (cur_epoch, cur_baseline_epoch) = self
             .per_order
             .get(order_slot as usize)
-            .map_or(0, |h| h.anchor_epoch);
+            .map_or((0, 0), |h| (h.anchor_epoch, h.baseline_epoch));
         if let Some(s) = self.exec_slots.get_mut(slot as usize) {
             *s = ExecSlot {
                 entry: Some(entry),
                 anchor_epoch: cur_epoch,
+                baseline_epoch: cur_baseline_epoch,
                 order_prev: NONE_IDX,
                 order_next: NONE_IDX,
             };
@@ -914,6 +938,17 @@ impl LedgerPool {
     pub fn mark_order_pre_anchor_untrusted(&mut self, order_slot: u32) {
         if let Some(h) = self.per_order.get_mut(order_slot as usize) {
             h.anchor_epoch = h.anchor_epoch.saturating_add(1);
+        }
+    }
+
+    /// Marks every active [`ExecEntry`] of `order_slot` as covered by `cum_baseline` in `O(1)`
+    /// time by advancing the order's baseline epoch.
+    ///
+    /// Called when `OnReplaced { resets_cum_baseline: true }` commits.
+    #[inline]
+    pub fn mark_order_baseline_reset(&mut self, order_slot: u32) {
+        if let Some(h) = self.per_order.get_mut(order_slot as usize) {
+            h.baseline_epoch = h.baseline_epoch.saturating_add(1);
         }
     }
 
@@ -1040,6 +1075,7 @@ impl LedgerPool {
         }
         if let Some(h) = self.per_order.get_mut(order_slot as usize) {
             h.anchor_epoch = 0;
+            h.baseline_epoch = 0;
         }
     }
 
