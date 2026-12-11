@@ -2930,3 +2930,484 @@ fn issue_131_degraded_bracket_places_stop_loss_and_nested_stop_cascade_binds_chi
         );
     }
 }
+
+#[allow(clippy::too_many_arguments)]
+fn make_child_140(
+    cl: &str,
+    side: Side,
+    ord_type: OrdType,
+    tif: TimeInForce,
+    qty_scale: u8,
+    qty: i64,
+    limit_px: Option<i64>,
+    stop_px: Option<i64>,
+) -> ChildOrderSpec {
+    ChildOrderSpec {
+        cl_ord_id: ClOrdId::try_new(cl.as_bytes()).expect("cl"),
+        instrument_id: InstrumentId::try_new(b"AAPL").expect("inst"),
+        side,
+        ord_type,
+        tif,
+        term_price_scale: if qty_scale == 8 { 2 } else { 0 },
+        term_qty_scale: qty_scale,
+        qty: NonZeroQty::try_new(qty, qty_scale).expect("qty"),
+        limit_px: limit_px.map(|p| Price::try_new(p, if qty_scale == 8 { 2 } else { 0 }).unwrap()),
+        stop_px: stop_px.map(|p| Price::try_new(p, if qty_scale == 8 { 2 } else { 0 }).unwrap()),
+        expire_at: None,
+        exec_inst: ExecInstFlags::NONE,
+        display_qty: None,
+        min_qty: None,
+        price_spec: PriceSpec::None,
+        user_data: UserData(0),
+    }
+}
+
+#[test]
+fn issue_140_canceling_sibling_bridge_resize_fok_degraded_rem_stop_and_multileg_scale() {
+    // 1. Bridge CancelingSibling resize: entry=10 filled 4 -> TP & SL at 4 -> SL fills 1
+    //    (TP canceled, group=CancelingSibling) -> entry fills remaining 6 -> SL resizes to 10!
+    {
+        let mut v =
+            OrderBookVenue::try_new("AAPL", 0, 0, RegistryConfig::for_orders(64, [0x41; 16]))
+                .expect("venue");
+        let entry = v
+            .submit_limit("E-1", Side::Buy, 10, 100, TimeInForce::Gtc, Timestamp(1))
+            .expect("entry");
+        let tp_spec = make_child_140(
+            "TP-1",
+            Side::Sell,
+            OrdType::Limit,
+            TimeInForce::Gtc,
+            0,
+            10,
+            Some(120),
+            None,
+        );
+        let sl_spec = make_child_140(
+            "SL-1",
+            Side::Sell,
+            OrdType::Limit,
+            TimeInForce::Gtc,
+            0,
+            10,
+            Some(105),
+            None,
+        );
+        let g = v
+            .register_bracket(
+                entry.order_key,
+                tp_spec,
+                sl_spec,
+                TriggerPolicy::OnFirstFill,
+                OcoCancelPolicy::OnFirstFill,
+            )
+            .expect("register bracket");
+
+        // Fill 4 of entry -> triggers TP and SL at qty 4.
+        let _ = v
+            .submit_limit("M-4", Side::Sell, 4, 100, TimeInForce::Ioc, Timestamp(2))
+            .expect("fill 4");
+        let grp = v.contingent().get_group(g).expect("g");
+        assert_eq!(grp.status, GroupStatus::Active);
+        let tp_key = grp.legs[1].order_key.expect("tp bound");
+        let sl_key = grp.legs[2].order_key.expect("sl bound");
+        assert_eq!(v.view(sl_key).expect("sl").order_qty.mantissa(), 4);
+
+        // Fill 1 of SL -> TP canceled, group transitions to CancelingSibling.
+        let _ = v
+            .submit_limit("B-1", Side::Buy, 1, 105, TimeInForce::Ioc, Timestamp(3))
+            .expect("fill 1 sl");
+        assert_eq!(v.view(tp_key).expect("tp").ord_status, OrdStatus::Canceled);
+        assert_eq!(
+            v.contingent().get_group(g).expect("g").status,
+            GroupStatus::CancelingSibling
+        );
+
+        // Fill remaining 6 of entry (cum=10) -> surviving SL MUST resize from 4 to 10!
+        let _ = v
+            .submit_limit("M-6", Side::Sell, 6, 100, TimeInForce::Ioc, Timestamp(4))
+            .expect("fill 6");
+        let sl_view = v.view(sl_key).expect("sl view");
+        assert_eq!(sl_view.order_qty.mantissa(), 10);
+        assert_eq!(sl_view.cum_executed.mantissa(), 1);
+    }
+
+    // 3b-i. FOK TakeProfit killed at submission -> Degraded, StopLoss still placed!
+    {
+        let mut v =
+            OrderBookVenue::try_new("AAPL", 0, 0, RegistryConfig::for_orders(64, [0x42; 16]))
+                .expect("venue");
+        let entry = v
+            .submit_limit("E-FOK1", Side::Buy, 10, 100, TimeInForce::Gtc, Timestamp(1))
+            .expect("entry");
+        let tp_fok = make_child_140(
+            "TP-FOK1",
+            Side::Sell,
+            OrdType::Limit,
+            TimeInForce::Fok,
+            0,
+            10,
+            Some(110),
+            None,
+        );
+        let sl_stop = make_child_140(
+            "SL-FOK1",
+            Side::Sell,
+            OrdType::Stop,
+            TimeInForce::Gtc,
+            0,
+            10,
+            None,
+            Some(95),
+        );
+        let g = v
+            .register_bracket(
+                entry.order_key,
+                tp_fok,
+                sl_stop,
+                TriggerPolicy::OnFullFill,
+                OcoCancelPolicy::OnFullFill,
+            )
+            .expect("register bracket");
+
+        let fill = v
+            .submit_limit("S-10", Side::Sell, 10, 100, TimeInForce::Ioc, Timestamp(2))
+            .expect("fill entry");
+        let grp = v.contingent().get_group(g).expect("g");
+        assert_eq!(grp.status, GroupStatus::Degraded);
+        assert!(
+            fill.contingent_events.iter().any(|ev| matches!(
+                ev,
+                ContingentEvent::ProtectiveLegClosed {
+                    group_id,
+                    role: LegRole::TakeProfit,
+                    ..
+                } if *group_id == g
+            )),
+            "expected ProtectiveLegClosed(TakeProfit): {:?}",
+            fill.contingent_events
+        );
+        assert!(
+            !fill
+                .contingent_events
+                .iter()
+                .any(|ev| matches!(ev, ContingentEvent::UnprotectedPosition { .. }))
+        );
+        let tp_key = grp.legs[1].order_key.expect("tp bound");
+        let sl_key = grp.legs[2].order_key.expect("sl bound");
+        assert_eq!(v.view(tp_key).expect("tp").ord_status, OrdStatus::Rejected);
+        assert_eq!(v.view(sl_key).expect("sl").ord_status, OrdStatus::New);
+        assert_eq!(v.pending_stop_count(), 1);
+    }
+
+    // 3b-ii. FOK StopLoss killed at submission -> Degraded, resting GTC TakeProfit stays active!
+    {
+        let mut v =
+            OrderBookVenue::try_new("AAPL", 0, 0, RegistryConfig::for_orders(64, [0x43; 16]))
+                .expect("venue");
+        let entry = v
+            .submit_limit("E-FOK2", Side::Buy, 10, 100, TimeInForce::Gtc, Timestamp(1))
+            .expect("entry");
+        let tp_gtc = make_child_140(
+            "TP-FOK2",
+            Side::Sell,
+            OrdType::Limit,
+            TimeInForce::Gtc,
+            0,
+            10,
+            Some(110),
+            None,
+        );
+        let sl_fok = make_child_140(
+            "SL-FOK2",
+            Side::Sell,
+            OrdType::Limit,
+            TimeInForce::Fok,
+            0,
+            10,
+            Some(95),
+            None,
+        );
+        let g = v
+            .register_bracket(
+                entry.order_key,
+                tp_gtc,
+                sl_fok,
+                TriggerPolicy::OnFullFill,
+                OcoCancelPolicy::OnFullFill,
+            )
+            .expect("register bracket");
+
+        let fill = v
+            .submit_limit("S-10", Side::Sell, 10, 100, TimeInForce::Ioc, Timestamp(2))
+            .expect("fill entry");
+        let grp = v.contingent().get_group(g).expect("g");
+        assert_eq!(grp.status, GroupStatus::Degraded);
+        assert!(fill.contingent_events.iter().any(|ev| matches!(
+            ev,
+            ContingentEvent::ProtectiveLegClosed {
+                group_id,
+                role: LegRole::StopLoss,
+                ..
+            } if *group_id == g
+        )));
+        let tp_key = grp.legs[1].order_key.expect("tp bound");
+        let sl_key = grp.legs[2].order_key.expect("sl bound");
+        assert_eq!(v.view(tp_key).expect("tp").ord_status, OrdStatus::New);
+        assert_eq!(v.view(sl_key).expect("sl").ord_status, OrdStatus::Rejected);
+    }
+
+    // 3c. Degraded stop sized to remaining position (#131 / #140):
+    //     Entry=10, IOC TP sells 4 against resting bid of 4 and closes (OnFullFill) ->
+    //     SL is placed for remaining 6 -> when SL triggers and fills 6, group ends Completed
+    //     (total exits 4 + 6 = 10), NOT DualFillAnomaly.
+    {
+        let mut v =
+            OrderBookVenue::try_new("AAPL", 0, 0, RegistryConfig::for_orders(64, [0x44; 16]))
+                .expect("venue");
+        // Resting bid at 98 for 4 (partially fills IOC TP) and bid at 90 for 20 (for SL).
+        let _ = v
+            .submit_limit("BID-TP", Side::Buy, 4, 98, TimeInForce::Gtc, Timestamp(1))
+            .expect("bid tp");
+        let _ = v
+            .submit_limit("BID-SL", Side::Buy, 20, 90, TimeInForce::Gtc, Timestamp(2))
+            .expect("bid sl");
+
+        let entry = v
+            .submit_limit("E-REM", Side::Buy, 10, 100, TimeInForce::Gtc, Timestamp(3))
+            .expect("entry");
+        let tp_ioc = make_child_140(
+            "TP-REM",
+            Side::Sell,
+            OrdType::Limit,
+            TimeInForce::Ioc,
+            0,
+            10,
+            Some(98),
+            None,
+        );
+        let sl_stop = make_child_140(
+            "SL-REM",
+            Side::Sell,
+            OrdType::Stop,
+            TimeInForce::Gtc,
+            0,
+            10,
+            None,
+            Some(95),
+        );
+        let g = v
+            .register_bracket(
+                entry.order_key,
+                tp_ioc,
+                sl_stop,
+                TriggerPolicy::OnFullFill,
+                OcoCancelPolicy::OnFullFill,
+            )
+            .expect("register bracket");
+
+        let _ = v
+            .submit_limit("S-10", Side::Sell, 10, 100, TimeInForce::Ioc, Timestamp(4))
+            .expect("fill entry");
+        let grp = v.contingent().get_group(g).expect("g");
+        assert_eq!(grp.status, GroupStatus::Degraded);
+        let tp_key = grp.legs[1].order_key.expect("tp bound");
+        let sl_key = grp.legs[2].order_key.expect("sl bound");
+        assert_eq!(v.view(tp_key).expect("tp").cum_executed.mantissa(), 4);
+        assert_eq!(v.view(tp_key).expect("tp").ord_status, OrdStatus::Canceled);
+        assert_eq!(
+            v.view(sl_key).expect("sl").order_qty.mantissa(),
+            6,
+            "degraded stop loss must be sized to remaining uncovered position (10 - 4 = 6)"
+        );
+
+        // Trigger the stop loss via evaluate_stops at 95 -> fills 6 -> Completed!
+        let (c_ev, _) = v.evaluate_stops(95, Timestamp(5)).expect("trigger sl");
+        assert_eq!(
+            v.contingent().get_group(g).expect("g").status,
+            GroupStatus::Completed
+        );
+        assert_eq!(v.view(sl_key).expect("sl").cum_executed.mantissa(), 6);
+        assert!(c_ev.iter().any(
+            |ev| matches!(ev, ContingentEvent::GroupCompleted { group_id } if *group_id == g)
+        ));
+        assert!(
+            !c_ev
+                .iter()
+                .any(|ev| matches!(ev, ContingentEvent::DualFillAnomaly { .. }))
+        );
+    }
+
+    // 3d. Multi-leg scale check covers ALL legs (even unseeded ones with 0 fills) at registration.
+    {
+        let mut v =
+            OrderBookVenue::try_new("AAPL", 2, 8, RegistryConfig::for_orders(64, [0x45; 16]))
+                .expect("venue");
+        let leg1 = v
+            .submit_limit(
+                "ML-1",
+                Side::Buy,
+                10,
+                10_000,
+                TimeInForce::Gtc,
+                Timestamp(1),
+            )
+            .expect("leg1");
+        let leg2 = v
+            .submit_limit(
+                "ML-2",
+                Side::Sell,
+                10,
+                10_500,
+                TimeInForce::Gtc,
+                Timestamp(2),
+            )
+            .expect("leg2");
+        let oto_child = make_child_140(
+            "OTO-C",
+            Side::Sell,
+            OrdType::Limit,
+            TimeInForce::Gtc,
+            8,
+            10,
+            Some(10_800),
+            None,
+        );
+        let g_oto = v
+            .register_oto(leg1.order_key, oto_child, TriggerPolicy::OnFullFill)
+            .expect("register oto");
+
+        // Neither leg has fills yet; leg1's target_qty (scale 0, huge mantissa) cannot be
+        // widened to book qty_scale = 8 -> must fail atomically at registration!
+        let inst = InstrumentId::try_new(b"AAPL").expect("inst");
+        let bad_specs = [
+            MultiLegLegSpec {
+                order_key: leg1.order_key,
+                instrument_id: inst,
+                side: Side::Buy,
+                ratio: 1,
+                target_qty: NonZeroQty::try_new(i64::MAX / 10, 0).unwrap(),
+            },
+            MultiLegLegSpec {
+                order_key: leg2.order_key,
+                instrument_id: inst,
+                side: Side::Sell,
+                ratio: 1,
+                target_qty: NonZeroQty::try_new(10, 8).unwrap(),
+            },
+        ];
+        let err = v
+            .register_multileg(&bad_specs)
+            .expect_err("unwidenable unseeded leg must fail at registration");
+        assert!(matches!(
+            err,
+            BridgeError::MultiLeg(ordstate_contingent::MultiLegError::ScaleMismatch {
+                expected: 0,
+                found: 8,
+            })
+        ));
+        assert_eq!(v.multileg().multi_leg_for_order(leg1.order_key), None);
+        assert_eq!(v.multileg().multi_leg_for_order(leg2.order_key), None);
+
+        // Because the bad multi-leg was rejected at registration, filling leg1 still cascades
+        // cleanly into the armed OTO group!
+        let fill = v
+            .submit_limit(
+                "S-10",
+                Side::Sell,
+                10,
+                10_000,
+                TimeInForce::Ioc,
+                Timestamp(3),
+            )
+            .expect("fill leg1");
+        assert_eq!(
+            v.contingent().get_group(g_oto).expect("oto").status,
+            GroupStatus::Active
+        );
+        assert!(fill.contingent_events.iter().any(
+            |ev| matches!(ev, ContingentEvent::GroupTriggered { group_id, .. } if *group_id == g_oto)
+        ));
+    }
+}
+
+#[test]
+fn issue_140_chained_oto_cascade_is_iterative_on_2mib_stack() {
+    // Item 2: N = 250 chained OTO groups where group k's market child fills group k+1's
+    // resting entry, executed on a 2 MiB thread to verify zero call-stack recursion.
+    let handle = std::thread::Builder::new()
+        .name("issue-140-chain-2mib".to_string())
+        .stack_size(2 * 1024 * 1024)
+        .spawn(|| {
+            const N: usize = 250;
+            let mut v = OrderBookVenue::try_new(
+                "AAPL",
+                0,
+                0,
+                RegistryConfig::for_orders((N * 3 + 16) as u32, [0x46; 16]),
+            )
+            .expect("venue");
+
+            let mut groups = Vec::with_capacity(N);
+            for k in 0..N {
+                // Alternate sides and distinct prices so each market child hits ONLY the next
+                // resting entry (even k: resting Sell entry at 100+k, market Buy child fills
+                // odd k+1? Even simpler: all entries are resting Buy at decreasing prices
+                // 10_000 - k, and each child is a Market Sell of 1! Market Sell always hits
+                // the highest resting Buy = entry k+1!).
+                let px = (10_000 - k) as u128;
+                let entry = v
+                    .submit_limit(
+                        &format!("E-{k}"),
+                        Side::Buy,
+                        1,
+                        px,
+                        TimeInForce::Gtc,
+                        Timestamp((k as u64) + 1),
+                    )
+                    .expect("resting entry");
+                let child = make_child_140(
+                    &format!("C-{k}"),
+                    Side::Sell,
+                    OrdType::Market,
+                    TimeInForce::Ioc,
+                    0,
+                    1,
+                    None,
+                    None,
+                );
+                let g = v
+                    .register_oto(entry.order_key, child, TriggerPolicy::OnFullFill)
+                    .expect("register oto");
+                groups.push(g);
+            }
+
+            // One single Market Sell of 1 triggers entry 0 -> child 0 fills entry 1 -> ... -> N-1!
+            let outcome = v
+                .submit_market("TRIG", Side::Sell, 1, Timestamp((N as u64) + 10))
+                .expect("chained cascade must succeed without stack overflow");
+
+            // Every group 0..N-1 completes cleanly; the final child N-1 has no resting bid left
+            // so it cancels unfilled (UnprotectedPosition for the last link, Completed for 0..N-1).
+            for &g in &groups[..N - 1] {
+                assert_eq!(
+                    v.contingent().get_group(g).expect("g").status,
+                    GroupStatus::Completed,
+                    "group {g:?} must be Completed"
+                );
+            }
+            assert_eq!(
+                v.contingent()
+                    .get_group(groups[N - 1])
+                    .expect("last")
+                    .status,
+                GroupStatus::UnprotectedPosition
+            );
+            assert!(outcome.contingent_events.len() >= N * 2);
+        })
+        .expect("spawn 2 MiB thread");
+
+    handle
+        .join()
+        .expect("2 MiB thread must complete without stack overflow");
+}

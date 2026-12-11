@@ -182,7 +182,8 @@ pub struct LegState {
     pub resize_retry_count: u32,
     /// Whether resize retries for this leg have been exhausted and `ResizeFailed` was emitted.
     pub resize_failed: bool,
-    /// Target quantity for which `ResizeFailed` was emitted, so a new desired quantity can retry.
+    /// Target quantity of the last rejected or failed resize, so changing targets resets the
+    /// per-target retry budget and allows a new desired quantity to retry.
     pub last_failed_resize_qty: Option<NonZeroQty>,
 }
 

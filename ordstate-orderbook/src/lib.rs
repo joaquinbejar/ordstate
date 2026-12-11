@@ -33,8 +33,8 @@ use orderbook_rs::{
 };
 use ordstate_contingent::{
     ChildOrderSpec, ContingentAction, ContingentError, ContingentEvent, ContingentOrchestrator,
-    GroupId, GroupStatus, LegRole, MultiLegError, MultiLegEvent, MultiLegId, MultiLegLegSpec,
-    MultiLegTracker, OcoCancelPolicy, TriggerPolicy,
+    GroupId, GroupKind, GroupStatus, LegRole, MultiLegError, MultiLegEvent, MultiLegId,
+    MultiLegLegSpec, MultiLegTracker, OcoCancelPolicy, TriggerPolicy,
 };
 use ordstate_core::prelude::{
     ClOrdId, CxlRejReason, ExecId, ExecInstFlags, FieldUpdate, IdError, InstrumentId,
@@ -546,6 +546,31 @@ impl OrderBookVenue {
         ts: Timestamp,
         bind_contingent: Option<(GroupId, LegRole)>,
     ) -> Result<SubmitOutcome, BridgeError> {
+        let mut core = self.submit_market_core(cl, side, qty, user_data, ts, bind_contingent)?;
+        let (mut contingent_events, multileg_events) =
+            self.cascade_updates(core.touched_keys, ts)?;
+        if !core.deferred_stop_events.is_empty() {
+            core.deferred_stop_events.append(&mut contingent_events);
+            contingent_events = core.deferred_stop_events;
+        }
+        Ok(SubmitOutcome {
+            order_key: core.order_key,
+            book_id: core.book_id,
+            trade_count: core.trade_count,
+            contingent_events,
+            multileg_events,
+        })
+    }
+
+    fn submit_market_core(
+        &mut self,
+        cl: ClOrdId,
+        side: Side,
+        qty: u64,
+        user_data: UserData,
+        ts: Timestamp,
+        bind_contingent: Option<(GroupId, LegRole)>,
+    ) -> Result<SubmitCoreOutcome, BridgeError> {
         let qty_i64 = i64::try_from(qty).map_err(|_| BridgeError::Conversion("qty exceeds i64"))?;
         let ord_qty = Qty::try_new(qty_i64, self.qty_scale)?;
 
@@ -651,17 +676,12 @@ impl OrderBookVenue {
             &mut deferred_stop_events,
         )?;
 
-        let (mut contingent_events, multileg_events) = self.cascade_updates(touched_keys, ts)?;
-        if !deferred_stop_events.is_empty() {
-            deferred_stop_events.append(&mut contingent_events);
-            contingent_events = deferred_stop_events;
-        }
-        Ok(SubmitOutcome {
+        Ok(SubmitCoreOutcome {
             order_key: key,
             book_id: ob_id,
             trade_count,
-            contingent_events,
-            multileg_events,
+            touched_keys,
+            deferred_stop_events,
         })
     }
 
@@ -871,9 +891,14 @@ impl OrderBookVenue {
         &mut self,
         specs: &[MultiLegLegSpec],
     ) -> Result<MultiLegId, BridgeError> {
+        let zero_at_book_scale = Qty::try_new(0, self.qty_scale)?;
         let mut initial = Vec::new();
         for spec in specs {
             let view = self.registry.get_order(spec.order_key)?;
+            // Validate every leg's target_qty against the venue's book quantity scale at
+            // registration so unwidenable targets fail atomically instead of mid-cascade (#126, #140).
+            validate_multileg_seed_scale(spec.target_qty, zero_at_book_scale)?;
+            validate_multileg_seed_scale(spec.target_qty, view.order_qty)?;
             if view.cum_executed.mantissa() > 0 || is_terminal(view.ord_status) {
                 validate_multileg_seed_scale(spec.target_qty, view.cum_executed)?;
                 initial.push(spec.order_key);
@@ -921,6 +946,47 @@ impl OrderBookVenue {
         ts: Timestamp,
         bind_contingent: Option<(GroupId, LegRole)>,
     ) -> Result<SubmitOutcome, BridgeError> {
+        let mut core = self.submit_limit_core(
+            cl_ord_id,
+            side,
+            qty,
+            price,
+            tif,
+            expire_at,
+            display_qty,
+            user_data,
+            ts,
+            bind_contingent,
+        )?;
+        let (mut contingent_events, multileg_events) =
+            self.cascade_updates(core.touched_keys, ts)?;
+        if !core.deferred_stop_events.is_empty() {
+            core.deferred_stop_events.append(&mut contingent_events);
+            contingent_events = core.deferred_stop_events;
+        }
+        Ok(SubmitOutcome {
+            order_key: core.order_key,
+            book_id: core.book_id,
+            trade_count: core.trade_count,
+            contingent_events,
+            multileg_events,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn submit_limit_core(
+        &mut self,
+        cl_ord_id: ClOrdId,
+        side: Side,
+        qty: u64,
+        price: u128,
+        tif: TimeInForce,
+        expire_at: Option<Timestamp>,
+        display_qty: Option<u64>,
+        user_data: UserData,
+        ts: Timestamp,
+        bind_contingent: Option<(GroupId, LegRole)>,
+    ) -> Result<SubmitCoreOutcome, BridgeError> {
         if matches!(tif, TimeInForce::Day | TimeInForce::Gtd) {
             let Some(exp) = expire_at else {
                 return Err(BridgeError::Unsupported(
@@ -1019,6 +1085,33 @@ impl OrderBookVenue {
                     Ok(mr) => (None, Some(mr)),
                     Err(OrderBookError::InsufficientLiquidity { .. }) => (None, None),
                     Err(err) => {
+                        if tif == TimeInForce::Fok
+                            && let Some((group_id, role)) = bind_contingent
+                        {
+                            // Unfillable FOK contingent child: resolve to terminal Rejected and
+                            // bind it so the orchestrator takes the degraded path (keeping any
+                            // surviving protective leg active) just like an unfilled IOC (#140).
+                            let rej_exec = self.next_exec_id()?;
+                            let _ = self.registry.apply(
+                                VenueInput::EngineRejectNew {
+                                    key,
+                                    exec_id: rej_exec,
+                                    reason: OrdRejReason::Other,
+                                    venue_code: 0,
+                                    ts,
+                                },
+                                &mut buf,
+                            )?;
+                            self.remove_book_mapping(key);
+                            self.contingent.bind_triggered_leg(group_id, role, key)?;
+                            return Ok(SubmitCoreOutcome {
+                                order_key: key,
+                                book_id: ob_id,
+                                trade_count: 0,
+                                touched_keys: vec![key],
+                                deferred_stop_events: Vec::new(),
+                            });
+                        }
                         self.reject_staged_order(key, OrdRejReason::Other, ts)?;
                         return Err(BridgeError::OrderBook(err));
                     }
@@ -1050,6 +1143,33 @@ impl OrderBookVenue {
                         maybe_trade.map(|tr| tr.match_result),
                     ),
                     Err(err) => {
+                        if tif == TimeInForce::Fok
+                            && let Some((group_id, role)) = bind_contingent
+                        {
+                            // Unfillable FOK contingent child: resolve to terminal Rejected and
+                            // bind it so the orchestrator takes the degraded path (keeping any
+                            // surviving protective leg active) just like an unfilled IOC (#140).
+                            let rej_exec = self.next_exec_id()?;
+                            let _ = self.registry.apply(
+                                VenueInput::EngineRejectNew {
+                                    key,
+                                    exec_id: rej_exec,
+                                    reason: OrdRejReason::Other,
+                                    venue_code: 0,
+                                    ts,
+                                },
+                                &mut buf,
+                            )?;
+                            self.remove_book_mapping(key);
+                            self.contingent.bind_triggered_leg(group_id, role, key)?;
+                            return Ok(SubmitCoreOutcome {
+                                order_key: key,
+                                book_id: ob_id,
+                                trade_count: 0,
+                                touched_keys: vec![key],
+                                deferred_stop_events: Vec::new(),
+                            });
+                        }
                         self.reject_staged_order(key, OrdRejReason::Other, ts)?;
                         return Err(BridgeError::OrderBook(err));
                     }
@@ -1129,17 +1249,12 @@ impl OrderBookVenue {
             &mut deferred_stop_events,
         )?;
 
-        let (mut contingent_events, multileg_events) = self.cascade_updates(touched_keys, ts)?;
-        if !deferred_stop_events.is_empty() {
-            deferred_stop_events.append(&mut contingent_events);
-            contingent_events = deferred_stop_events;
-        }
-        Ok(SubmitOutcome {
+        Ok(SubmitCoreOutcome {
             order_key: key,
             book_id: ob_id,
             trade_count,
-            contingent_events,
-            multileg_events,
+            touched_keys,
+            deferred_stop_events,
         })
     }
 
@@ -1306,12 +1421,12 @@ impl OrderBookVenue {
         Ok(())
     }
 
-    fn submit_stop_inner(
+    fn submit_stop_core(
         &mut self,
         spec: &ChildOrderSpec,
         ts: Timestamp,
         bind_contingent: Option<(GroupId, LegRole)>,
-    ) -> Result<SubmitOutcome, BridgeError> {
+    ) -> Result<SubmitCoreOutcome, BridgeError> {
         if matches!(spec.tif, TimeInForce::Day | TimeInForce::Gtd) {
             let Some(exp) = spec.expire_at else {
                 return Err(BridgeError::Unsupported(
@@ -1424,12 +1539,12 @@ impl OrderBookVenue {
             self.track_expiry(key, exp);
         }
 
-        Ok(SubmitOutcome {
+        Ok(SubmitCoreOutcome {
             order_key: key,
             book_id: ob_id,
             trade_count: 0,
-            contingent_events: Vec::new(),
-            multileg_events: Vec::new(),
+            touched_keys: vec![key],
+            deferred_stop_events: Vec::new(),
         })
     }
 
@@ -2407,39 +2522,46 @@ impl OrderBookVenue {
 
     /// Feeds all updated `OrderKey`s into `ContingentOrchestrator` and `MultiLegTracker`,
     /// executing any emitted `SubmitOrder` / `CancelOrder` / `ResizeOrder` actions
-    /// deterministically until quiescent.
+    /// deterministically in an explicit iterative work queue (no call-stack recursion)
+    /// until quiescent (#140).
     fn cascade_updates(
         &mut self,
         initial_keys: Vec<OrderKey>,
         ts: Timestamp,
     ) -> Result<(Vec<ContingentEvent>, Vec<MultiLegEvent>), BridgeError> {
-        let mut queue: VecDeque<OrderKey> = initial_keys.into_iter().collect();
+        let mut work: VecDeque<CascadeWork> = initial_keys
+            .into_iter()
+            .map(CascadeWork::OrderKey)
+            .collect();
         let mut all_c_events = Vec::new();
         let mut all_m_events = Vec::new();
 
-        while let Some(key) = queue.pop_front() {
-            let view = self.registry.get_order(key)?;
-            let exact_notional = self.registry.order_notional(key)?;
+        while let Some(item) = work.pop_front() {
+            match item {
+                CascadeWork::OrderKey(key) => {
+                    let view = self.registry.get_order(key)?;
+                    let exact_notional = self.registry.order_notional(key)?;
 
-            // 1. Multi-leg notifications with exact execution notional (#18).
-            let m_ev = self
-                .multileg
-                .on_order_update_with_notional(key, &view, exact_notional)?;
-            all_m_events.extend(m_ev);
+                    // 1. Multi-leg notifications with exact execution notional (#18).
+                    let m_ev =
+                        self.multileg
+                            .on_order_update_with_notional(key, &view, exact_notional)?;
+                    all_m_events.extend(m_ev);
 
-            // 2. Contingent orchestrator notifications & action cascades.
-            let step = self.contingent.on_order_update(key, &view, ts)?;
-            all_c_events.extend(step.events);
+                    // 2. Contingent orchestrator notifications & action cascades.
+                    let step = self.contingent.on_order_update(key, &view, ts)?;
+                    all_c_events.extend(step.events);
 
-            let mut pending_actions: VecDeque<ContingentAction> =
-                step.actions.into_iter().collect();
-
-            while let Some(action) = pending_actions.pop_front() {
-                match action {
+                    // Prepend emitted actions in order so they execute before later queued keys.
+                    for action in step.actions.into_iter().rev() {
+                        work.push_front(CascadeWork::Action(action));
+                    }
+                }
+                CascadeWork::Action(action) => match action {
                     ContingentAction::SubmitOrder {
                         group_id,
                         role,
-                        spec,
+                        mut spec,
                         ts: action_ts,
                     } => {
                         // Submit children while the group is `Active` or `Degraded` (when one
@@ -2447,24 +2569,60 @@ impl OrderBookVenue {
                         // still needed, #131) and the target leg is still unbound and non-terminal,
                         // preventing orphaned or dual-filled siblings when an earlier exit already
                         // satisfied the OCO policy synchronously (#74, #114).
-                        if self.contingent.get_group(group_id).is_none_or(|g| {
-                            !matches!(g.status, GroupStatus::Active | GroupStatus::Degraded)
-                                || g.legs.iter().any(|l| {
-                                    l.role == role && (l.order_key.is_some() || l.is_terminal())
-                                })
-                        }) {
+                        let Some(group) = self.contingent.get_group(group_id) else {
+                            continue;
+                        };
+                        if !matches!(group.status, GroupStatus::Active | GroupStatus::Degraded)
+                            || group.legs.iter().any(|l| {
+                                l.role == role && (l.order_key.is_some() || l.is_terminal())
+                            })
+                        {
                             continue;
                         }
+
+                        // On the degraded bracket path, if the sibling exit leg is already
+                        // terminal with a partial fill, size this exit to the remaining uncovered
+                        // position (`entry.cum_executed - sibling.cum_executed`) so triggering it
+                        // closes flat instead of causing a DualFillAnomaly (#140).
+                        if group.kind == GroupKind::Bracket
+                            && matches!(role, LegRole::TakeProfit | LegRole::StopLoss)
+                        {
+                            let sib_role = if role == LegRole::TakeProfit {
+                                LegRole::StopLoss
+                            } else {
+                                LegRole::TakeProfit
+                            };
+                            if let (Some(entry_leg), Some(sib_leg)) = (
+                                group.legs.iter().find(|l| l.role == LegRole::Entry),
+                                group.legs.iter().find(|l| l.role == sib_role),
+                            ) && sib_leg.is_terminal()
+                                && sib_leg.cum_executed.mantissa() > 0
+                            {
+                                match remaining_bracket_qty(
+                                    entry_leg.cum_executed,
+                                    sib_leg.cum_executed,
+                                    self.qty_scale,
+                                ) {
+                                    Some(rem) => clamp_child_spec_to_qty(&mut spec, rem),
+                                    None => continue,
+                                }
+                            }
+                        }
+
                         let submit_res =
                             self.submit_contingent_child(group_id, role, &spec, action_ts);
                         match submit_res {
-                            Ok(child_outcome) => {
-                                all_c_events.extend(child_outcome.contingent_events);
-                                all_m_events.extend(child_outcome.multileg_events);
-                                // Limit/Market children already ran their own cascade with the leg
-                                // bound; Stop/StopLimit children rest off-book and need one update.
+                            Ok(core) => {
+                                all_c_events.extend(core.deferred_stop_events);
+                                // Stop/StopLimit children rest off-book and need one update;
+                                // Limit/Market children push their touched keys to the front so
+                                // immediate fills resolve before sibling SubmitOrder actions.
                                 if matches!(spec.ord_type, OrdType::Stop | OrdType::StopLimit) {
-                                    queue.push_back(child_outcome.order_key);
+                                    work.push_back(CascadeWork::OrderKey(core.order_key));
+                                } else {
+                                    for touched in core.touched_keys.into_iter().rev() {
+                                        work.push_front(CascadeWork::OrderKey(touched));
+                                    }
                                 }
                             }
                             Err(_) => {
@@ -2486,7 +2644,7 @@ impl OrderBookVenue {
                                                 .cancel_order_unsolicited(order_key, cxl_ts)
                                                 .is_ok()
                                         {
-                                            queue.push_back(order_key);
+                                            work.push_back(CascadeWork::OrderKey(order_key));
                                         }
                                     }
                                 }
@@ -2501,7 +2659,7 @@ impl OrderBookVenue {
                         let target_view = self.registry.get_order(order_key)?;
                         if !is_terminal(target_view.ord_status) {
                             self.cancel_order_unsolicited(order_key, action_ts)?;
-                            queue.push_back(order_key);
+                            work.push_back(CascadeWork::OrderKey(order_key));
                         }
                     }
                     ContingentAction::ResizeOrder {
@@ -2522,7 +2680,7 @@ impl OrderBookVenue {
                             action_ts,
                         ) {
                             Ok(()) => {
-                                queue.push_back(order_key);
+                                work.push_back(CascadeWork::OrderKey(order_key));
                             }
                             Err(_) => {
                                 // Route synchronous bridge resize failure through the same
@@ -2530,7 +2688,9 @@ impl OrderBookVenue {
                                 let rej_step =
                                     self.contingent.on_resize_rejected(order_key, action_ts)?;
                                 all_c_events.extend(rej_step.events);
-                                pending_actions.extend(rej_step.actions);
+                                for rej_action in rej_step.actions.into_iter().rev() {
+                                    work.push_front(CascadeWork::Action(rej_action));
+                                }
                             }
                         }
                     }
@@ -2539,7 +2699,7 @@ impl OrderBookVenue {
                             "unsupported contingent action in cascade",
                         ));
                     }
-                }
+                },
             }
         }
 
@@ -2552,7 +2712,7 @@ impl OrderBookVenue {
         role: LegRole,
         spec: &ChildOrderSpec,
         action_ts: Timestamp,
-    ) -> Result<SubmitOutcome, BridgeError> {
+    ) -> Result<SubmitCoreOutcome, BridgeError> {
         let bind = Some((group_id, role));
         match spec.ord_type {
             OrdType::Limit => {
@@ -2570,7 +2730,7 @@ impl OrderBookVenue {
                     ),
                     None => None,
                 };
-                self.submit_limit_inner(
+                self.submit_limit_core(
                     spec.cl_ord_id,
                     spec.side,
                     qty_u64,
@@ -2586,7 +2746,7 @@ impl OrderBookVenue {
             OrdType::Market => {
                 let qty_u64 = u64::try_from(spec.qty.mantissa())
                     .map_err(|_| BridgeError::Conversion("negative child qty"))?;
-                self.submit_market_inner(
+                self.submit_market_core(
                     spec.cl_ord_id,
                     spec.side,
                     qty_u64,
@@ -2595,7 +2755,7 @@ impl OrderBookVenue {
                     bind,
                 )
             }
-            OrdType::Stop | OrdType::StopLimit => self.submit_stop_inner(spec, action_ts, bind),
+            OrdType::Stop | OrdType::StopLimit => self.submit_stop_core(spec, action_ts, bind),
             _ => Err(BridgeError::Unsupported(
                 "unsupported child order type in cascade",
             )),
@@ -2919,6 +3079,56 @@ fn validate_multileg_seed_scale(
                 .map(|_| ())
                 .ok_or(MultiLegError::ScaleMismatch { expected, found })
         }
+    }
+}
+
+struct SubmitCoreOutcome {
+    order_key: OrderKey,
+    book_id: ObId,
+    trade_count: usize,
+    touched_keys: Vec<OrderKey>,
+    deferred_stop_events: Vec<ContingentEvent>,
+}
+
+enum CascadeWork {
+    OrderKey(OrderKey),
+    Action(ContingentAction),
+}
+
+fn remaining_bracket_qty(entry_cum: Qty, sib_cum: Qty, book_scale: u8) -> Option<NonZeroQty> {
+    let s = entry_cum.scale().max(sib_cum.scale()).max(book_scale);
+    let e_m = i128::from(entry_cum.mantissa())
+        .saturating_mul(10_i128.pow(u32::from(s - entry_cum.scale())));
+    let sib_m =
+        i128::from(sib_cum.mantissa()).saturating_mul(10_i128.pow(u32::from(s - sib_cum.scale())));
+    let rem = e_m.saturating_sub(sib_m);
+    if rem <= 0 {
+        return None;
+    }
+    let rem_i64 = i64::try_from(rem).ok()?;
+    NonZeroQty::try_new(rem_i64, s).ok()
+}
+
+fn clamp_child_spec_to_qty(spec: &mut ChildOrderSpec, rem: NonZeroQty) {
+    let cmp_gt = |a: NonZeroQty, b: NonZeroQty| -> bool {
+        let s = a.scale().max(b.scale());
+        let a_m = i128::from(a.mantissa()).saturating_mul(10_i128.pow(u32::from(s - a.scale())));
+        let b_m = i128::from(b.mantissa()).saturating_mul(10_i128.pow(u32::from(s - b.scale())));
+        a_m > b_m
+    };
+    if cmp_gt(spec.qty, rem) {
+        spec.qty = rem;
+        spec.term_qty_scale = rem.scale();
+    }
+    if let Some(disp) = spec.display_qty
+        && cmp_gt(disp, spec.qty)
+    {
+        spec.display_qty = Some(spec.qty);
+    }
+    if let Some(min) = spec.min_qty
+        && cmp_gt(min, spec.qty)
+    {
+        spec.min_qty = Some(spec.qty);
     }
 }
 
