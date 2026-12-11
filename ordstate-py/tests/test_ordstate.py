@@ -571,3 +571,198 @@ def test_issue_45_client_remaining_inputs_and_adopt():
     assert isinstance(exported, OrderSnapshot)
     assert exported.order_qty == Qty.from_str("80")
     assert exported.cum_qty == Qty.from_str("10")
+
+
+def test_issue_65_required_snapshot_and_cancel_reject_args():
+    cli = ClientRegistry(RegistryConfig(max_orders=16))
+    r = cli.send_new(
+        cl_ord_id="C1",
+        instrument_id="AAPL",
+        side="buy",
+        ord_type="limit",
+        tif="gtc",
+        qty=Qty.from_str("100"),
+        limit_px=Price.from_str("10.00"),
+        ts=1,
+    )
+    k = r["outputs"][0]["order_key"]
+    cli.on_ack_new(k, ts=2, venue_order_id="V1")
+    cli.on_execution(k, "X1", Qty.from_str("40"), Price.from_str("10.00"), 3)
+
+    # 1. OrderSnapshot requires cum_qty explicitly
+    with pytest.raises(TypeError):
+        OrderSnapshot("buy", "limit", "gtc", Qty.from_str("100"), limit_px=Price.from_str("10.00"))
+
+    # 2. on_order_snapshot requires authoritative explicitly
+    snap = OrderSnapshot(
+        "buy",
+        "limit",
+        "gtc",
+        Qty.from_str("100"),
+        Qty.from_str("40"),
+        limit_px=Price.from_str("10.00"),
+    )
+    with pytest.raises(TypeError):
+        cli.on_order_snapshot(k, snap, 4, cutover_proven=True)
+
+    ok_snap = cli.on_order_snapshot(k, snap, 4, authoritative=False, cutover_proven=True)
+    assert ok_snap["outcome"]["kind"] == "applied"
+    assert cli.get_order(k).cum_accounted == Qty.from_str("40")
+
+    # 3. on_cancel_reject requires response_to explicitly
+    cli.send_replace("C2", k, Qty.from_str("120"), 5, new_limit_px=Price.from_str("10.50"))
+    assert cli.get_order(k).has_pending_replace is True
+    with pytest.raises(TypeError):
+        cli.on_cancel_reject(k, "C2", 6)
+
+    rej = cli.on_cancel_reject(k, "C2", 6, response_to="cancel_replace")
+    assert rej["outcome"]["kind"] == "applied"
+    assert cli.get_order(k).has_pending_replace is False
+
+
+def test_issue_66_send_replace_terms_price_spec_and_stubs():
+    import ast
+    from pathlib import Path
+    import ordstate._ordstate as ext
+
+    # 1. send_replace_request output carries replace_terms and top-level replace fields
+    cli = ClientRegistry(RegistryConfig(max_orders=16))
+    r = cli.send_new(
+        cl_ord_id="C1",
+        instrument_id="AAPL",
+        side="buy",
+        ord_type="limit",
+        tif="gtc",
+        qty=Qty.from_str("100"),
+        limit_px=Price.from_str("10.00"),
+        ts=1,
+    )
+    k = r["outputs"][0]["order_key"]
+    cli.on_ack_new(k, ts=2, venue_order_id="V1")
+
+    rep = cli.send_replace("C2", k, Qty.from_str("100"), 3, new_limit_px=Price.from_str("10.50"))
+    out = rep["outputs"][0]
+    assert out["kind"] == "send_replace_request"
+    assert out["new_limit_px"] == Price.from_str("10.50")
+    assert out["new_stop_px"] is None
+    assert out["new_expire_at"] is None
+    assert out["new_display_qty"] is None
+    assert out["new_min_qty"] is None
+    assert out["new_price_spec"] is None
+    rt = out["replace_terms"]
+    assert rt["new_qty"] == Qty.from_str("100")
+    assert rt["new_limit_px"] == {"op": "set", "value": Price.from_str("10.50")}
+    assert rt["new_stop_px"] == {"op": "keep"}
+    assert rt["new_expire_at"] == {"op": "keep"}
+    assert rt["new_display_qty"] == {"op": "keep"}
+    assert rt["new_min_qty"] == {"op": "keep"}
+    assert rt["new_price_spec"] == {"op": "keep"}
+
+    # 2. Pegged and trailing orders via price_spec on ClientRegistry, VenueRegistry, and OrderSnapshot
+    peg_spec = {"kind": "peg", "ref_price": "midpoint", "offset": Price.from_str("0.05")}
+    c_peg = cli.send_new(
+        cl_ord_id="PEG-1",
+        instrument_id="AAPL",
+        side="buy",
+        ord_type="pegged",
+        tif="gtc",
+        qty=Qty.from_str("50"),
+        ts=10,
+        limit_px=Price.from_str("101.00"),
+        price_spec=peg_spec,
+    )
+    assert c_peg["outcome"]["kind"] == "applied"
+    k_peg = c_peg["outputs"][0]["order_key"]
+    assert cli.get_order(k_peg).price_spec == peg_spec
+    assert c_peg["outputs"][0]["event_terms"]["price_spec"] == peg_spec
+
+    exp_peg = cli.export_order(k_peg)
+    assert exp_peg.price_spec == peg_spec
+
+    adopt_snap = OrderSnapshot(
+        "buy",
+        "pegged",
+        "gtc",
+        Qty.from_str("50"),
+        Qty.from_str("0"),
+        limit_px=Price.from_str("101.00"),
+        price_spec=peg_spec,
+    )
+    ad = cli.adopt_order("AAPL", adopt_snap, ts=11, cl_ord_id="PEG-ADOPT")
+    assert ad["outcome"]["kind"] == "applied"
+    k_ad = ad["outputs"][0]["order_key"]
+    assert cli.get_order(k_ad).price_spec == peg_spec
+
+    ven = VenueRegistry(RegistryConfig(max_orders=16))
+    v_peg = ven.client_new_order(
+        cl_ord_id="V-PEG-1",
+        report_exec_id="R-PEG-1",
+        instrument_id="AAPL",
+        side="buy",
+        ord_type="pegged",
+        tif="gtc",
+        qty=Qty.from_str("50"),
+        ts=10,
+        limit_px=Price.from_str("101.00"),
+        price_spec=peg_spec,
+    )
+    assert v_peg["outcome"]["kind"] == "applied"
+    assert v_peg["outputs"][0]["kind"] == "order_staged"
+    vk_peg = v_peg["outputs"][0]["order_key"]
+    assert ven.get_order(vk_peg).price_spec == peg_spec
+
+    trail_spec = {"kind": "trail", "offset_bps": 50}
+    v_trail = ven.client_new_order(
+        cl_ord_id="V-TR-1",
+        report_exec_id="R-TR-1",
+        instrument_id="AAPL",
+        side="sell",
+        ord_type="trailing_stop",
+        tif="gtc",
+        qty=Qty.from_str("25"),
+        ts=12,
+        price_spec=trail_spec,
+    )
+    assert v_trail["outcome"]["kind"] == "applied"
+    assert v_trail["outputs"][0]["kind"] == "order_staged"
+    vk_trail = v_trail["outputs"][0]["order_key"]
+    assert ven.get_order(vk_trail).price_spec == {
+        "kind": "trail",
+        "offset_px": None,
+        "offset_bps": 50,
+        "limit_offset": None,
+    }
+
+    # 3. _ordstate.pyi declares every public class and method on the native module
+    pyi_path = Path(__file__).resolve().parents[1] / "python" / "ordstate" / "_ordstate.pyi"
+    tree = ast.parse(pyi_path.read_text(encoding="utf-8"))
+    stub_classes = {
+        node.name: {
+            item.name
+            for item in node.body
+            if isinstance(item, (ast.FunctionDef, ast.AnnAssign))
+            and hasattr(item, "name")
+        }
+        | {
+            item.target.id
+            for item in node.body
+            if isinstance(item, ast.AnnAssign) and isinstance(item.target, ast.Name)
+        }
+        for node in tree.body
+        if isinstance(node, ast.ClassDef)
+    }
+    for cls_name in (
+        "Price",
+        "Qty",
+        "RegistryConfig",
+        "OrderView",
+        "OrderSnapshot",
+        "VenueOrderSnapshot",
+        "VenueRegistry",
+        "ClientRegistry",
+    ):
+        assert cls_name in stub_classes, f"{cls_name} missing from _ordstate.pyi"
+        cls = getattr(ext, cls_name)
+        runtime_members = {m for m in dir(cls) if not m.startswith("_")}
+        missing = runtime_members - stub_classes[cls_name]
+        assert not missing, f"{cls_name} members missing from _ordstate.pyi: {sorted(missing)}"

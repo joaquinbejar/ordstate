@@ -93,6 +93,226 @@ fn ord_type_py<'py>(py: Python<'py>, t: OrdType) -> &'py Bound<'py, PyString> {
     }
 }
 
+fn parse_peg_ref_price(s: &str) -> PyResult<PegRefPrice> {
+    if s.eq_ignore_ascii_case("primary") || s == "0" || s.eq_ignore_ascii_case("r") {
+        Ok(PegRefPrice::Primary)
+    } else if s.eq_ignore_ascii_case("market") || s == "1" || s.eq_ignore_ascii_case("p") {
+        Ok(PegRefPrice::Market)
+    } else if s.eq_ignore_ascii_case("midpoint")
+        || s.eq_ignore_ascii_case("mid")
+        || s == "2"
+        || s.eq_ignore_ascii_case("m")
+    {
+        Ok(PegRefPrice::Midpoint)
+    } else if s.eq_ignore_ascii_case("last") || s == "3" || s.eq_ignore_ascii_case("l") {
+        Ok(PegRefPrice::Last)
+    } else {
+        Err(PyValueError::new_err(format!("invalid peg ref_price: {s}")))
+    }
+}
+
+fn peg_ref_price_str(r: PegRefPrice) -> &'static str {
+    match r {
+        PegRefPrice::Primary => "primary",
+        PegRefPrice::Market => "market",
+        PegRefPrice::Midpoint => "midpoint",
+        PegRefPrice::Last => "last",
+    }
+}
+
+fn parse_price_spec(spec: Option<&Bound<'_, PyDict>>) -> PyResult<PriceSpec> {
+    let Some(dict) = spec else {
+        return Ok(PriceSpec::None);
+    };
+    let kind: String = dict
+        .get_item("kind")?
+        .ok_or_else(|| PyValueError::new_err("price_spec dict requires 'kind'"))?
+        .extract()?;
+    if kind.eq_ignore_ascii_case("none") {
+        Ok(PriceSpec::None)
+    } else if kind.eq_ignore_ascii_case("peg") {
+        let ref_s: String = dict
+            .get_item("ref_price")?
+            .ok_or_else(|| PyValueError::new_err("peg price_spec requires 'ref_price'"))?
+            .extract()?;
+        let ref_price = parse_peg_ref_price(&ref_s)?;
+        let offset = match dict.get_item("offset")? {
+            Some(v) if !v.is_none() => Some(v.extract::<PyRef<'_, Price>>()?.inner),
+            _ => None,
+        };
+        Ok(PriceSpec::Peg(PegSpec { ref_price, offset }))
+    } else if kind.eq_ignore_ascii_case("trail") {
+        let offset_px = match dict.get_item("offset_px")? {
+            Some(v) if !v.is_none() => Some(v.extract::<PyRef<'_, Price>>()?.inner),
+            _ => None,
+        };
+        let offset_bps = match dict.get_item("offset_bps")? {
+            Some(v) if !v.is_none() => Some(v.extract::<u32>()?),
+            _ => None,
+        };
+        let offset = match (offset_px, offset_bps) {
+            (Some(px), None) => TrailOffset::Absolute(px),
+            (None, Some(bps)) => TrailOffset::Bps(bps),
+            (Some(_), Some(_)) => {
+                return Err(PyValueError::new_err(
+                    "trail price_spec cannot specify both 'offset_px' and 'offset_bps'",
+                ));
+            }
+            (None, None) => {
+                return Err(PyValueError::new_err(
+                    "trail price_spec requires either 'offset_px' or 'offset_bps'",
+                ));
+            }
+        };
+        let limit_offset = match dict.get_item("limit_offset")? {
+            Some(v) if !v.is_none() => Some(v.extract::<PyRef<'_, Price>>()?.inner),
+            _ => None,
+        };
+        Ok(PriceSpec::Trail(TrailSpec {
+            offset,
+            limit_offset,
+        }))
+    } else {
+        Err(PyValueError::new_err(format!(
+            "invalid price_spec kind: {kind}"
+        )))
+    }
+}
+
+fn price_spec_max_scale(spec: PriceSpec) -> Option<u8> {
+    match spec {
+        PriceSpec::None => None,
+        PriceSpec::Peg(p) => p.offset.map(ordstate_core::types::fixed::Price::scale),
+        PriceSpec::Trail(t) => {
+            let mut max_s: Option<u8> = match t.offset {
+                TrailOffset::Absolute(p) => Some(p.scale()),
+                TrailOffset::Bps(_) => None,
+            };
+            if let Some(lo) = t.limit_offset {
+                max_s = Some(max_s.map_or(lo.scale(), |m| m.max(lo.scale())));
+            }
+            max_s
+        }
+    }
+}
+
+fn price_spec_to_py<'py>(py: Python<'py>, spec: PriceSpec) -> PyResult<Option<Bound<'py, PyDict>>> {
+    match spec {
+        PriceSpec::None => Ok(None),
+        PriceSpec::Peg(peg) => {
+            let d = PyDict::new(py);
+            d.set_item(intern!(py, "kind"), intern!(py, "peg"))?;
+            d.set_item(intern!(py, "ref_price"), peg_ref_price_str(peg.ref_price))?;
+            d.set_item(
+                intern!(py, "offset"),
+                peg.offset
+                    .map(|p| Py::new(py, Price { inner: p }))
+                    .transpose()?,
+            )?;
+            Ok(Some(d))
+        }
+        PriceSpec::Trail(trail) => {
+            let d = PyDict::new(py);
+            d.set_item(intern!(py, "kind"), intern!(py, "trail"))?;
+            match trail.offset {
+                TrailOffset::Absolute(px) => {
+                    d.set_item(intern!(py, "offset_px"), Py::new(py, Price { inner: px })?)?;
+                    d.set_item(intern!(py, "offset_bps"), py.None())?;
+                }
+                TrailOffset::Bps(bps) => {
+                    d.set_item(intern!(py, "offset_px"), py.None())?;
+                    d.set_item(intern!(py, "offset_bps"), bps)?;
+                }
+            }
+            d.set_item(
+                intern!(py, "limit_offset"),
+                trail
+                    .limit_offset
+                    .map(|p| Py::new(py, Price { inner: p }))
+                    .transpose()?,
+            )?;
+            Ok(Some(d))
+        }
+    }
+}
+
+fn field_update_to_dict<'py, T, F>(
+    py: Python<'py>,
+    upd: FieldUpdate<T>,
+    conv: F,
+) -> PyResult<Bound<'py, PyDict>>
+where
+    F: FnOnce(Python<'py>, T) -> PyResult<Py<PyAny>>,
+{
+    let d = PyDict::new(py);
+    match upd {
+        FieldUpdate::Keep => {
+            d.set_item(intern!(py, "op"), intern!(py, "keep"))?;
+        }
+        FieldUpdate::Clear => {
+            d.set_item(intern!(py, "op"), intern!(py, "clear"))?;
+        }
+        FieldUpdate::Set(v) => {
+            d.set_item(intern!(py, "op"), intern!(py, "set"))?;
+            d.set_item(intern!(py, "value"), conv(py, v)?)?;
+        }
+    }
+    Ok(d)
+}
+
+fn replace_terms_to_dict<'py>(py: Python<'py>, t: &ReplaceTerms) -> PyResult<Bound<'py, PyDict>> {
+    let d = PyDict::new(py);
+    d.set_item(
+        intern!(py, "new_qty"),
+        Py::new(
+            py,
+            Qty {
+                inner: t.new_qty.as_qty(),
+            },
+        )?,
+    )?;
+    d.set_item(
+        intern!(py, "new_limit_px"),
+        field_update_to_dict(py, t.new_limit_px, |py, p| {
+            Ok(Py::new(py, Price { inner: p })?.into_any())
+        })?,
+    )?;
+    d.set_item(
+        intern!(py, "new_stop_px"),
+        field_update_to_dict(py, t.new_stop_px, |py, p| {
+            Ok(Py::new(py, Price { inner: p })?.into_any())
+        })?,
+    )?;
+    d.set_item(
+        intern!(py, "new_expire_at"),
+        field_update_to_dict(py, t.new_expire_at, |py, ts| {
+            Ok(ts.0.into_pyobject(py)?.into_any().unbind())
+        })?,
+    )?;
+    d.set_item(
+        intern!(py, "new_display_qty"),
+        field_update_to_dict(py, t.new_display_qty, |py, q| {
+            Ok(Py::new(py, Qty { inner: q.as_qty() })?.into_any())
+        })?,
+    )?;
+    d.set_item(
+        intern!(py, "new_min_qty"),
+        field_update_to_dict(py, t.new_min_qty, |py, q| {
+            Ok(Py::new(py, Qty { inner: q.as_qty() })?.into_any())
+        })?,
+    )?;
+    d.set_item(
+        intern!(py, "new_price_spec"),
+        field_update_to_dict(py, t.new_price_spec, |py, ps| {
+            match price_spec_to_py(py, ps)? {
+                Some(dict) => Ok(dict.into_any().unbind()),
+                None => Ok(py.None()),
+            }
+        })?,
+    )?;
+    Ok(d)
+}
+
 fn parse_tif(s: &str) -> PyResult<TimeInForce> {
     if s.eq_ignore_ascii_case("day") || s == "0" {
         Ok(TimeInForce::Day)
@@ -741,6 +961,11 @@ impl OrderView {
     }
 
     #[getter]
+    fn price_spec<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyDict>>> {
+        price_spec_to_py(py, self.inner.price_spec)
+    }
+
+    #[getter]
     fn cum_executed(&self) -> Qty {
         Qty {
             inner: self.inner.cum_executed,
@@ -836,7 +1061,7 @@ impl OrderSnapshot {
         ord_type,
         tif,
         order_qty,
-        cum_qty = None,
+        cum_qty,
         ack = "acknowledged",
         closure = "open",
         is_triggered = false,
@@ -845,6 +1070,7 @@ impl OrderSnapshot {
         stop_px = None,
         display_qty = None,
         min_qty = None,
+        price_spec = None,
         expire_at = None,
         leaves_qty = None,
         avg_px = None,
@@ -856,7 +1082,7 @@ impl OrderSnapshot {
         ord_type: &str,
         tif: &str,
         order_qty: &Qty,
-        cum_qty: Option<&Qty>,
+        cum_qty: &Qty,
         ack: &str,
         closure: &str,
         is_triggered: bool,
@@ -865,16 +1091,13 @@ impl OrderSnapshot {
         stop_px: Option<&Price>,
         display_qty: Option<&Qty>,
         min_qty: Option<&Qty>,
+        price_spec: Option<&Bound<'_, PyDict>>,
         expire_at: Option<u64>,
         leaves_qty: Option<&Qty>,
         avg_px: Option<&Price>,
         reported_status: Option<&str>,
     ) -> PyResult<Self> {
-        let cum = match cum_qty {
-            Some(q) => q.inner,
-            None => ordstate_core::types::fixed::Qty::try_new(0, order_qty.inner.scale())
-                .map_err(to_py_err)?,
-        };
+        let parsed_price_spec = parse_price_spec(price_spec)?;
         let inner = ordstate_core::client::OrderSnapshot {
             side: parse_side(side)?,
             ord_type: parse_ord_type(ord_type)?,
@@ -889,9 +1112,9 @@ impl OrderSnapshot {
             stop_px: stop_px.map(|p| p.inner),
             display_qty: display_qty.map(to_non_zero_qty).transpose()?,
             min_qty: min_qty.map(to_non_zero_qty).transpose()?,
-            price_spec: PriceSpec::None,
+            price_spec: parsed_price_spec,
             expire_at: expire_at.map(Timestamp),
-            cum_qty: cum,
+            cum_qty: cum_qty.inner,
             leaves_qty: leaves_qty.map(|q| q.inner),
             avg_px: avg_px.map(|p| p.inner),
             obs_boundary: None,
@@ -971,6 +1194,11 @@ impl OrderSnapshot {
     #[getter]
     fn expire_at(&self) -> Option<u64> {
         self.inner.expire_at.map(|t| t.0)
+    }
+
+    #[getter]
+    fn price_spec<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyDict>>> {
+        price_spec_to_py(py, self.inner.price_spec)
     }
 }
 
@@ -1115,6 +1343,10 @@ fn event_terms_to_dict<'py>(py: Python<'py>, t: &EventTerms) -> PyResult<Bound<'
         t.min_qty
             .map(|q| Py::new(py, Qty { inner: q }))
             .transpose()?,
+    )?;
+    d.set_item(
+        intern!(py, "price_spec"),
+        price_spec_to_py(py, t.price_spec)?,
     )?;
     d.set_item(intern!(py, "expire_at"), t.expire_at.map(|ts| ts.0))?;
     Ok(d)
@@ -1385,7 +1617,7 @@ fn client_output_to_dict<'py>(py: Python<'py>, out: &ClientOutput) -> PyResult<B
             term_price_scale,
             term_qty_scale,
             new_qty,
-            ..
+            replace_terms,
         } => {
             d.set_item(intern!(py, "kind"), intern!(py, "send_replace_request"))?;
             d.set_item(intern!(py, "order_key"), order_key.to_raw())?;
@@ -1406,6 +1638,52 @@ fn client_output_to_dict<'py>(py: Python<'py>, out: &ClientOutput) -> PyResult<B
             d.set_item(
                 intern!(py, "new_qty"),
                 Py::new(py, Qty { inner: *new_qty })?,
+            )?;
+            d.set_item(
+                intern!(py, "new_limit_px"),
+                match replace_terms.new_limit_px {
+                    FieldUpdate::Set(p) => Some(Py::new(py, Price { inner: p })?),
+                    FieldUpdate::Keep | FieldUpdate::Clear => None,
+                },
+            )?;
+            d.set_item(
+                intern!(py, "new_stop_px"),
+                match replace_terms.new_stop_px {
+                    FieldUpdate::Set(p) => Some(Py::new(py, Price { inner: p })?),
+                    FieldUpdate::Keep | FieldUpdate::Clear => None,
+                },
+            )?;
+            d.set_item(
+                intern!(py, "new_expire_at"),
+                match replace_terms.new_expire_at {
+                    FieldUpdate::Set(ts) => Some(ts.0),
+                    FieldUpdate::Keep | FieldUpdate::Clear => None,
+                },
+            )?;
+            d.set_item(
+                intern!(py, "new_display_qty"),
+                match replace_terms.new_display_qty {
+                    FieldUpdate::Set(q) => Some(Py::new(py, Qty { inner: q.as_qty() })?),
+                    FieldUpdate::Keep | FieldUpdate::Clear => None,
+                },
+            )?;
+            d.set_item(
+                intern!(py, "new_min_qty"),
+                match replace_terms.new_min_qty {
+                    FieldUpdate::Set(q) => Some(Py::new(py, Qty { inner: q.as_qty() })?),
+                    FieldUpdate::Keep | FieldUpdate::Clear => None,
+                },
+            )?;
+            d.set_item(
+                intern!(py, "new_price_spec"),
+                match replace_terms.new_price_spec {
+                    FieldUpdate::Set(ps) => price_spec_to_py(py, ps)?,
+                    FieldUpdate::Keep | FieldUpdate::Clear => None,
+                },
+            )?;
+            d.set_item(
+                intern!(py, "replace_terms"),
+                replace_terms_to_dict(py, replace_terms)?,
             )?;
         }
         ClientOutput::ScheduleTimer {
@@ -1835,6 +2113,7 @@ impl VenueRegistry {
         term_price_scale = None,
         term_qty_scale = None,
         user_data = 0,
+        price_spec = None,
     ))]
     #[allow(clippy::too_many_arguments)]
     fn client_new_order<'py>(
@@ -1857,7 +2136,9 @@ impl VenueRegistry {
         term_price_scale: Option<u8>,
         term_qty_scale: Option<u8>,
         user_data: u64,
+        price_spec: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<Bound<'py, PyDict>> {
+        let parsed_price_spec = parse_price_spec(price_spec)?;
         let px_scale = term_price_scale.unwrap_or_else(|| {
             let mut max_s: Option<u8> = None;
             if let Some(p) = limit_px {
@@ -1865,6 +2146,9 @@ impl VenueRegistry {
             }
             if let Some(p) = stop_px {
                 max_s = Some(max_s.map_or(p.inner.scale(), |m| m.max(p.inner.scale())));
+            }
+            if let Some(ps) = price_spec_max_scale(parsed_price_spec) {
+                max_s = Some(max_s.map_or(ps, |m| m.max(ps)));
             }
             max_s.unwrap_or(2)
         });
@@ -1894,7 +2178,7 @@ impl VenueRegistry {
             stop_px: stop_px.map(|p| p.inner),
             display_qty: display_qty.map(|q| q.inner),
             min_qty: min_qty.map(|q| q.inner),
-            price_spec: PriceSpec::None,
+            price_spec: parsed_price_spec,
             expire_at: expire_at.map(Timestamp),
             user_data: UserData(user_data),
             ts: Timestamp(ts),
@@ -2380,6 +2664,7 @@ impl ClientRegistry {
         term_price_scale = None,
         term_qty_scale = None,
         user_data = 0,
+        price_spec = None,
     ))]
     #[allow(clippy::too_many_arguments)]
     fn send_new<'py>(
@@ -2401,7 +2686,9 @@ impl ClientRegistry {
         term_price_scale: Option<u8>,
         term_qty_scale: Option<u8>,
         user_data: u64,
+        price_spec: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<Bound<'py, PyDict>> {
+        let parsed_price_spec = parse_price_spec(price_spec)?;
         let px_scale = term_price_scale.unwrap_or_else(|| {
             let mut max_s: Option<u8> = None;
             if let Some(p) = limit_px {
@@ -2409,6 +2696,9 @@ impl ClientRegistry {
             }
             if let Some(p) = stop_px {
                 max_s = Some(max_s.map_or(p.inner.scale(), |m| m.max(p.inner.scale())));
+            }
+            if let Some(ps) = price_spec_max_scale(parsed_price_spec) {
+                max_s = Some(max_s.map_or(ps, |m| m.max(ps)));
             }
             max_s.unwrap_or(2)
         });
@@ -2437,7 +2727,7 @@ impl ClientRegistry {
             stop_px: stop_px.map(|p| p.inner),
             display_qty: display_qty.map(to_non_zero_qty).transpose()?,
             min_qty: min_qty.map(to_non_zero_qty).transpose()?,
-            price_spec: PriceSpec::None,
+            price_spec: parsed_price_spec,
             expire_at: expire_at.map(Timestamp),
             user_data: UserData(user_data),
             ts: Timestamp(ts),
@@ -2738,7 +3028,7 @@ impl ClientRegistry {
         order_key,
         req_cl_ord_id,
         ts,
-        response_to = "cancel",
+        response_to,
         reason = "other",
         venue_code = 0,
         cl_ord_id = None,
@@ -2960,7 +3250,7 @@ impl ClientRegistry {
         order_key,
         snapshot,
         ts,
-        authoritative = true,
+        authoritative,
         cutover_proven = false,
         cl_ord_id = None,
         venue_order_id = None,
