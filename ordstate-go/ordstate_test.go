@@ -1,6 +1,7 @@
 package ordstate
 
 import (
+	"encoding/json"
 	"errors"
 	"reflect"
 	"testing"
@@ -1742,5 +1743,170 @@ func TestOutputPayloadDecodingCompleteness(t *testing.T) {
 	}
 	if view.HistoryIncomplete || view.ClosureSource != 0 {
 		t.Fatalf("unexpected HistoryIncomplete=%v ClosureSource=%d", view.HistoryIncomplete, view.ClosureSource)
+	}
+}
+
+func TestIssue129EmitExecReportTermsAndJSON(t *testing.T) {
+	// 1. Venue EmitExecReport populates OrdType/TIF from EventTerms and marshals JSON accurately.
+	reg, err := NewVenueRegistry(DefaultConfig(16))
+	if err != nil {
+		t.Fatalf("NewVenueRegistry: %v", err)
+	}
+	defer reg.Close()
+
+	newRes, err := reg.ClientNewOrder(VenueNewOrder{
+		ClOrdID:        "V-129-1",
+		ReportExecID:   "R-129-0",
+		InstrumentID:   "AAPL",
+		Side:           SideSell,
+		OrdType:        OrdTypeLimit,
+		TIF:            TIFGtc,
+		TermPriceScale: 2,
+		TermQtyScale:   0,
+		Qty:            Qty{Mantissa: 50, Scale: 0},
+		LimitPx:        &Price{Mantissa: 10150, Scale: 2},
+		TS:             100,
+	})
+	if err != nil {
+		t.Fatalf("ClientNewOrder: %v", err)
+	}
+	accRes, err := reg.EngineAcceptNew(newRes.OrderKey, "E-129-1", "VO-129-1", 101)
+	if err != nil {
+		t.Fatalf("EngineAcceptNew: %v", err)
+	}
+	var execOut *Output
+	for i := range accRes.Outputs {
+		if accRes.Outputs[i].Kind == OutputKindEffect && accRes.Outputs[i].SubKind == EffectEmitExecReport {
+			execOut = &accRes.Outputs[i]
+			break
+		}
+	}
+	if execOut == nil {
+		t.Fatalf("expected EffectEmitExecReport in %+v", accRes.Outputs)
+	}
+	if execOut.OrdType != OrdTypeLimit || execOut.TIF != TIFGtc {
+		t.Fatalf("expected EmitExecReport OrdType=%d TIF=%d, got %d/%d",
+			OrdTypeLimit, TIFGtc, execOut.OrdType, execOut.TIF)
+	}
+	et, ok := execOut.EventTerms()
+	if !ok {
+		t.Fatalf("expected EventTerms on EmitExecReport")
+	}
+	if et.OrdType != execOut.OrdType || et.TIF != execOut.TIF {
+		t.Fatalf("EventTerms (%d/%d) disagree with flat fields (%d/%d)",
+			et.OrdType, et.TIF, execOut.OrdType, execOut.TIF)
+	}
+
+	rawExecJSON, err := json.Marshal(*execOut)
+	if err != nil {
+		t.Fatalf("json.Marshal(EmitExecReport): %v", err)
+	}
+	var execMap map[string]any
+	if err := json.Unmarshal(rawExecJSON, &execMap); err != nil {
+		t.Fatalf("json.Unmarshal(EmitExecReport): %v", err)
+	}
+	if _, hasSide := execMap["Side"]; hasSide {
+		t.Fatalf("EmitExecReport JSON should omit Side, got %s", string(rawExecJSON))
+	}
+	if got := execMap["OrdType"]; got != float64(OrdTypeLimit) {
+		t.Fatalf("EmitExecReport JSON OrdType=%v, want %d (%s)", got, OrdTypeLimit, string(rawExecJSON))
+	}
+	if got := execMap["TIF"]; got != float64(TIFGtc) {
+		t.Fatalf("EmitExecReport JSON TIF=%v, want %d (%s)", got, TIFGtc, string(rawExecJSON))
+	}
+	etMap, ok := execMap["EventTerms"].(map[string]any)
+	if !ok {
+		t.Fatalf("EmitExecReport JSON missing EventTerms object: %s", string(rawExecJSON))
+	}
+	if got := etMap["OrdType"]; got != float64(OrdTypeLimit) {
+		t.Fatalf("EmitExecReport JSON EventTerms.OrdType=%v, want %d", got, OrdTypeLimit)
+	}
+	if got := etMap["TIF"]; got != float64(TIFGtc) {
+		t.Fatalf("EmitExecReport JSON EventTerms.TIF=%v, want %d", got, TIFGtc)
+	}
+
+	// 2. Client SendNewOrder marshals Side, OrdType, TIF, and EventTerms; SendCancelRequest omits them.
+	cli, err := NewClientRegistry(DefaultConfig(16))
+	if err != nil {
+		t.Fatalf("NewClientRegistry: %v", err)
+	}
+	defer cli.Close()
+
+	sendRes, err := cli.SendNew(ClientNewOrder{
+		ClOrdID:        "C-129-1",
+		InstrumentID:   "AAPL",
+		Side:           SideBuy, // zero enum value: must still be emitted for SendNewOrder
+		OrdType:        OrdTypeLimit,
+		TIF:            TIFGtd,
+		TermPriceScale: 2,
+		TermQtyScale:   0,
+		Qty:            Qty{Mantissa: 10, Scale: 0},
+		LimitPx:        &Price{Mantissa: 10000, Scale: 2},
+		ExpireAt:       5000,
+		TS:             200,
+	})
+	if err != nil {
+		t.Fatalf("SendNew: %v", err)
+	}
+	var sendOut *Output
+	for i := range sendRes.Outputs {
+		if sendRes.Outputs[i].Kind == OutputKindEffect && sendRes.Outputs[i].SubKind == EffectSendNewOrder {
+			sendOut = &sendRes.Outputs[i]
+			break
+		}
+	}
+	if sendOut == nil {
+		t.Fatalf("expected EffectSendNewOrder")
+	}
+	rawSendJSON, err := json.Marshal(*sendOut)
+	if err != nil {
+		t.Fatalf("json.Marshal(SendNewOrder): %v", err)
+	}
+	var sendMap map[string]any
+	if err := json.Unmarshal(rawSendJSON, &sendMap); err != nil {
+		t.Fatalf("json.Unmarshal(SendNewOrder): %v", err)
+	}
+	if got, exists := sendMap["Side"]; !exists || got != float64(SideBuy) {
+		t.Fatalf("SendNewOrder JSON Side=%v (exists=%v), want %d", got, exists, SideBuy)
+	}
+	if got := sendMap["OrdType"]; got != float64(OrdTypeLimit) {
+		t.Fatalf("SendNewOrder JSON OrdType=%v, want %d", got, OrdTypeLimit)
+	}
+	if got := sendMap["TIF"]; got != float64(TIFGtd) {
+		t.Fatalf("SendNewOrder JSON TIF=%v, want %d", got, TIFGtd)
+	}
+	if _, ok := sendMap["EventTerms"].(map[string]any); !ok {
+		t.Fatalf("SendNewOrder JSON missing EventTerms: %s", string(rawSendJSON))
+	}
+
+	if _, err := cli.OnAckNew(sendRes.OrderKey, "C-129-1", "VO-C129-1", 201); err != nil {
+		t.Fatalf("OnAckNew: %v", err)
+	}
+	cxlRes, err := cli.SendCancel("C-129-CXL", sendRes.OrderKey, 202)
+	if err != nil {
+		t.Fatalf("SendCancel: %v", err)
+	}
+	var cxlOut *Output
+	for i := range cxlRes.Outputs {
+		if cxlRes.Outputs[i].Kind == OutputKindEffect && cxlRes.Outputs[i].SubKind == EffectSendCancelRequest {
+			cxlOut = &cxlRes.Outputs[i]
+			break
+		}
+	}
+	if cxlOut == nil {
+		t.Fatalf("expected EffectSendCancelRequest")
+	}
+	rawCxlJSON, err := json.Marshal(*cxlOut)
+	if err != nil {
+		t.Fatalf("json.Marshal(SendCancelRequest): %v", err)
+	}
+	var cxlMap map[string]any
+	if err := json.Unmarshal(rawCxlJSON, &cxlMap); err != nil {
+		t.Fatalf("json.Unmarshal(SendCancelRequest): %v", err)
+	}
+	for _, field := range []string{"Side", "OrdType", "TIF", "EventTerms"} {
+		if _, exists := cxlMap[field]; exists {
+			t.Fatalf("SendCancelRequest JSON should omit %s, got %s", field, string(rawCxlJSON))
+		}
 	}
 }

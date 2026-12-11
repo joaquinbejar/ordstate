@@ -6,9 +6,14 @@ use pyo3::intern;
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyBytes, PyDict, PyList, PyString};
 
+use std::collections::HashSet;
 use std::sync::OnceLock;
 
 fn to_py_err<E: core::fmt::Display>(err: E) -> PyErr {
+    PyValueError::new_err(err.to_string())
+}
+
+fn to_py_err_with_create_hint<E: core::fmt::Display>(err: E) -> PyErr {
     let msg = err.to_string();
     if msg.contains("is finer than immutable order term scale") {
         return PyValueError::new_err(format!(
@@ -16,6 +21,63 @@ fn to_py_err<E: core::fmt::Display>(err: E) -> PyErr {
         ));
     }
     PyValueError::new_err(msg)
+}
+
+fn to_py_err_explicit_scale<E: core::fmt::Display>(err: E) -> PyErr {
+    let msg = err.to_string();
+    if msg.contains("is finer than immutable order term scale") {
+        return PyValueError::new_err(format!(
+            "{msg}; increase term_price_scale / term_qty_scale or pass values representable at the chosen scale"
+        ));
+    }
+    PyValueError::new_err(msg)
+}
+
+fn normalize_price_to_max_scale(
+    px: ordstate_core::types::fixed::Price,
+    target_scale: u8,
+) -> ordstate_core::types::fixed::Price {
+    let mut mantissa = px.mantissa();
+    let mut scale = px.scale();
+    while scale > target_scale && mantissa % 10 == 0 {
+        mantissa /= 10;
+        scale -= 1;
+    }
+    ordstate_core::types::fixed::Price::try_new(mantissa, scale).unwrap_or(px)
+}
+
+fn normalize_qty_to_max_scale(
+    qty: ordstate_core::types::fixed::Qty,
+    target_scale: u8,
+) -> ordstate_core::types::fixed::Qty {
+    let mut mantissa = qty.mantissa();
+    let mut scale = qty.scale();
+    while scale > target_scale && mantissa % 10 == 0 {
+        mantissa /= 10;
+        scale -= 1;
+    }
+    ordstate_core::types::fixed::Qty::try_new(mantissa, scale).unwrap_or(qty)
+}
+
+fn normalize_price_spec_to_max_scale(spec: PriceSpec, target_scale: u8) -> PriceSpec {
+    match spec {
+        PriceSpec::None => PriceSpec::None,
+        PriceSpec::Peg(mut peg) => {
+            peg.offset = peg
+                .offset
+                .map(|p| normalize_price_to_max_scale(p, target_scale));
+            PriceSpec::Peg(peg)
+        }
+        PriceSpec::Trail(mut trail) => {
+            if let TrailOffset::Absolute(p) = trail.offset {
+                trail.offset = TrailOffset::Absolute(normalize_price_to_max_scale(p, target_scale));
+            }
+            trail.limit_offset = trail
+                .limit_offset
+                .map(|p| normalize_price_to_max_scale(p, target_scale));
+            PriceSpec::Trail(trail)
+        }
+    }
 }
 
 fn bytes_to_py_str<'py>(py: Python<'py>, bytes: &[u8]) -> Bound<'py, PyString> {
@@ -1252,6 +1314,16 @@ impl OrderView {
         self.inner.user_data.0
     }
 
+    #[getter]
+    fn term_price_scale(&self) -> u8 {
+        self.inner.term_price_scale
+    }
+
+    #[getter]
+    fn term_qty_scale(&self) -> u8 {
+        self.inner.term_qty_scale
+    }
+
     fn __repr__(&self) -> String {
         format!(
             "OrderView(ord_status={:?}, side={:?}, ord_type={:?}, order_qty={}, cum_executed={}, leaves_qty={})",
@@ -1981,7 +2053,7 @@ fn client_output_to_dict<'py>(py: Python<'py>, out: &ClientOutput) -> PyResult<B
                 match replace_terms.new_price_spec {
                     FieldUpdate::Set(ps) => match price_spec_to_py(py, ps)? {
                         Some(dict) => dict.into_any().unbind(),
-                        None => py.None(),
+                        None => clear_singleton(py)?.into_any(),
                     },
                     FieldUpdate::Keep => py.None(),
                     FieldUpdate::Clear => clear_singleton(py)?.into_any(),
@@ -2308,6 +2380,29 @@ fn key_from_u64(v: u64) -> PyResult<OrderKey> {
 #[pyclass(module = "ordstate")]
 pub struct VenueRegistry {
     inner: ordstate_core::venue::VenueRegistry,
+    imported_keys: HashSet<u64>,
+}
+
+impl VenueRegistry {
+    fn map_order_err<E: core::fmt::Display>(&self, order_key: u64, err: E) -> PyErr {
+        if self.imported_keys.contains(&order_key) {
+            to_py_err(err)
+        } else {
+            to_py_err_with_create_hint(err)
+        }
+    }
+
+    fn map_cl_ord_err<E: core::fmt::Display>(&self, cl_ord_id: &ClOrdId, err: E) -> PyErr {
+        let is_imported = self
+            .inner
+            .resolve_cl_ord_id(cl_ord_id)
+            .is_some_and(|k| self.imported_keys.contains(&k.to_raw()));
+        if is_imported {
+            to_py_err(err)
+        } else {
+            to_py_err_with_create_hint(err)
+        }
+    }
 }
 
 #[pymethods]
@@ -2320,7 +2415,10 @@ impl VenueRegistry {
             |c| c.inner,
         );
         let inner = ordstate_core::venue::VenueRegistry::try_new(cfg).map_err(to_py_err)?;
-        Ok(Self { inner })
+        Ok(Self {
+            inner,
+            imported_keys: HashSet::new(),
+        })
     }
 
     fn __len__(&self) -> usize {
@@ -2398,6 +2496,11 @@ impl VenueRegistry {
         };
         let mut buf = [None; MAX_OUTPUTS_PER_CALL];
         let res = self.inner.apply(input, &mut buf).map_err(to_py_err)?;
+        if res.outcome == Outcome::Applied {
+            if let Some(k) = res.key {
+                self.imported_keys.insert(k.to_raw());
+            }
+        }
         pack_venue_result(py, res, &buf)
     }
 
@@ -2468,6 +2571,21 @@ impl VenueRegistry {
             }
             s
         });
+        let norm_limit_px = limit_px.map(|p| {
+            term_price_scale.map_or(p.inner, |s| normalize_price_to_max_scale(p.inner, s))
+        });
+        let norm_stop_px = stop_px.map(|p| {
+            term_price_scale.map_or(p.inner, |s| normalize_price_to_max_scale(p.inner, s))
+        });
+        let norm_price_spec = term_price_scale.map_or(parsed_price_spec, |s| {
+            normalize_price_spec_to_max_scale(parsed_price_spec, s)
+        });
+        let norm_qty =
+            term_qty_scale.map_or(qty.inner, |s| normalize_qty_to_max_scale(qty.inner, s));
+        let norm_display_qty = display_qty
+            .map(|q| term_qty_scale.map_or(q.inner, |s| normalize_qty_to_max_scale(q.inner, s)));
+        let norm_min_qty = min_qty
+            .map(|q| term_qty_scale.map_or(q.inner, |s| normalize_qty_to_max_scale(q.inner, s)));
         let input = VenueInput::ClientNewOrder {
             cl_ord_id: ClOrdId::try_new(cl_ord_id.as_bytes()).map_err(to_py_err)?,
             report_exec_id: ExecId::try_new(report_exec_id.as_bytes()).map_err(to_py_err)?,
@@ -2478,18 +2596,25 @@ impl VenueRegistry {
             exec_inst: ExecInstFlags(exec_inst),
             term_price_scale: px_scale,
             term_qty_scale: qty_scale,
-            qty: qty.inner,
-            limit_px: limit_px.map(|p| p.inner),
-            stop_px: stop_px.map(|p| p.inner),
-            display_qty: display_qty.map(|q| q.inner),
-            min_qty: min_qty.map(|q| q.inner),
-            price_spec: parsed_price_spec,
+            qty: norm_qty,
+            limit_px: norm_limit_px,
+            stop_px: norm_stop_px,
+            display_qty: norm_display_qty,
+            min_qty: norm_min_qty,
+            price_spec: norm_price_spec,
             expire_at: expire_at.map(Timestamp),
             user_data: UserData(user_data),
             ts: Timestamp(ts),
         };
         let mut buf = [None; MAX_OUTPUTS_PER_CALL];
-        let res = self.inner.apply(input, &mut buf).map_err(to_py_err)?;
+        let explicit_scale = term_price_scale.is_some() || term_qty_scale.is_some();
+        let res = self.inner.apply(input, &mut buf).map_err(|e| {
+            if explicit_scale {
+                to_py_err_explicit_scale(e)
+            } else {
+                to_py_err_with_create_hint(e)
+            }
+        })?;
         pack_venue_result(py, res, &buf)
     }
 
@@ -2551,7 +2676,10 @@ impl VenueRegistry {
             ts: Timestamp(ts),
         };
         let mut buf = [None; MAX_OUTPUTS_PER_CALL];
-        let res = self.inner.apply(input, &mut buf).map_err(to_py_err)?;
+        let res = self
+            .inner
+            .apply(input, &mut buf)
+            .map_err(|e| self.map_order_err(order_key, e))?;
         pack_venue_result(py, res, &buf)
     }
 
@@ -2649,9 +2777,10 @@ impl VenueRegistry {
         new_min_qty: Option<&Bound<'_, PyAny>>,
         new_price_spec: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Bound<'py, PyDict>> {
+        let orig_cl = ClOrdId::try_new(orig_cl_ord_id.as_bytes()).map_err(to_py_err)?;
         let input = VenueInput::ClientReplaceRequest {
             cl_ord_id: ClOrdId::try_new(cl_ord_id.as_bytes()).map_err(to_py_err)?,
-            orig_cl_ord_id: ClOrdId::try_new(orig_cl_ord_id.as_bytes()).map_err(to_py_err)?,
+            orig_cl_ord_id: orig_cl,
             report_exec_id: ExecId::try_new(report_exec_id.as_bytes()).map_err(to_py_err)?,
             new_qty: new_qty.inner,
             new_limit_px: parse_field_update_price(new_limit_px)?,
@@ -2663,7 +2792,10 @@ impl VenueRegistry {
             ts: Timestamp(ts),
         };
         let mut buf = [None; MAX_OUTPUTS_PER_CALL];
-        let res = self.inner.apply(input, &mut buf).map_err(to_py_err)?;
+        let res = self
+            .inner
+            .apply(input, &mut buf)
+            .map_err(|e| self.map_cl_ord_err(&orig_cl, e))?;
         pack_venue_result(py, res, &buf)
     }
 
@@ -2760,7 +2892,10 @@ impl VenueRegistry {
             ts: Timestamp(ts),
         };
         let mut buf = [None; MAX_OUTPUTS_PER_CALL];
-        let res = self.inner.apply(input, &mut buf).map_err(to_py_err)?;
+        let res = self
+            .inner
+            .apply(input, &mut buf)
+            .map_err(|e| self.map_order_err(order_key, e))?;
         pack_venue_result(py, res, &buf)
     }
 
@@ -2803,7 +2938,10 @@ impl VenueRegistry {
             ts: Timestamp(ts),
         };
         let mut buf = [None; MAX_OUTPUTS_PER_CALL];
-        let res = self.inner.apply(input, &mut buf).map_err(to_py_err)?;
+        let res = self
+            .inner
+            .apply(input, &mut buf)
+            .map_err(|e| self.map_order_err(order_key, e))?;
         pack_venue_result(py, res, &buf)
     }
 
@@ -2828,7 +2966,10 @@ impl VenueRegistry {
             ts: Timestamp(ts),
         };
         let mut buf = [None; MAX_OUTPUTS_PER_CALL];
-        let res = self.inner.apply(input, &mut buf).map_err(to_py_err)?;
+        let res = self
+            .inner
+            .apply(input, &mut buf)
+            .map_err(|e| self.map_order_err(order_key, e))?;
         pack_venue_result(py, res, &buf)
     }
 
@@ -2865,6 +3006,9 @@ impl VenueRegistry {
         };
         let mut buf = [None; MAX_OUTPUTS_PER_CALL];
         let res = self.inner.apply(input, &mut buf).map_err(to_py_err)?;
+        if res.outcome == Outcome::Applied {
+            self.imported_keys.remove(&order_key);
+        }
         pack_venue_result(py, res, &buf)
     }
 }
@@ -2873,6 +3017,17 @@ impl VenueRegistry {
 #[pyclass(module = "ordstate")]
 pub struct ClientRegistry {
     inner: ordstate_core::client::ClientRegistry,
+    adopted_keys: HashSet<u64>,
+}
+
+impl ClientRegistry {
+    fn map_order_err<E: core::fmt::Display>(&self, order_key: u64, err: E) -> PyErr {
+        if self.adopted_keys.contains(&order_key) {
+            to_py_err(err)
+        } else {
+            to_py_err_with_create_hint(err)
+        }
+    }
 }
 
 #[pymethods]
@@ -2885,7 +3040,10 @@ impl ClientRegistry {
             |c| c.inner,
         );
         let inner = ordstate_core::client::ClientRegistry::try_new(cfg).map_err(to_py_err)?;
-        Ok(Self { inner })
+        Ok(Self {
+            inner,
+            adopted_keys: HashSet::new(),
+        })
     }
 
     fn __len__(&self) -> usize {
@@ -3016,6 +3174,21 @@ impl ClientRegistry {
             }
             s
         });
+        let norm_limit_px = limit_px.map(|p| {
+            term_price_scale.map_or(p.inner, |s| normalize_price_to_max_scale(p.inner, s))
+        });
+        let norm_stop_px = stop_px.map(|p| {
+            term_price_scale.map_or(p.inner, |s| normalize_price_to_max_scale(p.inner, s))
+        });
+        let norm_price_spec = term_price_scale.map_or(parsed_price_spec, |s| {
+            normalize_price_spec_to_max_scale(parsed_price_spec, s)
+        });
+        let norm_qty =
+            term_qty_scale.map_or(qty.inner, |s| normalize_qty_to_max_scale(qty.inner, s));
+        let norm_display_qty = display_qty
+            .map(|q| term_qty_scale.map_or(q.inner, |s| normalize_qty_to_max_scale(q.inner, s)));
+        let norm_min_qty = min_qty
+            .map(|q| term_qty_scale.map_or(q.inner, |s| normalize_qty_to_max_scale(q.inner, s)));
         let input = ClientInput::SendNew {
             cl_ord_id: ClOrdId::try_new(cl_ord_id.as_bytes()).map_err(to_py_err)?,
             instrument_id: InstrumentId::try_new(instrument_id.as_bytes()).map_err(to_py_err)?,
@@ -3025,18 +3198,29 @@ impl ClientRegistry {
             exec_inst: ExecInstFlags(exec_inst),
             term_price_scale: px_scale,
             term_qty_scale: qty_scale,
-            qty: to_non_zero_qty(qty)?,
-            limit_px: limit_px.map(|p| p.inner),
-            stop_px: stop_px.map(|p| p.inner),
-            display_qty: display_qty.map(to_non_zero_qty).transpose()?,
-            min_qty: min_qty.map(to_non_zero_qty).transpose()?,
-            price_spec: parsed_price_spec,
+            qty: NonZeroQty::try_from_qty(norm_qty).map_err(to_py_err)?,
+            limit_px: norm_limit_px,
+            stop_px: norm_stop_px,
+            display_qty: norm_display_qty
+                .map(|q| NonZeroQty::try_from_qty(q).map_err(to_py_err))
+                .transpose()?,
+            min_qty: norm_min_qty
+                .map(|q| NonZeroQty::try_from_qty(q).map_err(to_py_err))
+                .transpose()?,
+            price_spec: norm_price_spec,
             expire_at: expire_at.map(Timestamp),
             user_data: UserData(user_data),
             ts: Timestamp(ts),
         };
         let mut buf = [None; MAX_OUTPUTS_PER_CALL];
-        let res = self.inner.apply(input, &mut buf).map_err(to_py_err)?;
+        let explicit_scale = term_price_scale.is_some() || term_qty_scale.is_some();
+        let res = self.inner.apply(input, &mut buf).map_err(|e| {
+            if explicit_scale {
+                to_py_err_explicit_scale(e)
+            } else {
+                to_py_err_with_create_hint(e)
+            }
+        })?;
         pack_client_result(py, res, &buf)
     }
 
@@ -3248,7 +3432,10 @@ impl ClientRegistry {
             ts: Timestamp(ts),
         };
         let mut buf = [None; MAX_OUTPUTS_PER_CALL];
-        let res = self.inner.apply(input, &mut buf).map_err(to_py_err)?;
+        let res = self
+            .inner
+            .apply(input, &mut buf)
+            .map_err(|e| self.map_order_err(order_key, e))?;
         pack_client_result(py, res, &buf)
     }
 
@@ -3312,7 +3499,10 @@ impl ClientRegistry {
             ts: Timestamp(ts),
         };
         let mut buf = [None; MAX_OUTPUTS_PER_CALL];
-        let res = self.inner.apply(input, &mut buf).map_err(to_py_err)?;
+        let res = self
+            .inner
+            .apply(input, &mut buf)
+            .map_err(|e| self.map_order_err(order_key, e))?;
         pack_client_result(py, res, &buf)
     }
 
@@ -3454,7 +3644,10 @@ impl ClientRegistry {
             ts: Timestamp(ts),
         };
         let mut buf = [None; MAX_OUTPUTS_PER_CALL];
-        let res = self.inner.apply(input, &mut buf).map_err(to_py_err)?;
+        let res = self
+            .inner
+            .apply(input, &mut buf)
+            .map_err(|e| self.map_order_err(order_key, e))?;
         pack_client_result(py, res, &buf)
     }
 
@@ -3670,6 +3863,11 @@ impl ClientRegistry {
         };
         let mut buf = [None; MAX_OUTPUTS_PER_CALL];
         let res = self.inner.apply(input, &mut buf).map_err(to_py_err)?;
+        if res.outcome == Outcome::Applied {
+            if let Some(k) = res.key {
+                self.adopted_keys.insert(k.to_raw());
+            }
+        }
         pack_client_result(py, res, &buf)
     }
 
@@ -3758,6 +3956,9 @@ impl ClientRegistry {
         };
         let mut buf = [None; MAX_OUTPUTS_PER_CALL];
         let res = self.inner.apply(input, &mut buf).map_err(to_py_err)?;
+        if res.outcome == Outcome::Applied {
+            self.adopted_keys.remove(&order_key);
+        }
         pack_client_result(py, res, &buf)
     }
 }

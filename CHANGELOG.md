@@ -4,9 +4,9 @@ All notable changes to `ordstate` are documented in this file.
 
 ## [1.3.0] - 2026-12-11
 
-Feature, hardening, and polyglot parity release on **C ABI `1.0`** and **Replay Schema `v4`** (MSRV **Rust `1.90.0`**), resolving **#50–#105** across every crate and binding.
+Feature, hardening, and polyglot parity release on **C ABI `1.0`** and **Replay Schema `v4`** (MSRV **Rust `1.90.0`**), resolving **#50–#132** across every crate and binding.
 
-### Breaking / Migration Notes (#62, #92, #98, #111, #121)
+### Breaking / Migration Notes (#62, #92, #98, #107, #108, #111, #114–#119, #121, #129, #130)
 **C ABI `1.0`** remains binary-compatible with `1.0.0`–`1.2.1`, and `ordstate-core` retains Rust API compatibility with the following behaviour changes:
 - **Behaviour changes in `ordstate-core`**:
   - **Replay Schema `v4` (`REPLAY_SCHEMA_VERSION = 4`, #98)**: Explicitly rejects `v0`–`v3` (`1.0.0`–`1.2.1`) input logs with `ReplayError::UnsupportedSchemaVersion { found: 3, expected: 4 }` before mutating state because reducer state transitions changed (e.g., #82 clears pending requests/aliases on non-authoritative closing snapshots).
@@ -16,18 +16,29 @@ Feature, hardening, and polyglot parity release on **C ABI `1.0`** and **Replay 
   - `ContingentOrchestrator::with_id_prefix`, `ContingentOrchestrator::with_config`, `MultiLegTracker::with_id_prefix`, and `MultiLegTracker::with_config` now return `Result<Self, _>` and reject empty prefixes or prefixes longer than 17 bytes (orchestrator) / 22 bytes (multi-leg) (#61).
   - `OrchestratorConfig` and `MultiLegConfig` added `max_cancel_retries: u32` (#58).
   - `LegState` and `MultiLegLegState` added `cancel_pending_observed: bool`, `cancel_retry_count: u32`, and `cancel_failed: bool` (#58).
-  - `GroupStatus` added `Degraded` (#59); `ContingentEvent` added `ProtectiveLegClosed`, `CancelFailed`, and `StopTriggerDeferred` (#58, #59, #76); `MultiLegEvent` added `CancelFailed` (#58, #87); `MultiLegError` added `TooManyLegs { count, max }` (`MAX_MULTILEG_LEGS = 65_535`).
+  - `LegState` additionally gained ten public fields (`blueprint_display_qty`, `blueprint_min_qty`, `active_display_qty`, `active_min_qty`, `confirmed_qty`, `resize_requested_qty`, `resize_pending_observed`, `resize_retry_count`, `resize_failed`, `last_failed_resize_qty`) and `ContingentGroup` gained `over_exec_notified_qty`: breaking for downstream code that constructs these structs directly with literal syntax (#107, #116, #118).
+  - `ContingentAction::ResizeOrder` now carries `new_display_qty: FieldUpdate<NonZeroQty>` and `new_min_qty: FieldUpdate<NonZeroQty>` (#118).
+  - `GroupStatus` added `Degraded` (#59); `ContingentEvent` added `ProtectiveLegClosed`, `CancelFailed`, `StopTriggerDeferred`, `ResizeRejected`, and `ResizeFailed` (#58, #59, #76, #107); `MultiLegEvent` added `CancelFailed` (#58, #87); `MultiLegError` added `TooManyLegs { count, max }` (`MAX_MULTILEG_LEGS = 65_535`).
+  - Terminal status changes: groups that previously ended `Completed` or `Canceled` with unequal entry/exit quantities now end `UnprotectedPosition` or `DualFillAnomaly` (#108, #117); `UnprotectedPosition` is emitted once per condition rather than repeated on each cancel retry (#116).
+  - Hosts that do not feed pending-replace views into `ContingentOrchestrator` must call `ContingentOrchestrator::on_resize_rejected` so rejected exit resizes are observed and retried/reported (#107).
 - **`ordstate-orderbook`**:
   - `BridgeError` added `OrderRejected(OrdRejReason)` (#88).
+  - Passive orders that cannot acquire shared ledger capacity are now rejected with `BridgeError::LedgerCapacityExceeded` instead of returning `Ok` in an already-canceled state (#115).
+  - `register_oco` now returns `BridgeError::Unsupported` when both legs already violate the OCO policy (#114).
 - **`ordstate-py`**:
   - `OrderSnapshot(..., cum_qty)`, `ClientRegistry.on_order_snapshot(..., authoritative)`, `ClientRegistry.on_cancel_reject(..., response_to)`, and `VenueRegistry.engine_bust` / `engine_correct(..., *, reopen)` are now required parameters without unsafe defaults (#65, #86).
   - Empty identifiers (`""`) now raise `ValueError`, and unknown keys in `price_spec` dicts raise `ValueError` (#86).
+  - The flat replace keys of `send_replace_request` outputs (`new_limit_px`, `new_stop_px`, `new_expire_at`, `new_display_qty`, `new_min_qty`, and `new_price_spec` for both `CLEAR` and `Set(None)`) now carry `CLEAR` instead of `None` when clearing a field (behaviour change for hosts that treated `None` as "clear or keep"; #119, #129).
 
 ### Added
-- **`ordstate-go`**: Full `PriceSpec` (`Trail`/`Peg`) support on `VenueNewOrder` and `ClientNewOrder`, `ObsBoundary` support across `OrderSnapshot` (import/export) and client fact inputs (#99), `ClientExecution` / `OnExecutionReport` with explicit `FreshnessProven` and broker-reported totals (#103), plus complete lifecycle coverage (`lifecycle.go`) across `VenueRegistry` and `ClientRegistry` with full `Output` payload decoding and enriched `OrderView` (#90).
-- **`ordstate-py`**: Tri-state `CLEAR` sentinel for `client_replace_request`, `send_replace`, and `on_replaced` (`display_qty`, `min_qty`, `expire_at`, `price_spec`) and for `on_restated` (`new_display_qty`, `new_min_qty`, `new_price_spec`) (#85, #121); `ObsBoundary` class and optional `obs_boundary` parameter across `OrderSnapshot` (including `export_order`) and client facts (#102); `price_spec` support across inputs/views/terms, full `replace_terms` in `send_replace_request`, scale-normalized `__hash__`/pickle/copy on `Price` & `Qty`, and complete `_ordstate.pyi` type stubs (#66, #86).
-- **`ordstate-contingent`**: `MAX_MULTILEG_LEGS` (`65_535`) bound and `MultiLegTracker::on_cancel_rejected_with_event` + `drain_pending_events()` (#87).
+- **`ordstate-go`**: Full `PriceSpec` (`Trail`/`Peg`) support on `VenueNewOrder` and `ClientNewOrder`, `ObsBoundary` support across `OrderSnapshot` (import/export) and client fact inputs (#99), `ClientExecution` / `OnExecutionReport` with explicit `FreshnessProven` and broker-reported totals (#103), complete lifecycle coverage (`lifecycle.go`) across `VenueRegistry` and `ClientRegistry` (#90), full `Output` payload decoding (anomaly quantities, `Side`/`OrdType`/`TIF`, tri-state `ReplaceTerms`, `ReqKind`, `AliasCollision`), `Output.EventTerms()` on-demand arena decoder, `Output.MarshalJSON()` (omitting inapplicable `Side`/`OrdType`/`TIF` and embedding decoded `EventTerms`), and complete `OrderView` field parity including term/accepted/accounting scales and remaining capacities (#109, #120, #129).
+- **`ordstate-py`**: Tri-state `CLEAR` sentinel and exported `_ClearType` with `copy`/`deepcopy`/`pickle` support across `client_replace_request`, `send_replace`, `on_replaced`, and `on_restated` (#85, #119, #121); `ObsBoundary` class and optional `obs_boundary` parameter across `OrderSnapshot` (including `export_order`) and client facts (#102); `price_spec` support across inputs/views/terms, full `replace_terms` in `send_replace_request`, `OrderView.term_price_scale` / `OrderView.term_qty_scale` getters (#129), scale-normalized `__hash__`/copy/pickle (all protocols `0..=5`) on `Price` & `Qty` (#119), and complete `_ordstate.pyi` type stubs (#66, #86).
+- **`ordstate-contingent`**: `ContingentOrchestrator::on_resize_rejected`, `ContingentEvent::ResizeRejected` / `ResizeFailed` (#107), `MAX_MULTILEG_LEGS` (`65_535`) bound, and `MultiLegTracker::on_cancel_rejected_with_event` + `drain_pending_events()` (#87).
 - **`ordstate-orderbook`**: Deterministic `BridgeClock` + `expire_due(now)` with buffered exactly-once expiry delivery across failed calls, `try_new_with_id_prefix`, `drain_pending_events()`, and dedicated CI job (`OrderBook-rs bridge`) in `.github/workflows/ci.yml` (#54, #55, #77).
+
+### Performance
+- **`ordstate-orderbook`**: Passive order submission no longer scales linearly with resting price-level depth (`O(1)` fast path vs previous `O(depth)` scan, #113).
+- **`ordstate-go`**: Single per-call arena string copy and lazy on-demand `EventTerms` decoding eliminate hot-path term allocations and update the Go hot-path throughput/allocation numbers in `BENCHMARKS.md` (#120).
 
 ### Fixed
 - **`ordstate-core` & `ordstate-ffi`**:
@@ -41,11 +52,17 @@ Feature, hardening, and polyglot parity release on **C ABI `1.0`** and **Replay 
   - Allowed negative notional on `VenueImportOrder` so credit-spread / negative-price snapshots round-trip cleanly through `export_order` → `VenueImportOrder` (#110).
   - Replaced the `O(max_aliases_per_order)` retired-alias ring duplicate scan with an `O(1)` hash-table flag check, optimized `purge_order` to `O(retired_len)`, and surfaced exact `RegistryConfig` limit names in validation errors and C ABI creation diagnostics (#111).
   - Made `ClientRegistry` execution/correction notional widening order-independent across disparate price scales, stopped `AdoptOrder` from widening `term_price_scale` to `avg_px.scale()`, and emitted `Gap` + `AllOrNonePartialClosure` on non-authoritative closing `OnOrderSnapshot` (#112).
-  - Updated `README.md`, `ordstate-go/README.md`, `REPLAY_SCHEMA_VERSION` rustdoc, and `CHANGELOG.md` for `1.3.0` (#121).
+  - Updated `README.md`, `ordstate-go/README.md`, `REPLAY_SCHEMA_VERSION` rustdoc, and `CHANGELOG.md` for `1.3.0` (#121, #130).
+  - Avoided repeating `Gap` / `AllOrNonePartialClosure` on identical non-authoritative snapshots, fixed `Gap` calculation after a cum-baseline reset, and preserved finer-scale `cum` values (#132).
 - **`ordstate-contingent`**:
   - Kept `TriggerPolicy::OnFirstFill` groups alive while `Entry` remains open, resized exits down on trade busts, and clamped `display_qty`/`min_qty` (#57); observed `has_pending_cancel` before retrying and bounded retries (#58); fixed `OnFullFill` OCO single-leg fill during `cancel_group` and single protective leg closure (`Degraded`) (#59); processed post-terminal trade busts/price corrections in `MultiLegTracker` (#60); validated `id_prefix` atomically (#61); covered partially filled protective exit cancel, entry bust below exit fills, and `cancel_group` with filled entry (#78); aligned `LeggedOut` terminal/purge semantics and coalesced cancel-reject retry (#87); canceled open OTO/Bracket exits on entry bust to zero under `OnFirstFill` and resized/canceled exits on entry busts under `OnFullFill` (#105).
+  - Tracked and retried/reported rejected exit resizes (`on_resize_rejected`, `ResizeRejected`, `ResizeFailed`, #107); reported `UnprotectedPosition` / `DualFillAnomaly` when `OnFullFill` exits close partially filled or fills arrive during `cancel_group` / after entry bust to zero (#108, #117); deduplicated `UnprotectedPosition` notifications across cancel retries (#116); carried `new_display_qty` and `new_min_qty` on `ResizeOrder` (#118); serialized pending exit resizes while a replace is in flight (#125); avoided false-positive `UnprotectedPosition` on flat-ending groups and duplicate over-execution events (#127).
 - **`ordstate-orderbook`**:
   - Routed IOC limits through `OrderBook::match_limit_order` (#50); exact price-time FIFO index in `preflight_match_capacity` with lazy level walking, per-trade iceberg replenishment priority tracking (#101), O(1) non-crossing fast path, indexed stop lookups, and `allow_venue_ledger_eviction` degradable-history alignment (#51, #56, #73, #89); `ResizeOrder` cascade handling (#52); isolated stop/child cascade failures without orphaning sibling legs (#53, #74); isolated internal cancel/replace IDs (#54); auto-canceled ledger-exhausted resting makers, switched icebergs to `ReserveOrder`, and emitted `StopTriggerDeferred` (#76); triggered immediate cascades on `register_*` for pre-filled legs (#77); surfaced registry rejects as `BridgeError::OrderRejected` (#88).
+  - Rejected passive orders with `BridgeError::LedgerCapacityExceeded` when ledger capacity is exhausted (#115); seeded `register_multileg` legs from existing fills with atomic rollback on seed failure (#114, #126); prevented brackets from submitting a sibling exit after the first exit already closed the position and ensured stop-loss registration / event preservation in `register_bracket` (#114, #131).
+- **`ordstate-go` & `ordstate-py`**:
+  - Populated `Output.OrdType` and `Output.TIF` on `EmitExecReport` when event terms are present and implemented `Output.MarshalJSON()` so JSON logging never emits misleading zero `Side`/`OrdType`/`TIF` or drops `EventTerms` (#129).
+  - Scoped `ordstate-py` scale-error hints so `term_price_scale` / `term_qty_scale` guidance is shown only where applicable (not on adopted/imported orders), normalized trailing decimal zeros when an explicit scale is passed, exposed `OrderView.term_price_scale` / `OrderView.term_qty_scale`, and mapped `new_price_spec` `Set(None)` to `CLEAR` on flat `send_replace_request` dicts (#119, #129).
 
 ## [1.2.1] - 2026-12-10
 

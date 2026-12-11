@@ -1308,3 +1308,163 @@ def test_issue_119_scale_error_mentions_explicit_term_scales():
     ven.engine_accept_new(k2, "E119-2", "VV119-2", ts=5)
     fill = ven.engine_fill(k2, "F119-2", Qty.from_str("40.5"), Price.from_str("100.50"), ts=6)
     assert fill["outcome"]["kind"] == "applied"
+
+
+def test_issue_129_order_view_exposes_term_scales():
+    cli = ClientRegistry(RegistryConfig(max_orders=16))
+    r = cli.send_new(
+        cl_ord_id="C129-S1",
+        instrument_id="AAPL",
+        side="buy",
+        ord_type="limit",
+        tif="gtc",
+        qty=Qty.from_str("100"),
+        limit_px=Price.from_str("101.25"),
+        ts=1,
+    )
+    k = r["outputs"][0]["order_key"]
+    view = cli.get_order(k)
+    assert view.term_price_scale == 2
+    assert view.term_qty_scale == 0
+
+    r2 = cli.send_new(
+        cl_ord_id="C129-S2",
+        instrument_id="AAPL",
+        side="buy",
+        ord_type="limit",
+        tif="gtc",
+        qty=Qty.from_str("100"),
+        limit_px=Price.from_str("101"),
+        term_price_scale=4,
+        term_qty_scale=3,
+        ts=2,
+    )
+    k2 = r2["outputs"][0]["order_key"]
+    view2 = cli.get_order(k2)
+    assert view2.term_price_scale == 4
+    assert view2.term_qty_scale == 3
+
+
+def test_issue_129_scale_error_hint_context_and_trailing_zeros():
+    cli = ClientRegistry(RegistryConfig(max_orders=16))
+
+    # 1. Trailing zeros with explicit term_price_scale / term_qty_scale are normalized.
+    r = cli.send_new(
+        cl_ord_id="C129-TZ1",
+        instrument_id="AAPL",
+        side="buy",
+        ord_type="limit",
+        tif="gtc",
+        qty=Qty.from_str("10.50"),
+        limit_px=Price.from_str("101.50"),
+        term_price_scale=1,
+        term_qty_scale=1,
+        ts=1,
+    )
+    k = r["outputs"][0]["order_key"]
+    v = cli.get_order(k)
+    assert v.term_price_scale == 1
+    assert v.term_qty_scale == 1
+    assert v.limit_px == Price.from_str("101.5")
+    assert v.order_qty == Qty.from_str("10.5")
+
+    # 2. Genuinely finer precision when explicit scale was passed gives accurate guidance
+    #    (does NOT tell the caller to "pass explicit term_price_scale / term_qty_scale").
+    with pytest.raises(ValueError) as exc_explicit:
+        cli.send_new(
+            cl_ord_id="C129-TZ2",
+            instrument_id="AAPL",
+            side="buy",
+            ord_type="limit",
+            tif="gtc",
+            qty=Qty.from_str("10"),
+            limit_px=Price.from_str("101.55"),
+            term_price_scale=1,
+            ts=2,
+        )
+    msg_explicit = str(exc_explicit.value)
+    assert "is finer than immutable order term scale" in msg_explicit
+    assert "pass explicit" not in msg_explicit
+    assert "increase term_price_scale / term_qty_scale" in msg_explicit
+
+    # 3. Adopted order has no term_price_scale parameter: scale error omits the create-order hint.
+    snap = OrderSnapshot(
+        side="buy",
+        ord_type="limit",
+        tif="gtc",
+        order_qty=Qty.from_str("100"),
+        cum_qty=Qty.from_str("0"),
+        limit_px=Price.from_str("101"),
+    )
+    adopted = cli.adopt_order(
+        instrument_id="AAPL",
+        snapshot=snap,
+        ts=10,
+        cl_ord_id="C129-ADOPT",
+        venue_order_id="V129-ADOPT",
+    )
+    k_adopt = cli.resolve_cl_ord_id("C129-ADOPT")
+    assert k_adopt is not None
+    assert cli.get_order(k_adopt).term_price_scale == 0
+
+    with pytest.raises(ValueError) as exc_adopt:
+        cli.send_replace(
+            "C129-ADOPT-R1",
+            k_adopt,
+            Qty.from_str("100"),
+            11,
+            new_limit_px=Price.from_str("100.5"),
+        )
+    msg_adopt = str(exc_adopt.value)
+    assert "is finer than immutable order term scale" in msg_adopt
+    assert "term_price_scale" not in msg_adopt
+
+
+def test_issue_129_flat_new_price_spec_distinguishes_clear_from_keep():
+    cli = ClientRegistry(RegistryConfig(max_orders=16))
+    r = cli.send_new(
+        cl_ord_id="C129-PS1",
+        instrument_id="AAPL",
+        side="buy",
+        ord_type="limit",
+        tif="gtc",
+        qty=Qty.from_str("50"),
+        limit_px=Price.from_str("100.00"),
+        ts=1,
+    )
+    k = r["outputs"][0]["order_key"]
+    cli.on_ack_new(k, 2, cl_ord_id="C129-PS1", venue_order_id="V129-PS1")
+
+    # Keep: flat key is None, structured op is keep.
+    rep_keep = cli.send_replace("C129-PS-K", k, Qty.from_str("40"), 3)
+    out_keep = rep_keep["outputs"][0]
+    assert out_keep["new_price_spec"] is None
+    assert out_keep["replace_terms"]["new_price_spec"] == {"op": "keep"}
+
+    cli.on_replaced(k, Qty.from_str("40"), 4, req_cl_ord_id="C129-PS-K")
+
+    # Set(PriceSpec::None) via {"kind": "none"}: flat key is CLEAR (not None!), distinguishing from Keep.
+    rep_none = cli.send_replace(
+        "C129-PS-N",
+        k,
+        Qty.from_str("40"),
+        5,
+        new_price_spec={"kind": "none"},
+    )
+    out_none = rep_none["outputs"][0]
+    assert out_none["new_price_spec"] is CLEAR
+    assert out_none["replace_terms"]["new_price_spec"] == {"op": "set", "value": None}
+
+    cli.on_replaced(k, Qty.from_str("40"), 6, req_cl_ord_id="C129-PS-N", new_price_spec=CLEAR)
+
+    # Clear via CLEAR sentinel: flat key is CLEAR, structured op is clear.
+    rep_clear = cli.send_replace(
+        "C129-PS-C",
+        k,
+        Qty.from_str("30"),
+        7,
+        new_price_spec=CLEAR,
+    )
+    out_clear = rep_clear["outputs"][0]
+    assert out_clear["new_price_spec"] is CLEAR
+    assert out_clear["replace_terms"]["new_price_spec"] == {"op": "clear"}
