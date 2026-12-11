@@ -3987,7 +3987,8 @@ impl ClientRegistry {
         debug_assert_eq!(preflight_hit, commit_hit);
         if has_proven_inclusion {
             if let Some(vid) = venue_order_id
-                && self.aliases.resolve_venue_order_id(&vid) == Some(key)
+                && next.active_venue_order_id != Some(vid)
+                && self.aliases.bind_venue_order_id(key, vid).is_ok()
             {
                 next.active_venue_order_id = Some(vid);
             }
