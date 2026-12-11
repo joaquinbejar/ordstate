@@ -2,8 +2,8 @@
 //! (`ordstate_contingent::MultiLegTracker`) driven by `ordstate_core::ClientRegistry`.
 
 use ordstate_contingent::{
-    LegId, MultiLegAction, MultiLegConfig, MultiLegError, MultiLegEvent, MultiLegLegSpec,
-    MultiLegStatus, MultiLegTracker,
+    LegId, MAX_MULTILEG_PREFIX_LEN, MultiLegAction, MultiLegConfig, MultiLegError, MultiLegEvent,
+    MultiLegLegSpec, MultiLegStatus, MultiLegTracker,
 };
 use ordstate_core::prelude::*;
 
@@ -753,7 +753,7 @@ fn issue_20_unchanged_updates_are_no_op_and_preserve_equivalence() {
 #[test]
 fn issue_27_and_28_multileg_cancel_reject_and_config_persistence() {
     let mut reg = ClientRegistry::try_new(RegistryConfig::for_orders(16, [0xA7; 16])).expect("reg");
-    let mut tracker1 = MultiLegTracker::with_id_prefix("ML1");
+    let mut tracker1 = MultiLegTracker::with_id_prefix("ML1").expect("valid prefix");
     let mut buf = [None; MAX_OUTPUTS_PER_CALL];
 
     let k0 = submit_and_ack(&mut reg, "M27-0", "SYM-A", Side::Buy, 10, 100, "V0", 1);
@@ -786,7 +786,7 @@ fn issue_27_and_28_multileg_cancel_reject_and_config_persistence() {
         other => panic!("expected CancelLeg, got {other:?}"),
     };
 
-    // SendCancel then OnCancelReject on k0.
+    // SendCancel (feed PendingCancel view so tracker observes cancel in flight), then OnCancelReject.
     let _ = reg
         .apply(
             ClientInput::SendCancel {
@@ -797,6 +797,9 @@ fn issue_27_and_28_multileg_cancel_reject_and_config_persistence() {
             &mut buf,
         )
         .expect("send cancel");
+    let _ = tracker1
+        .on_order_update(k0, &reg.get_order(k0).expect("v0 pending"))
+        .expect("update pending cancel");
     let _ = reg
         .apply(
             ClientInput::OnCancelReject {
@@ -839,7 +842,7 @@ fn issue_27_and_28_multileg_cancel_reject_and_config_persistence() {
 
     // Persisting config and restarting produces non-colliding IDs on the same registry.
     let saved: MultiLegConfig = tracker1.config();
-    let mut tracker2 = MultiLegTracker::with_config(saved);
+    let mut tracker2 = MultiLegTracker::with_config(saved).expect("valid config");
     let k2 = submit_and_ack(&mut reg, "M28-2", "SYM-A", Side::Buy, 10, 100, "V2", 20);
     let k3 = submit_and_ack(&mut reg, "M28-3", "SYM-B", Side::Sell, 10, 100, "V3", 21);
     let ml2 = tracker2
@@ -1080,4 +1083,353 @@ fn issue_30_scale_widening_and_exact_ratio_imbalance_detection() {
         MultiLegStatus::LeggedOut
     );
     tracker.purge_terminal(ml2).expect("purge ml2");
+}
+
+#[test]
+fn issue_58_multileg_no_spurious_latch_clear_and_bounded_cancel_retries() {
+    let mut reg = ClientRegistry::try_new(RegistryConfig::for_orders(16, [0x58; 16])).expect("reg");
+    let mut tracker = MultiLegTracker::with_config(MultiLegConfig {
+        id_prefix: String::from("ML58"),
+        next_id: 1,
+        next_cancel_seq: 1,
+        max_cancel_retries: 2,
+    })
+    .expect("valid config");
+    let mut buf = [None; MAX_OUTPUTS_PER_CALL];
+
+    let k0 = submit_and_ack(&mut reg, "M58-0", "SYM-A", Side::Buy, 10, 100, "V58-0", 1);
+    let k1 = submit_and_ack(&mut reg, "M58-1", "SYM-B", Side::Sell, 10, 100, "V58-1", 2);
+    let ml = tracker
+        .register_multileg(&[
+            MultiLegLegSpec {
+                order_key: k0,
+                instrument_id: inst("SYM-A"),
+                side: Side::Buy,
+                ratio: 1,
+                target_qty: nz_qty(10),
+            },
+            MultiLegLegSpec {
+                order_key: k1,
+                instrument_id: inst("SYM-B"),
+                side: Side::Sell,
+                ratio: 1,
+                target_qty: nz_qty(10),
+            },
+        ])
+        .expect("register");
+
+    let acts1 = tracker
+        .cancel_remaining_legs(ml, Timestamp(10))
+        .expect("cancel 1");
+    assert_eq!(acts1.len(), 2);
+    let mut cur_cxl_k0 = match &acts1[0] {
+        MultiLegAction::CancelLeg { req_cl_ord_id, .. } => *req_cl_ord_id,
+        other => panic!("expected CancelLeg, got {other:?}"),
+    };
+
+    // Part 1: Feeding k0's New view BEFORE SendCancel must NOT clear cancel_requested!
+    let ev_before = tracker
+        .on_order_update(k0, &reg.get_order(k0).expect("v0"))
+        .expect("update before send");
+    assert!(ev_before.is_empty());
+    let acts_dup = tracker
+        .cancel_remaining_legs(ml, Timestamp(11))
+        .expect("no dup cancel");
+    assert!(acts_dup.is_empty());
+
+    // Part 2: Reject cancel repeatedly -> bounded by max_cancel_retries (2), then CancelFailed.
+    let mut total_k0_cancels: u32 = 1;
+    let mut cancel_failed_events = Vec::new();
+    let mut ts = 20u64;
+    for _ in 0..8 {
+        let _ = reg
+            .apply(
+                ClientInput::SendCancel {
+                    req_cl_ord_id: cur_cxl_k0,
+                    target: OrderRef::Key(k0),
+                    ts: Timestamp(ts),
+                },
+                &mut buf,
+            )
+            .expect("send cancel");
+        let ev_p = tracker
+            .on_order_update(k0, &reg.get_order(k0).expect("v0p"))
+            .expect("update pending");
+        assert!(ev_p.is_empty());
+        ts += 1;
+
+        let _ = reg
+            .apply(
+                ClientInput::OnCancelReject {
+                    target: OrderRef::Key(k0),
+                    cl_ord_id: None,
+                    venue_order_id: None,
+                    obs_boundary: None,
+                    req_cl_ord_id: cur_cxl_k0,
+                    response_to: CxlRejResponseTo::Cancel,
+                    reason: CxlRejReason::BrokerOption,
+                    reported_status: None,
+                    venue_code: 0,
+                    ts: Timestamp(ts),
+                },
+                &mut buf,
+            )
+            .expect("reject cancel");
+        let ev_r = tracker
+            .on_order_update(k0, &reg.get_order(k0).expect("v0r"))
+            .expect("update reject");
+        cancel_failed_events.extend(ev_r);
+        ts += 1;
+
+        let next_acts = tracker
+            .cancel_remaining_legs(ml, Timestamp(ts))
+            .expect("retry cancel");
+        ts += 1;
+        if let Some(MultiLegAction::CancelLeg { req_cl_ord_id, .. }) = next_acts.first() {
+            total_k0_cancels += 1;
+            cur_cxl_k0 = *req_cl_ord_id;
+        } else {
+            break;
+        }
+    }
+
+    assert_eq!(total_k0_cancels, 3);
+    assert_eq!(
+        cancel_failed_events,
+        vec![MultiLegEvent::CancelFailed {
+            multi_leg_id: ml,
+            leg_id: LegId(0),
+            order_key: k0,
+            attempts: 3,
+        }]
+    );
+    assert!(!tracker.on_cancel_rejected(k0));
+}
+
+#[test]
+fn issue_60_multileg_updates_after_terminal_trade_bust_and_price_correction() {
+    let mut reg = ClientRegistry::try_new(RegistryConfig::for_orders(16, [0x60; 16])).expect("reg");
+    let mut tracker = MultiLegTracker::new();
+    let mut buf = [None; MAX_OUTPUTS_PER_CALL];
+
+    // Part 1: Trade bust after MultiLegFilled reopens strategy and reports RatioImbalance.
+    let ka = submit_and_ack(&mut reg, "M60-A", "SYM-A", Side::Buy, 10, 100, "V60-A", 1);
+    let kb = submit_and_ack(&mut reg, "M60-B", "SYM-B", Side::Sell, 10, 105, "V60-B", 2);
+    let ml1 = tracker
+        .register_multileg(&[
+            MultiLegLegSpec {
+                order_key: ka,
+                instrument_id: inst("SYM-A"),
+                side: Side::Buy,
+                ratio: 1,
+                target_qty: nz_qty(10),
+            },
+            MultiLegLegSpec {
+                order_key: kb,
+                instrument_id: inst("SYM-B"),
+                side: Side::Sell,
+                ratio: 1,
+                target_qty: nz_qty(10),
+            },
+        ])
+        .expect("register 1");
+
+    fill(&mut reg, ka, "E60-A", 10, 100, 10);
+    let _ = tracker
+        .on_order_update(ka, &reg.get_order(ka).expect("va"))
+        .expect("ua");
+    fill(&mut reg, kb, "E60-B", 10, 105, 11);
+    let ev_filled = tracker
+        .on_order_update(kb, &reg.get_order(kb).expect("vb"))
+        .expect("ub");
+    assert!(ev_filled.contains(&MultiLegEvent::MultiLegFilled { multi_leg_id: ml1 }));
+    assert_eq!(
+        tracker.get(ml1).expect("ml1").status,
+        MultiLegStatus::Filled
+    );
+
+    // Bust leg B's fill via OnTradeCancel -> registry leg B is New, cum=0.
+    let _ = reg
+        .apply(
+            ClientInput::OnTradeCancel {
+                target: OrderRef::Key(kb),
+                cl_ord_id: None,
+                venue_order_id: None,
+                obs_boundary: None,
+                exec_id: exec("E60-B-BUST"),
+                exec_ref_id: exec("E60-B"),
+                rev_num: None,
+                reported_cum: None,
+                reported_leaves: None,
+                reported_status: None,
+                freshness_proven: false,
+                predecessor_proven: false,
+                ts: Timestamp(12),
+            },
+            &mut buf,
+        )
+        .expect("trade cancel");
+    let vb = reg.get_order(kb).expect("vb busted");
+    assert_eq!(vb.ord_status, OrdStatus::New);
+    assert_eq!(vb.cum_executed.mantissa(), 0);
+
+    let ev_bust = tracker.on_order_update(kb, &vb).expect("update after bust");
+    assert_eq!(
+        ev_bust,
+        vec![MultiLegEvent::RatioImbalance {
+            multi_leg_id: ml1,
+            min_units: 0,
+            max_units: 10,
+        }]
+    );
+    let snap = tracker.get(ml1).expect("ml1");
+    assert_eq!(snap.status, MultiLegStatus::PartiallyFilled);
+    assert_eq!(snap.legs[1].cum_qty_raw, 0);
+    assert!(!snap.is_ratio_balanced());
+
+    // Part 2: Price correction after MultiLegFilled updates avg_px and signed_net_notional_raw
+    // without emitting duplicate MultiLegFilled.
+    let kc = submit_and_ack(&mut reg, "M60-C", "SYM-A", Side::Buy, 10, 100, "V60-C", 20);
+    let kd = submit_and_ack(&mut reg, "M60-D", "SYM-B", Side::Sell, 10, 105, "V60-D", 21);
+    let ml2 = tracker
+        .register_multileg(&[
+            MultiLegLegSpec {
+                order_key: kc,
+                instrument_id: inst("SYM-A"),
+                side: Side::Buy,
+                ratio: 1,
+                target_qty: nz_qty(10),
+            },
+            MultiLegLegSpec {
+                order_key: kd,
+                instrument_id: inst("SYM-B"),
+                side: Side::Sell,
+                ratio: 1,
+                target_qty: nz_qty(10),
+            },
+        ])
+        .expect("register 2");
+
+    fill(&mut reg, kc, "E60-C", 10, 100, 22);
+    let _ = tracker
+        .on_order_update_with_notional(
+            kc,
+            &reg.get_order(kc).expect("vc"),
+            reg.order_notional(kc).expect("nc"),
+        )
+        .expect("uc");
+    fill(&mut reg, kd, "E60-D", 10, 105, 23);
+    let _ = tracker
+        .on_order_update_with_notional(
+            kd,
+            &reg.get_order(kd).expect("vd"),
+            reg.order_notional(kd).expect("nd"),
+        )
+        .expect("ud");
+    assert_eq!(
+        tracker.get(ml2).expect("ml2").status,
+        MultiLegStatus::Filled
+    );
+    assert_eq!(
+        tracker.get(ml2).expect("ml2").signed_net_notional_raw(),
+        Some(50)
+    );
+
+    // Price correction on leg D from 105 to 112 (net notional changes from +50 to +120).
+    let _ = reg
+        .apply(
+            ClientInput::OnTradeCorrect {
+                target: OrderRef::Key(kd),
+                cl_ord_id: None,
+                venue_order_id: None,
+                obs_boundary: None,
+                exec_id: exec("E60-D-CORR"),
+                exec_ref_id: exec("E60-D"),
+                rev_num: None,
+                new_qty: nz_qty(10),
+                new_px: px(112),
+                reported_cum: None,
+                reported_leaves: None,
+                reported_status: None,
+                freshness_proven: false,
+                predecessor_proven: false,
+                ts: Timestamp(24),
+            },
+            &mut buf,
+        )
+        .expect("trade correct");
+    let ev_corr = tracker
+        .on_order_update_with_notional(
+            kd,
+            &reg.get_order(kd).expect("vd corr"),
+            reg.order_notional(kd).expect("nd corr"),
+        )
+        .expect("ud corr");
+    assert!(ev_corr.is_empty());
+    let snap2 = tracker.get(ml2).expect("ml2");
+    assert_eq!(snap2.status, MultiLegStatus::Filled);
+    assert_eq!(snap2.legs[1].avg_px, Some(px(112)));
+    assert_eq!(snap2.signed_net_notional_raw(), Some(120));
+}
+
+#[test]
+fn issue_61_multileg_validates_id_prefix_at_construction() {
+    let err = MultiLegTracker::with_id_prefix("x".repeat(60)).expect_err("prefix too long");
+    assert_eq!(
+        err,
+        MultiLegError::Id(IdError::IdTooLong {
+            len: 60,
+            max: MAX_MULTILEG_PREFIX_LEN,
+        })
+    );
+
+    let empty_err = MultiLegTracker::with_id_prefix("").expect_err("empty prefix");
+    assert_eq!(
+        empty_err,
+        MultiLegError::Id(IdError::EmptyId { field: "id_prefix" })
+    );
+
+    let cfg_err = MultiLegTracker::with_config(MultiLegConfig {
+        id_prefix: "x".repeat(MAX_MULTILEG_PREFIX_LEN + 1),
+        ..Default::default()
+    })
+    .expect_err("config prefix too long");
+    assert!(matches!(
+        cfg_err,
+        MultiLegError::Id(IdError::IdTooLong { .. })
+    ));
+
+    // Max-length prefix with u64::MAX counters still fits within 64-byte ClOrdId!
+    let mut reg = ClientRegistry::try_new(RegistryConfig::for_orders(8, [0x61; 16])).expect("reg");
+    let mut tracker = MultiLegTracker::with_config(MultiLegConfig {
+        id_prefix: "m".repeat(MAX_MULTILEG_PREFIX_LEN),
+        next_id: u64::MAX,
+        next_cancel_seq: u64::MAX,
+        max_cancel_retries: 3,
+    })
+    .expect("max-len prefix valid");
+    let k0 = submit_and_ack(&mut reg, "M61-0", "SYM-A", Side::Buy, 10, 100, "V61-0", 1);
+    let k1 = submit_and_ack(&mut reg, "M61-1", "SYM-B", Side::Sell, 10, 100, "V61-1", 2);
+    let ml = tracker
+        .register_multileg(&[
+            MultiLegLegSpec {
+                order_key: k0,
+                instrument_id: inst("SYM-A"),
+                side: Side::Buy,
+                ratio: 1,
+                target_qty: nz_qty(10),
+            },
+            MultiLegLegSpec {
+                order_key: k1,
+                instrument_id: inst("SYM-B"),
+                side: Side::Sell,
+                ratio: 1,
+                target_qty: nz_qty(10),
+            },
+        ])
+        .expect("register");
+    let acts = tracker
+        .cancel_remaining_legs(ml, Timestamp(3))
+        .expect("cancel fits 64 bytes");
+    assert_eq!(acts.len(), 2);
 }
