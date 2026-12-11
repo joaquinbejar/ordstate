@@ -1535,3 +1535,141 @@ fn eviction_enabled_allows_crossing_matches_beyond_max_execs_per_order() {
     assert!(mv.history_incomplete);
     assert_eq!(venue.book().best_ask(), None);
 }
+
+#[test]
+fn failed_calls_preserve_confirmed_expiry_events_for_exactly_once_delivery() {
+    // 1. Pre-validation failure (empty ClOrdId) must not expire orders or drop events.
+    let mut v1 = OrderBookVenue::try_new("AAPL", 0, 0, RegistryConfig::for_orders(16, [0xE2; 16]))
+        .expect("venue");
+    let a1 = v1
+        .submit_limit_with_expiry(
+            "GTD-A1",
+            Side::Sell,
+            1,
+            100,
+            TimeInForce::Gtd,
+            Some(Timestamp(5)),
+            Timestamp(1),
+        )
+        .expect("a1");
+    let b1 = v1
+        .submit_limit_with_expiry(
+            "GTD-B1",
+            Side::Sell,
+            1,
+            101,
+            TimeInForce::Gtd,
+            Some(Timestamp(5)),
+            Timestamp(1),
+        )
+        .expect("b1");
+    let g1 = v1
+        .register_oco(a1.order_key, b1.order_key, OcoCancelPolicy::OnFirstFill)
+        .expect("oco");
+
+    let err = v1
+        .submit_market("", Side::Buy, 1, Timestamp(5))
+        .expect_err("empty id must fail");
+    assert!(matches!(err, BridgeError::Id(_)));
+
+    // Calling expire_due(5) delivers GroupCanceled exactly once.
+    let (c_ev, _) = v1.expire_due(Timestamp(5)).expect("expire");
+    assert_eq!(c_ev, vec![ContingentEvent::GroupCanceled { group_id: g1 }]);
+    let (c_ev_again, _) = v1.expire_due(Timestamp(5)).expect("expire again");
+    assert!(c_ev_again.is_empty());
+
+    // 2. Post-validation failure (capacity rejection after expire_due_internal confirmed expiry)
+    //    must buffer the confirmed expiry event and deliver it on the next expire_due call.
+    let mut cfg = RegistryConfig::for_orders(2, [0xE3; 16]);
+    cfg.max_execs_per_order = 1;
+    let mut v2 = OrderBookVenue::try_new("AAPL", 0, 0, cfg).expect("venue");
+    let a2 = v2
+        .submit_limit_with_expiry(
+            "GTD-A2",
+            Side::Sell,
+            1,
+            100,
+            TimeInForce::Gtd,
+            Some(Timestamp(5)),
+            Timestamp(1),
+        )
+        .expect("a2");
+    let b2 = v2
+        .submit_limit_with_expiry(
+            "GTD-B2",
+            Side::Sell,
+            1,
+            101,
+            TimeInForce::Gtd,
+            Some(Timestamp(5)),
+            Timestamp(1),
+        )
+        .expect("b2");
+    let g2 = v2
+        .register_oco(a2.order_key, b2.order_key, OcoCancelPolicy::OnFirstFill)
+        .expect("oco");
+
+    // Slab has capacity 2 (both occupied by expired-but-unpurged a2 & b2): submit_market fails
+    // AFTER expire_due_internal confirmed the OCO expiration!
+    let err2 = v2
+        .submit_market("MKT-CAP", Side::Buy, 1, Timestamp(5))
+        .expect_err("slab full must fail");
+    assert!(matches!(err2, BridgeError::Ordstate(_)));
+    assert_eq!(
+        v2.contingent().get_group(g2).expect("g2").status,
+        GroupStatus::Canceled
+    );
+
+    // Next expire_due(5) MUST recover the buffered GroupCanceled event exactly once!
+    let (c_ev2, _) = v2.expire_due(Timestamp(5)).expect("drain buffered expiry");
+    assert_eq!(c_ev2, vec![ContingentEvent::GroupCanceled { group_id: g2 }]);
+    let (c_ev2_again, _) = v2.expire_due(Timestamp(5)).expect("drain again");
+    assert!(c_ev2_again.is_empty());
+}
+
+#[test]
+fn degradable_history_zero_and_small_caps_match_venue_registry_contract() {
+    // Case 1: allow_venue_ledger_eviction = true with 0/0/0 caps.
+    let mut cfg_zero = RegistryConfig::for_orders(8, [0xE4; 16]);
+    cfg_zero.allow_venue_ledger_eviction = true;
+    cfg_zero.max_execs_per_order = 0;
+    cfg_zero.max_ledger_entries = 0;
+    cfg_zero.max_seen_reports = 0;
+    let mut v_zero = OrderBookVenue::try_new("AAPL", 0, 0, cfg_zero).expect("venue 0/0/0");
+
+    let maker = v_zero
+        .submit_limit("Z-M", Side::Sell, 1, 100, TimeInForce::Gtc, Timestamp(1))
+        .expect("maker");
+    let taker = v_zero
+        .submit_market("Z-T", Side::Buy, 1, Timestamp(2))
+        .expect("taker must succeed under degradable history");
+    assert_eq!(taker.trade_count, 1);
+    let mv = v_zero.view(maker.order_key).expect("mv");
+    assert_eq!(mv.ord_status, OrdStatus::Filled);
+    assert!(mv.history_incomplete);
+    let tv = v_zero.view(taker.order_key).expect("tv");
+    assert_eq!(tv.ord_status, OrdStatus::Filled);
+    assert!(tv.history_incomplete);
+
+    // Case 2: allow_venue_ledger_eviction = true with 1/4/3 caps across 3 fills on one maker.
+    let mut cfg_small = RegistryConfig::for_orders(8, [0xE5; 16]);
+    cfg_small.allow_venue_ledger_eviction = true;
+    cfg_small.max_execs_per_order = 1;
+    cfg_small.max_ledger_entries = 4;
+    cfg_small.max_seen_reports = 3;
+    let mut v_small = OrderBookVenue::try_new("AAPL", 0, 0, cfg_small).expect("venue 1/4/3");
+
+    let m3 = v_small
+        .submit_limit("S-M3", Side::Sell, 3, 100, TimeInForce::Gtc, Timestamp(1))
+        .expect("maker 3");
+    for i in 1..=3u64 {
+        let b = v_small
+            .submit_market(&format!("S-B{i}"), Side::Buy, 1, Timestamp(10 + i))
+            .expect("unit buy succeeds");
+        assert_eq!(b.trade_count, 1);
+    }
+    let m3v = v_small.view(m3.order_key).expect("m3v");
+    assert_eq!(m3v.ord_status, OrdStatus::Filled);
+    assert_eq!(m3v.cum_executed.mantissa(), 3);
+    assert!(m3v.history_incomplete);
+}

@@ -146,8 +146,6 @@ pub struct OrderBookVenue {
     book: OrderBook<()>,
     registry: VenueRegistry,
     max_ledger_entries: u32,
-    max_execs_per_order: u32,
-    max_seen_reports: u32,
     allow_venue_ledger_eviction: bool,
     ledger_used_by_order: HashMap<OrderKey, u32>,
     total_ledger_used: u32,
@@ -159,6 +157,8 @@ pub struct OrderBookVenue {
     stop_orders: BTreeMap<OrderKey, RestingStopOrder>,
     expiring_orders: BTreeSet<(Timestamp, OrderKey)>,
     order_expiry: HashMap<OrderKey, Timestamp>,
+    pending_expiry_contingent: Vec<ContingentEvent>,
+    pending_expiry_multileg: Vec<MultiLegEvent>,
     next_book_seq: u64,
     next_exec_seq: u64,
     next_internal_cl_seq: u64,
@@ -219,8 +219,6 @@ impl OrderBookVenue {
     ) -> Result<Self, BridgeError> {
         let instrument_id = InstrumentId::try_new(symbol.as_bytes())?;
         let max_ledger_entries = config.max_ledger_entries;
-        let max_execs_per_order = config.max_execs_per_order;
-        let max_seen_reports = config.max_seen_reports;
         let allow_venue_ledger_eviction = config.allow_venue_ledger_eviction;
         let registry = VenueRegistry::try_new(config)?;
         let clock = Arc::new(BridgeClock::new());
@@ -234,8 +232,6 @@ impl OrderBookVenue {
             book,
             registry,
             max_ledger_entries,
-            max_execs_per_order,
-            max_seen_reports,
             allow_venue_ledger_eviction,
             ledger_used_by_order: HashMap::new(),
             total_ledger_used: 0,
@@ -247,6 +243,8 @@ impl OrderBookVenue {
             stop_orders: BTreeMap::new(),
             expiring_orders: BTreeSet::new(),
             order_expiry: HashMap::new(),
+            pending_expiry_contingent: Vec::new(),
+            pending_expiry_multileg: Vec::new(),
             next_book_seq: 0,
             next_exec_seq: 0,
             next_internal_cl_seq: 0,
@@ -347,20 +345,11 @@ impl OrderBookVenue {
         expire_at: Option<Timestamp>,
         ts: Timestamp,
     ) -> Result<SubmitOutcome, BridgeError> {
-        let (exp_c_ev, exp_m_ev) = self.expire_due(ts)?;
         let cl = ClOrdId::try_new(cl_ord_id.as_bytes())?;
+        self.expire_due_internal(ts)?;
         let mut outcome =
             self.submit_limit_inner(cl, side, qty, price, tif, expire_at, None, UserData(0), ts)?;
-        if !exp_c_ev.is_empty() {
-            let mut merged = exp_c_ev;
-            merged.extend(outcome.contingent_events);
-            outcome.contingent_events = merged;
-        }
-        if !exp_m_ev.is_empty() {
-            let mut merged = exp_m_ev;
-            merged.extend(outcome.multileg_events);
-            outcome.multileg_events = merged;
-        }
+        self.prepend_pending_expiry(&mut outcome.contingent_events, &mut outcome.multileg_events);
         Ok(outcome)
     }
 
@@ -388,8 +377,8 @@ impl OrderBookVenue {
         let total_qty = visible_qty
             .checked_add(hidden_qty)
             .ok_or(BridgeError::Conversion("iceberg total qty overflow"))?;
-        let (exp_c_ev, exp_m_ev) = self.expire_due(ts)?;
         let cl = ClOrdId::try_new(cl_ord_id.as_bytes())?;
+        self.expire_due_internal(ts)?;
         let mut outcome = self.submit_limit_inner(
             cl,
             side,
@@ -401,16 +390,7 @@ impl OrderBookVenue {
             UserData(0),
             ts,
         )?;
-        if !exp_c_ev.is_empty() {
-            let mut merged = exp_c_ev;
-            merged.extend(outcome.contingent_events);
-            outcome.contingent_events = merged;
-        }
-        if !exp_m_ev.is_empty() {
-            let mut merged = exp_m_ev;
-            merged.extend(outcome.multileg_events);
-            outcome.multileg_events = merged;
-        }
+        self.prepend_pending_expiry(&mut outcome.contingent_events, &mut outcome.multileg_events);
         Ok(outcome)
     }
 
@@ -427,25 +407,19 @@ impl OrderBookVenue {
         qty: u64,
         ts: Timestamp,
     ) -> Result<SubmitOutcome, BridgeError> {
-        let (exp_c_ev, exp_m_ev) = self.expire_due(ts)?;
         let cl = ClOrdId::try_new(cl_ord_id.as_bytes())?;
+        self.expire_due_internal(ts)?;
         let mut outcome = self.submit_market_inner(cl, side, qty, UserData(0), ts)?;
-        if !exp_c_ev.is_empty() {
-            let mut merged = exp_c_ev;
-            merged.extend(outcome.contingent_events);
-            outcome.contingent_events = merged;
-        }
-        if !exp_m_ev.is_empty() {
-            let mut merged = exp_m_ev;
-            merged.extend(outcome.multileg_events);
-            outcome.multileg_events = merged;
-        }
+        self.prepend_pending_expiry(&mut outcome.contingent_events, &mut outcome.multileg_events);
         Ok(outcome)
     }
 
     /// Expires all resting book orders and untriggered stop orders whose `expire_at <= now`,
     /// removing them from the book, applying `EngineExpire` in `VenueRegistry`, and cascading
     /// any contingent or multi-leg updates.
+    ///
+    /// Also drains any expiry events previously confirmed during a failed submission/cancel call
+    /// so every confirmed expiry event is delivered to the caller exactly once.
     ///
     /// Expiry uses the caller-supplied `now` timestamp rather than the wall clock so backtests
     /// and deterministic replays behave identically.
@@ -456,13 +430,18 @@ impl OrderBookVenue {
         &mut self,
         now: Timestamp,
     ) -> Result<(Vec<ContingentEvent>, Vec<MultiLegEvent>), BridgeError> {
+        self.expire_due_internal(now)?;
+        Ok(self.drain_pending_expiry())
+    }
+
+    fn expire_due_internal(&mut self, now: Timestamp) -> Result<(), BridgeError> {
         self.clock.set_ts(now);
         if self
             .expiring_orders
             .first()
             .is_none_or(|&(exp, _)| exp > now)
         {
-            return Ok((Vec::new(), Vec::new()));
+            return Ok(());
         }
 
         let mut due_keys = Vec::new();
@@ -503,9 +482,12 @@ impl OrderBookVenue {
         }
 
         if touched_keys.is_empty() {
-            return Ok((Vec::new(), Vec::new()));
+            return Ok(());
         }
-        self.cascade_updates(touched_keys, now)
+        let (c_ev, m_ev) = self.cascade_updates(touched_keys, now)?;
+        self.pending_expiry_contingent.extend(c_ev);
+        self.pending_expiry_multileg.extend(m_ev);
+        Ok(())
     }
 
     fn submit_market_inner(
@@ -627,11 +609,10 @@ impl OrderBookVenue {
         req_cl_ord_id: &str,
         ts: Timestamp,
     ) -> Result<(Vec<ContingentEvent>, Vec<MultiLegEvent>), BridgeError> {
-        let (mut c_ev, mut m_ev) = self.expire_due(ts)?;
         let req_cl = ClOrdId::try_new(req_cl_ord_id.as_bytes())?;
-        let (c2, m2) = self.cancel_order_inner(key, req_cl, ts)?;
-        c_ev.extend(c2);
-        m_ev.extend(m2);
+        self.expire_due_internal(ts)?;
+        let (mut c_ev, mut m_ev) = self.cancel_order_inner(key, req_cl, ts)?;
+        self.prepend_pending_expiry(&mut c_ev, &mut m_ev);
         Ok((c_ev, m_ev))
     }
 
@@ -1558,44 +1539,9 @@ impl OrderBookVenue {
         }
 
         if self.allow_venue_ledger_eviction {
-            if self.max_execs_per_order == 0 {
-                return Err(BridgeError::Ordstate(OrdstateError::Storage(
-                    StorageError::LedgerCapacityExceeded {
-                        resource: "ledger_entries",
-                    },
-                )));
-            }
-            // Under eviction, an order with >= 1 existing ledger entry can self-evict its own
-            // oldest entry; only orders without any ledger entry yet require a free global slot.
-            let mut first_slots_needed: u32 = 1; // taker is newly staged with 0 fills
-            for maker_key in maker_fills.keys() {
-                if self
-                    .ledger_used_by_order
-                    .get(maker_key)
-                    .copied()
-                    .unwrap_or(0)
-                    == 0
-                {
-                    first_slots_needed = first_slots_needed.saturating_add(1);
-                }
-            }
-            let free_ledger_pool = self
-                .max_ledger_entries
-                .saturating_sub(self.total_ledger_used);
-            if free_ledger_pool < first_slots_needed {
-                return Err(BridgeError::Ordstate(OrdstateError::Storage(
-                    StorageError::LedgerCapacityExceeded {
-                        resource: "ledger_entries",
-                    },
-                )));
-            }
-            if self.max_seen_reports < self.total_ledger_used.saturating_add(first_slots_needed) {
-                return Err(BridgeError::Ordstate(OrdstateError::Storage(
-                    StorageError::LedgerCapacityExceeded {
-                        resource: "seen_reports",
-                    },
-                )));
-            }
+            // VenueRegistry's degradable-history contract (`allow_venue_ledger_eviction = true`)
+            // never rejects fills on ledger/seen-report exhaustion; it evicts or marks
+            // `history_incomplete = true` instead.
             return Ok(());
         }
 
@@ -2169,16 +2115,36 @@ impl OrderBookVenue {
     }
 
     fn record_ledger_fill(&mut self, key: OrderKey) {
-        let count = self.ledger_used_by_order.entry(key).or_insert(0);
-        if self.allow_venue_ledger_eviction
-            && (*count >= self.max_execs_per_order
-                || self.total_ledger_used >= self.max_ledger_entries)
-        {
-            // VenueRegistry self-evicted an older entry of this order; net slot count unchanged.
+        if self.allow_venue_ledger_eviction {
             return;
         }
+        let count = self.ledger_used_by_order.entry(key).or_insert(0);
         *count = count.saturating_add(1);
         self.total_ledger_used = self.total_ledger_used.saturating_add(1);
+    }
+
+    fn drain_pending_expiry(&mut self) -> (Vec<ContingentEvent>, Vec<MultiLegEvent>) {
+        (
+            std::mem::take(&mut self.pending_expiry_contingent),
+            std::mem::take(&mut self.pending_expiry_multileg),
+        )
+    }
+
+    fn prepend_pending_expiry(
+        &mut self,
+        contingent_events: &mut Vec<ContingentEvent>,
+        multileg_events: &mut Vec<MultiLegEvent>,
+    ) {
+        if !self.pending_expiry_contingent.is_empty() {
+            let mut merged = std::mem::take(&mut self.pending_expiry_contingent);
+            merged.append(contingent_events);
+            *contingent_events = merged;
+        }
+        if !self.pending_expiry_multileg.is_empty() {
+            let mut merged = std::mem::take(&mut self.pending_expiry_multileg);
+            merged.append(multileg_events);
+            *multileg_events = merged;
+        }
     }
 
     fn track_expiry(&mut self, key: OrderKey, expire_at: Timestamp) {

@@ -120,3 +120,18 @@ jobs:
         run: |
           clang -std=c11 -Wall -Wextra -Werror -Iordstate-ffi/include ordstate-ffi/tests/c/test_layout_canaries.c -o target/c_test_layout_canaries.exe
           ./target/c_test_layout_canaries.exe
+
+  orderbook-bridge:
+    name: OrderBook-rs bridge (ordstate-orderbook)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Format check (ordstate-orderbook)
+        run: cargo fmt --manifest-path ordstate-orderbook/Cargo.toml --check
+      - name: Clippy (ordstate-orderbook)
+        run: cargo clippy --manifest-path ordstate-orderbook/Cargo.toml --all-targets -- -D warnings
+      - name: Test (ordstate-orderbook)
+        run: cargo test --manifest-path ordstate-orderbook/Cargo.toml

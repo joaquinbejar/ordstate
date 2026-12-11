@@ -94,6 +94,63 @@ const (
 	OrdTypePegged            OrdType = 6
 )
 
+// PriceSpecKind selects the trailing or pegged price specification kind.
+type PriceSpecKind uint8
+
+const (
+	PriceSpecNone  PriceSpecKind = 0
+	PriceSpecTrail PriceSpecKind = 1
+	PriceSpecPeg   PriceSpecKind = 2
+)
+
+// TrailOffsetKind selects whether a trailing stop offset is absolute or in basis points.
+type TrailOffsetKind uint8
+
+const (
+	TrailOffsetAbsolute TrailOffsetKind = 0
+	TrailOffsetBps      TrailOffsetKind = 1
+)
+
+// PegRefPrice identifies the reference price for a pegged order.
+type PegRefPrice uint8
+
+const (
+	PegRefPrimary  PegRefPrice = 0
+	PegRefMarket   PegRefPrice = 1
+	PegRefMidpoint PegRefPrice = 2
+	PegRefLast     PegRefPrice = 3
+)
+
+// PriceSpec carries trailing or pegged pricing parameters for OrdTypeTrailingStop,
+// OrdTypeTrailingStopLimit, and OrdTypePegged orders.
+type PriceSpec struct {
+	Kind            PriceSpecKind
+	TrailOffsetKind TrailOffsetKind
+	PegRefPrice     PegRefPrice
+	TrailBps        uint32
+	OffsetPx        *Price
+	LimitOffsetPx   *Price
+}
+
+func (p PriceSpec) toC() C.ordstate_price_spec_t {
+	var c C.ordstate_price_spec_t
+	c.kind = C.uint8_t(p.Kind)
+	c.trail_offset_kind = C.uint8_t(p.TrailOffsetKind)
+	c.peg_ref_price = C.uint8_t(p.PegRefPrice)
+	c.trail_bps = C.uint32_t(p.TrailBps)
+	if p.OffsetPx != nil {
+		c.offset_px.mantissa = C.int64_t(p.OffsetPx.Mantissa)
+		c.offset_px.scale = C.uint8_t(p.OffsetPx.Scale)
+		c.offset_px.is_some = 1
+	}
+	if p.LimitOffsetPx != nil {
+		c.limit_offset_px.mantissa = C.int64_t(p.LimitOffsetPx.Mantissa)
+		c.limit_offset_px.scale = C.uint8_t(p.LimitOffsetPx.Scale)
+		c.limit_offset_px.is_some = 1
+	}
+	return c
+}
+
 // TimeInForce is the order time-in-force (FIX tag 59).
 type TimeInForce uint8
 
@@ -327,6 +384,7 @@ type VenueNewOrder struct {
 	Qty            Qty
 	LimitPx        *Price
 	StopPx         *Price
+	PriceSpec      PriceSpec
 	ExpireAt       uint64
 	HasExpireAt    bool
 	UserData       uint64
@@ -531,6 +589,7 @@ func (r *VenueRegistry) ClientNewOrder(req VenueNewOrder) (ApplyOutcome, error) 
 		creq.stop_px.scale = C.uint8_t(req.StopPx.Scale)
 		creq.stop_px.is_some = 1
 	}
+	creq.price_spec = req.PriceSpec.toC()
 	if req.HasExpireAt || req.ExpireAt != 0 {
 		creq.has_expire_at = 1
 		creq.expire_at = C.uint64_t(req.ExpireAt)
@@ -729,6 +788,7 @@ type ClientNewOrder struct {
 	Qty            Qty
 	LimitPx        *Price
 	StopPx         *Price
+	PriceSpec      PriceSpec
 	ExpireAt       uint64
 	HasExpireAt    bool
 	UserData       uint64
@@ -890,6 +950,7 @@ func (r *ClientRegistry) SendNew(req ClientNewOrder) (ApplyOutcome, error) {
 		creq.stop_px.scale = C.uint8_t(req.StopPx.Scale)
 		creq.stop_px.is_some = 1
 	}
+	creq.price_spec = req.PriceSpec.toC()
 	if req.HasExpireAt || req.ExpireAt != 0 {
 		creq.has_expire_at = 1
 		creq.expire_at = C.uint64_t(req.ExpireAt)
