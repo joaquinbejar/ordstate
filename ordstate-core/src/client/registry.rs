@@ -13,7 +13,7 @@ use crate::replay::sha256::compute_config_digest;
 use crate::state::invariants::{check_client_order_invariants, validate_order_terms};
 use crate::state::ledger::{
     ExecEntry, ExecIdScope, LedgerPool, ReportKind, SeenReportEntry, advance_exec_boundary,
-    check_freshness_barrier,
+    check_freshness_barrier, update_export_boundary_on_exec,
 };
 use crate::state::order::{OrderState, OrderView, PendingCancel, PendingReplace};
 use crate::storage::alias_index::{AliasIndex, AliasOp};
@@ -322,12 +322,36 @@ impl ClientRegistry {
 
     /// Exports an [`OrderSnapshot`] suitable for [`ClientInput::AdoptOrder`] in a fresh registry.
     ///
+    /// # Causal Handover Contract (`obs_boundary`)
+    /// The exported `obs_boundary` is `Some(b)` **only** when the snapshot certifies that every
+    /// execution in `b.epoch()` up through `b.seq()` is already reflected in `cum_qty` (either
+    /// from an authoritative bounded cutover or from contiguous `seq == prev + 1` executions
+    /// applied on top of that cutover). Whenever an order has a boundaryless anchor, a sequence
+    /// gap, an incomparable-epoch execution, an unbounded execution, or non-authoritative
+    /// cumulative progress since the last bounded anchor, `obs_boundary` is exported as `None`.
+    /// Adopting a snapshot with `obs_boundary: None` installs an unbounded anchor, requiring
+    /// either `freshness_proven: true` on subsequent fills or a fresh authoritative bounded
+    /// broker snapshot to re-establish causal ordering without double-counting or hiding missing
+    /// facts.
+    ///
     /// # Errors
     /// Returns [`OrdstateError::Storage`] (`StaleOrderKey`) if `key` is not live.
     #[inline(never)]
     pub fn export_order(&self, key: OrderKey) -> Result<OrderSnapshot, OrdstateError> {
         let o = self.slab.get(key)?;
         let (eff_cum, eff_leaves) = o.client_effective_quantities();
+        let obs_boundary = if o.unbounded_anchor || o.export_boundary_uncertified {
+            None
+        } else if let Some(c) = o.cutover {
+            match o.last_exec_boundary {
+                Some(le) if le.is_comparable(c) && le.seq() > c.seq() => Some(le),
+                _ => Some(c),
+            }
+        } else if o.cum_accounted.get() == 0 && o.cum_reported.get() == 0 {
+            o.last_exec_boundary.or(o.last_lifecycle_boundary)
+        } else {
+            None
+        };
         Ok(OrderSnapshot {
             side: o.side,
             ord_type: o.ord_type,
@@ -361,10 +385,7 @@ impl ClientRegistry {
             cum_qty: Qty::try_new(eff_cum.get(), o.acct_qty_scale)?,
             leaves_qty: Some(Qty::try_new(eff_leaves.get(), o.acct_qty_scale)?),
             avg_px: o.avg_px().ok().flatten(),
-            obs_boundary: o
-                .cutover
-                .or(o.last_exec_boundary)
-                .or(o.last_lifecycle_boundary),
+            obs_boundary,
         })
     }
 
@@ -1158,6 +1179,7 @@ impl ClientRegistry {
             unbounded_anchor: false,
             adopted: false,
             exec_inst_conflict_reported: false,
+            export_boundary_uncertified: false,
             cutover: None,
             last_exec_boundary: None,
             last_lifecycle_boundary: None,
@@ -1963,6 +1985,7 @@ impl ClientRegistry {
         }
         next.ack = AckState::Acknowledged;
 
+        update_export_boundary_on_exec(&mut next, obs_boundary);
         advance_exec_boundary(&mut next, obs_boundary, true);
 
         // Gated lifecycle observation updates.
@@ -3165,6 +3188,7 @@ impl ClientRegistry {
             );
         }
         next.notional = next.notional.checked_sub(old_term)?;
+        update_export_boundary_on_exec(&mut next, obs_boundary);
         advance_exec_boundary(&mut next, obs_boundary, true);
 
         let mut staged = StagedOutputs::new();
@@ -3478,6 +3502,7 @@ impl ClientRegistry {
             );
         }
 
+        update_export_boundary_on_exec(&mut next, obs_boundary);
         advance_exec_boundary(&mut next, obs_boundary, true);
 
         let mut staged = StagedOutputs::new();
@@ -3674,17 +3699,20 @@ impl ClientRegistry {
             let cum_increased = snap_cum > next.cum_reported;
             if cum_increased {
                 next.cum_reported = snap_cum;
+                next.export_boundary_uncertified = true;
             }
             let mut staged = StagedOutputs::new();
             let mut had_pc = false;
             let mut had_pr = false;
-            let closed_now = !next.closure.is_closed() && snapshot.closure.is_closed();
+            let was_open = !next.closure.is_closed();
+            let closed_now = snapshot.closure.is_closed()
+                && (was_open || next.closure_source == Some(ClosureSource::LocalInference));
             if closed_now {
                 next.closure = snapshot.closure;
                 next.closure_source = Some(ClosureSource::VenueFact);
                 had_pc = next.pending_cancel.take().is_some();
                 had_pr = next.pending_replace.take().is_some();
-                if next.expire_at.is_some() {
+                if was_open && next.expire_at.is_some() {
                     staged.push(ClientOutput::CancelTimer {
                         order_key: key,
                         deadline_rev: next.deadline_rev,
@@ -4018,11 +4046,14 @@ impl ClientRegistry {
         if let Some(b) = snapshot.obs_boundary {
             next.cutover = Some(b);
             next.unbounded_anchor = false;
+            next.export_boundary_uncertified = false;
+            next.last_exec_boundary = Some(b);
             next.last_snapshot_boundary = Some(b);
             next.last_lifecycle_boundary = Some(b);
             next.last_terms_boundary = Some(b);
         } else {
             next.unbounded_anchor = true;
+            next.export_boundary_uncertified = true;
             if cutover_proven {
                 next.cutover = None;
             }
@@ -4253,6 +4284,7 @@ impl ClientRegistry {
             unbounded_anchor: snapshot.obs_boundary.is_none(),
             adopted: true,
             exec_inst_conflict_reported: false,
+            export_boundary_uncertified: false,
             cutover: snapshot.obs_boundary,
             last_exec_boundary: snapshot.obs_boundary,
             last_lifecycle_boundary: snapshot.obs_boundary,

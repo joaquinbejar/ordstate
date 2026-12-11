@@ -4,7 +4,7 @@ All notable changes to `ordstate` are documented in this file.
 
 ## [1.3.0] - 2026-12-11
 
-Feature, hardening, and polyglot parity release on **C ABI `1.0`** and **Replay Schema `v4`** (MSRV **Rust `1.90.0`**), resolving **#50–#132** across every crate and binding.
+Feature, hardening, and polyglot parity release on **C ABI `1.0`** and **Replay Schema `v4`** (MSRV **Rust `1.90.0`**), resolving **#50–#137** across every crate and binding.
 
 ### Breaking / Migration Notes (#62, #92, #98, #107, #108, #111, #114–#119, #121, #129, #130)
 **C ABI `1.0`** remains binary-compatible with `1.0.0`–`1.2.1`, and `ordstate-core` retains Rust API compatibility with the following behaviour changes:
@@ -54,6 +54,7 @@ Feature, hardening, and polyglot parity release on **C ABI `1.0`** and **Replay 
   - Made `ClientRegistry` execution/correction notional widening order-independent across disparate price scales, stopped `AdoptOrder` from widening `term_price_scale` to `avg_px.scale()`, and emitted `Gap` + `AllOrNonePartialClosure` on non-authoritative closing `OnOrderSnapshot` (#112).
   - Updated `README.md`, `ordstate-go/README.md`, `REPLAY_SCHEMA_VERSION` rustdoc, and `CHANGELOG.md` for `1.3.0` (#121, #130).
   - Avoided repeating `Gap` / `AllOrNonePartialClosure` on identical non-authoritative snapshots, fixed `Gap` calculation after a cum-baseline reset, and preserved finer-scale `cum` values (#132).
+  - Certified exported `obs_boundary` in `ClientRegistry::export_order` across contiguous post-cutover executions while emitting `None` across sequence gaps, incomparable epochs, or boundaryless anchors to prevent fill double-counting across adoption (#136); promoted `LocalInference` rejections to `VenueFact` on causally valid non-authoritative closed snapshots (#137).
 - **`ordstate-contingent`**:
   - Kept `TriggerPolicy::OnFirstFill` groups alive while `Entry` remains open, resized exits down on trade busts, and clamped `display_qty`/`min_qty` (#57); observed `has_pending_cancel` before retrying and bounded retries (#58); fixed `OnFullFill` OCO single-leg fill during `cancel_group` and single protective leg closure (`Degraded`) (#59); processed post-terminal trade busts/price corrections in `MultiLegTracker` (#60); validated `id_prefix` atomically (#61); covered partially filled protective exit cancel, entry bust below exit fills, and `cancel_group` with filled entry (#78); aligned `LeggedOut` terminal/purge semantics and coalesced cancel-reject retry (#87); canceled open OTO/Bracket exits on entry bust to zero under `OnFirstFill` and resized/canceled exits on entry busts under `OnFullFill` (#105).
   - Tracked and retried/reported rejected exit resizes (`on_resize_rejected`, `ResizeRejected`, `ResizeFailed`, #107); reported `UnprotectedPosition` / `DualFillAnomaly` when `OnFullFill` exits close partially filled or fills arrive during `cancel_group` / after entry bust to zero (#108, #117); deduplicated `UnprotectedPosition` notifications across cancel retries (#116); carried `new_display_qty` and `new_min_qty` on `ResizeOrder` (#118); serialized pending exit resizes while a replace is in flight (#125); avoided false-positive `UnprotectedPosition` on flat-ending groups and duplicate over-execution events (#127).

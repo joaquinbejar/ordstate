@@ -130,6 +130,10 @@ pub struct OrderState {
     pub(crate) adopted: bool,
     /// Latched `true` after a snapshot `exec_inst` conflict has already been reported once.
     pub(crate) exec_inst_conflict_reported: bool,
+    /// Latched `true` when an applied execution/adjustment since the last bounded authoritative
+    /// anchor was non-contiguous, cross-epoch, or boundaryless, so `export_order` must emit
+    /// `obs_boundary: None` instead of certifying unobserved sequence numbers (#136).
+    pub(crate) export_boundary_uncertified: bool,
     /// Authoritative snapshot inclusion boundary.
     pub cutover: Option<ObsBoundary>,
     /// Watermark of the latest applied execution or correction.

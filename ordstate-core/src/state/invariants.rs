@@ -473,6 +473,7 @@ mod tests {
             unbounded_anchor: false,
             adopted: false,
             exec_inst_conflict_reported: false,
+            export_boundary_uncertified: false,
             cutover: None,
             last_exec_boundary: None,
             last_lifecycle_boundary: None,
