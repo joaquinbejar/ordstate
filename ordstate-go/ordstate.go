@@ -316,42 +316,122 @@ const (
 	AnomalyInvalidTermsForOrdType  uint8 = 10
 )
 
-// Output is a decoded C ABI ordstate_output_t record (header + decoded payload).
-type Output struct {
-	Kind       uint8
-	SubKind    uint8
-	OrdStatus  OrdStatus
-	ExecType   uint8
-	OrderKey   uint64
-	VenueCode  int32
-	ReasonCode uint8
+// RequestKind identifies the kind of request staged in a NotifyRequestStaged notification.
+type RequestKind uint8
 
-	// Decoded payload fields (populated according to Kind / SubKind).
-	DeadlineRev          uint64
-	ExpireAt             uint64
+const (
+	RequestKindCancel  RequestKind = 0
+	RequestKindReplace RequestKind = 1
+)
+
+// EventTerms holds the active order terms snapshot decoded on demand from the
+// output arena of an EffectEmitExecReport or EffectSendNewOrder output.
+type EventTerms struct {
+	OrdType     OrdType
+	TIF         TimeInForce
+	IsTriggered bool
+	HasExpireAt bool
+	ExecInst    uint32
+	OrderQty    Qty
+	LimitPx     *Price
+	StopPx      *Price
+	DisplayQty  *Qty
+	MinQty      *Qty
+	PriceSpec   PriceSpec
+	ExpireAt    uint64
+}
+
+// ReplaceTerms holds the complete tri-state replacement intent decoded from
+// the output arena of an EffectSendReplaceRequest output.
+type ReplaceTerms struct {
+	NewQty        Qty
+	NewLimitPx    PriceUpdate
+	NewStopPx     PriceUpdate
+	NewExpireAt   Uint64Update
+	NewDisplayQty QtyUpdate
+	NewMinQty     QtyUpdate
+	NewPriceSpec  PriceSpecUpdate
+}
+
+// AliasCollisionInfo holds the colliding order key and external identifier for
+// an AnomalyAliasCollision anomaly.
+type AliasCollisionInfo struct {
+	CollidingOrderKey uint64
+	CollidingID       string
+}
+
+// Output is a decoded C ABI ordstate_output_t record (header + decoded payload).
+//
+// Fields are packed by alignment to minimize per-output memory footprint.
+// Arena-backed EventTerms on EffectEmitExecReport and EffectSendNewOrder are
+// retained as raw arena bytes and decoded on demand via Output.EventTerms so
+// hot-path transitions do not allocate term structs unless inspected.
+// SendReplaceRequest decodes its arena-backed ReplaceTerms eagerly so callers
+// and reflect.DeepEqual observe distinct Keep/Set/Clear intent directly.
+type Output struct {
+	// 8-byte aligned numeric and pointer fields.
+	OrderKey       uint64
+	DeadlineRev    uint64
+	ExpireAt       uint64
+	DeltaQty       int64
+	AvgPx          *Price
+	NewLimitPx     *Price
+	NewStopPx      *Price
+	ReplaceTerms   *ReplaceTerms
+	AliasCollision *AliasCollisionInfo
+
+	// Fixed-point quantity/price value fields.
+	LastQty    Qty
+	LastPx     Price
+	CumQty     Qty
+	LeavesQty  Qty
+	NewQty     Qty
+	OrderQty   Qty
+	MissingQty Qty
+
+	// String fields (all slice a single per-call arena string copy).
+	ExecID        string
+	ExecRefID     string
+	ClOrdID       string
+	OrigClOrdID   string
+	VenueOrderID  string
+	InstrumentID  string
+	rawEventTerms string
+
+	// 4-byte aligned fields.
+	VenueCode       int32
+	UnknownExecInst uint32
+
+	// 1-byte fields (header + payload discriminants/flags).
+	Kind                 uint8
+	SubKind              uint8
+	OrdStatus            OrdStatus
+	ExecType             uint8
+	ReasonCode           uint8
+	Side                 Side
+	OrdType              OrdType
+	TIF                  TimeInForce
+	ReqKind              RequestKind
+	FixByte              byte
 	HasExpireAt          bool
-	ExecID               string
-	ExecRefID            string
-	ClOrdID              string
-	OrigClOrdID          string
-	VenueOrderID         string
-	InstrumentID         string
 	ResponseTo           CxlRejResponseTo
 	CxlRejReason         CxlRejReason
 	RestatementReason    ExecRestatementReason
 	HasRestatementReason bool
-	LastQty              Qty
-	LastPx               Price
-	CumQty               Qty
-	LeavesQty            Qty
-	AvgPx                *Price
-	NewQty               Qty
-	NewLimitPx           *Price
-	NewStopPx            *Price
-	DeltaQty             int64
 	QtyScale             uint8
 	Closure              ClosureState
 	ClosureSource        uint8
+}
+
+// EventTerms decodes the arena-backed ordstate_event_terms_t payload attached to
+// EffectEmitExecReport (for non-wire-reject reports, including Replaced and Restated)
+// and EffectSendNewOrder outputs. Returns (EventTerms{}, false) when the output
+// carries no event terms.
+func (o Output) EventTerms() (EventTerms, bool) {
+	if len(o.rawEventTerms) == 0 {
+		return EventTerms{}, false
+	}
+	return decodeEventTermsBytes(o.rawEventTerms)
 }
 
 // ApplyOutcome summarizes the result of a transition call.
@@ -371,7 +451,11 @@ func payloadI64(p *[104]byte, off int) int64 {
 	return int64(binary.LittleEndian.Uint64(p[off : off+8]))
 }
 
-func payloadSpanStr(p *[104]byte, off int, arena []byte) string {
+func payloadU32(p *[104]byte, off int) uint32 {
+	return binary.LittleEndian.Uint32(p[off : off+4])
+}
+
+func payloadSpanStr(p *[104]byte, off int, arena string) string {
 	start := binary.LittleEndian.Uint32(p[off : off+4])
 	length := binary.LittleEndian.Uint32(p[off+4 : off+8])
 	if length == 0 {
@@ -381,10 +465,100 @@ func payloadSpanStr(p *[104]byte, off int, arena []byte) string {
 	if end > uint64(len(arena)) {
 		return ""
 	}
-	return string(arena[start:end])
+	return arena[start:end]
 }
 
-func decodeOutputPayload(out *Output, p *[104]byte, arena []byte) {
+func decodeEventTermsBytes(raw string) (EventTerms, bool) {
+	var c C.ordstate_event_terms_t
+	need := int(unsafe.Sizeof(c))
+	if len(raw) < need {
+		return EventTerms{}, false
+	}
+	dst := unsafe.Slice((*byte)(unsafe.Pointer(&c)), need)
+	copy(dst, raw)
+	if uint32(c.struct_size) != uint32(need) {
+		return EventTerms{}, false
+	}
+	et := EventTerms{
+		OrdType:     OrdType(c.ord_type),
+		TIF:         TimeInForce(c.tif),
+		IsTriggered: c.is_triggered != 0,
+		HasExpireAt: c.has_expire_at != 0,
+		ExecInst:    uint32(c.exec_inst),
+		OrderQty:    Qty{Mantissa: int64(c.order_qty.mantissa), Scale: uint8(c.order_qty.scale)},
+		PriceSpec:   priceSpecFromC(c.price_spec),
+		ExpireAt:    uint64(c.expire_at),
+	}
+	if c.limit_px.is_some != 0 {
+		et.LimitPx = &Price{Mantissa: int64(c.limit_px.mantissa), Scale: uint8(c.limit_px.scale)}
+	}
+	if c.stop_px.is_some != 0 {
+		et.StopPx = &Price{Mantissa: int64(c.stop_px.mantissa), Scale: uint8(c.stop_px.scale)}
+	}
+	if c.display_qty.is_some != 0 {
+		et.DisplayQty = &Qty{Mantissa: int64(c.display_qty.mantissa), Scale: uint8(c.display_qty.scale)}
+	}
+	if c.min_qty.is_some != 0 {
+		et.MinQty = &Qty{Mantissa: int64(c.min_qty.mantissa), Scale: uint8(c.min_qty.scale)}
+	}
+	return et, true
+}
+
+func priceUpdateFromC(c C.ordstate_field_update_price_t) PriceUpdate {
+	u := PriceUpdate{Mode: FieldUpdateMode(c.mode)}
+	if u.Mode == FieldUpdateSet {
+		u.Value = Price{Mantissa: int64(c.mantissa), Scale: uint8(c.scale)}
+	}
+	return u
+}
+
+func qtyUpdateFromC(c C.ordstate_field_update_qty_t) QtyUpdate {
+	u := QtyUpdate{Mode: FieldUpdateMode(c.mode)}
+	if u.Mode == FieldUpdateSet {
+		u.Value = Qty{Mantissa: int64(c.mantissa), Scale: uint8(c.scale)}
+	}
+	return u
+}
+
+func uint64UpdateFromC(c C.ordstate_field_update_u64_t) Uint64Update {
+	u := Uint64Update{Mode: FieldUpdateMode(c.mode)}
+	if u.Mode == FieldUpdateSet {
+		u.Value = uint64(c.value)
+	}
+	return u
+}
+
+func priceSpecUpdateFromC(c C.ordstate_field_update_price_spec_t) PriceSpecUpdate {
+	u := PriceSpecUpdate{Mode: FieldUpdateMode(c.mode)}
+	if u.Mode == FieldUpdateSet {
+		u.Value = priceSpecFromC(c.value)
+	}
+	return u
+}
+
+func decodeReplaceTermsBytes(raw string) *ReplaceTerms {
+	var c C.ordstate_replace_terms_t
+	need := int(unsafe.Sizeof(c))
+	if len(raw) < need {
+		return nil
+	}
+	dst := unsafe.Slice((*byte)(unsafe.Pointer(&c)), need)
+	copy(dst, raw)
+	if uint32(c.struct_size) != uint32(need) {
+		return nil
+	}
+	return &ReplaceTerms{
+		NewQty:        Qty{Mantissa: int64(c.new_qty.mantissa), Scale: uint8(c.new_qty.scale)},
+		NewLimitPx:    priceUpdateFromC(c.new_limit_px),
+		NewStopPx:     priceUpdateFromC(c.new_stop_px),
+		NewExpireAt:   uint64UpdateFromC(c.new_expire_at),
+		NewDisplayQty: qtyUpdateFromC(c.new_display_qty),
+		NewMinQty:     qtyUpdateFromC(c.new_min_qty),
+		NewPriceSpec:  priceSpecUpdateFromC(c.new_price_spec),
+	}
+}
+
+func decodeOutputPayload(out *Output, p *[104]byte, arena string) {
 	switch out.Kind {
 	case OutputKindEffect:
 		switch out.SubKind {
@@ -407,6 +581,7 @@ func decodeOutputPayload(out *Output, p *[104]byte, arena []byte) {
 				out.HasRestatementReason = true
 				out.RestatementReason = ExecRestatementReason(p[84])
 			}
+			out.rawEventTerms = payloadSpanStr(p, 88, arena)
 		case EffectEmitCancelReject:
 			out.ClOrdID = payloadSpanStr(p, 0, arena)
 			out.OrigClOrdID = payloadSpanStr(p, 8, arena)
@@ -420,6 +595,9 @@ func decodeOutputPayload(out *Output, p *[104]byte, arena []byte) {
 		case EffectCancelTimer:
 			out.DeadlineRev = payloadU64(p, 0)
 		case EffectSendNewOrder:
+			out.Side = Side(p[48])
+			out.OrdType = OrdType(p[49])
+			out.TIF = TimeInForce(p[50])
 			pxScale := p[51]
 			qtyScale := p[52]
 			out.NewQty = Qty{Mantissa: payloadI64(p, 0), Scale: qtyScale}
@@ -435,6 +613,7 @@ func decodeOutputPayload(out *Output, p *[104]byte, arena []byte) {
 			}
 			out.ClOrdID = payloadSpanStr(p, 32, arena)
 			out.InstrumentID = payloadSpanStr(p, 40, arena)
+			out.rawEventTerms = payloadSpanStr(p, 56, arena)
 		case EffectSendCancelRequest:
 			out.ClOrdID = payloadSpanStr(p, 0, arena)
 			out.OrigClOrdID = payloadSpanStr(p, 8, arena)
@@ -456,11 +635,13 @@ func decodeOutputPayload(out *Output, p *[104]byte, arena []byte) {
 			out.ClOrdID = payloadSpanStr(p, 32, arena)
 			out.OrigClOrdID = payloadSpanStr(p, 40, arena)
 			out.VenueOrderID = payloadSpanStr(p, 48, arena)
+			out.ReplaceTerms = decodeReplaceTermsBytes(payloadSpanStr(p, 64, arena))
 		}
 	case OutputKindNotification:
 		switch out.SubKind {
 		case NotifyRequestStaged:
 			out.ClOrdID = payloadSpanStr(p, 0, arena)
+			out.ReqKind = RequestKind(p[8])
 		case NotifyExpiryDue:
 			out.DeadlineRev = payloadU64(p, 0)
 		case NotifyOrderAcked:
@@ -501,8 +682,22 @@ func decodeOutputPayload(out *Output, p *[104]byte, arena []byte) {
 		}
 	case OutputKindAnomaly:
 		switch out.SubKind {
+		case AnomalyOverfill, AnomalyAllOrNonePartialClosure:
+			out.CumQty = Qty{Mantissa: payloadI64(p, 0), Scale: p[16]}
+			out.OrderQty = Qty{Mantissa: payloadI64(p, 8), Scale: p[17]}
+		case AnomalyGap:
+			out.MissingQty = Qty{Mantissa: payloadI64(p, 0), Scale: p[8]}
+		case AnomalyUnsupportedStatus:
+			out.FixByte = p[0]
 		case AnomalyLateFillAfterClose:
 			out.ExecID = payloadSpanStr(p, 0, arena)
+		case AnomalyAliasCollision:
+			out.AliasCollision = &AliasCollisionInfo{
+				CollidingOrderKey: payloadU64(p, 0),
+				CollidingID:       payloadSpanStr(p, 8, arena),
+			}
+		case AnomalyUnknownExecInst:
+			out.UnknownExecInst = payloadU32(p, 0)
 		}
 	}
 }
@@ -516,34 +711,29 @@ func outcomeFromC(
 	if n > C.ORDSTATE_MAX_OUTPUTS_PER_CALL {
 		n = C.ORDSTATE_MAX_OUTPUTS_PER_CALL
 	}
-	var arena []byte
+	var arenaStr string
 	if arenaBuf != nil && o.arena_written > 0 {
 		aw := uint32(o.arena_written)
 		if aw > C.ORDSTATE_MAX_ARENA_BYTES_PER_CALL {
 			aw = C.ORDSTATE_MAX_ARENA_BYTES_PER_CALL
 		}
-		arena = unsafe.Slice((*byte)(unsafe.Pointer(&arenaBuf[0])), aw)
+		arenaStr = string(unsafe.Slice((*byte)(unsafe.Pointer(&arenaBuf[0])), aw))
 	}
 	var outputs []Output
 	if n > 0 && outBuf != nil {
 		outputs = make([]Output, n)
 		for i := uint32(0); i < n; i++ {
-			rec := outBuf[i]
-			out := Output{
-				Kind:       uint8(rec.kind),
-				SubKind:    uint8(rec.sub_kind),
-				OrdStatus:  OrdStatus(rec.ord_status),
-				ExecType:   uint8(rec.exec_type),
-				OrderKey:   uint64(rec.order_key),
-				VenueCode:  int32(rec.venue_code),
-				ReasonCode: uint8(rec.reason_code),
-			}
-			var payload [104]byte
-			for j := 0; j < 104; j++ {
-				payload[j] = byte(rec.payload[j])
-			}
-			decodeOutputPayload(&out, &payload, arena)
-			outputs[i] = out
+			rec := &outBuf[i]
+			out := &outputs[i]
+			out.Kind = uint8(rec.kind)
+			out.SubKind = uint8(rec.sub_kind)
+			out.OrdStatus = OrdStatus(rec.ord_status)
+			out.ExecType = uint8(rec.exec_type)
+			out.OrderKey = uint64(rec.order_key)
+			out.VenueCode = int32(rec.venue_code)
+			out.ReasonCode = uint8(rec.reason_code)
+			payload := (*[104]byte)(unsafe.Pointer(&rec.payload[0]))
+			decodeOutputPayload(out, payload, arenaStr)
 		}
 	}
 	return ApplyOutcome{
@@ -569,57 +759,81 @@ func rejectErrorFromOutputs(op string, outputs []Output) *RejectError {
 
 // OrderView is a read-only snapshot of an order's state.
 type OrderView struct {
-	OrdStatus           OrdStatus
-	Ack                 AckState
-	Closure             ClosureState
-	Side                Side
-	OrdType             OrdType
-	TIF                 TimeInForce
-	IsTriggered         bool
-	NeedsReconciliation bool
-	HasPendingCancel    bool
-	HasPendingReplace   bool
-	OrderQty            Qty
-	LimitPx             *Price
-	StopPx              *Price
-	DisplayQty          *Qty
-	MinQty              *Qty
-	PriceSpec           PriceSpec
-	CumExecuted         Qty
-	CumAccounted        Qty
-	CumReported         Qty
-	LeavesQty           Qty
-	AvgPx               *Price
-	ExpireAt            uint64
-	HasExpireAt         bool
-	DeadlineRev         uint64
-	LastRestateRev      uint64
-	UserData            uint64
+	OrderKey             uint64
+	OrdStatus            OrdStatus
+	Ack                  AckState
+	Closure              ClosureState
+	ClosureSource        uint8
+	Side                 Side
+	OrdType              OrdType
+	TIF                  TimeInForce
+	IsTriggered          bool
+	NeedsReconciliation  bool
+	HistoryIncomplete    bool
+	HasPendingCancel     bool
+	HasPendingReplace    bool
+	TermPriceScale       uint8
+	TermQtyScale         uint8
+	AcceptedPriceScale   uint8
+	AcceptedQtyScale     uint8
+	AcctPriceScale       uint8
+	AcctQtyScale         uint8
+	HasExpireAt          bool
+	OrderQty             Qty
+	LimitPx              *Price
+	StopPx               *Price
+	DisplayQty           *Qty
+	MinQty               *Qty
+	PriceSpec            PriceSpec
+	CumExecuted          Qty
+	CumAccounted         Qty
+	CumReported          Qty
+	LeavesQty            Qty
+	AvgPx                *Price
+	ExpireAt             uint64
+	DeadlineRev          uint64
+	LedgerRemainingShare uint32
+	SeenReportsRemaining uint32
+	ExecInst             uint32
+	LastRestateRev       uint64
+	UserData             uint64
 }
 
 func viewFromC(v C.ordstate_order_view_t) OrderView {
 	ov := OrderView{
-		OrdStatus:           OrdStatus(v.ord_status),
-		Ack:                 AckState(v.ack),
-		Closure:             ClosureState(v.closure),
-		Side:                Side(v.side),
-		OrdType:             OrdType(v.ord_type),
-		TIF:                 TimeInForce(v.tif),
-		IsTriggered:         v.is_triggered != 0,
-		NeedsReconciliation: v.needs_reconciliation != 0,
-		HasPendingCancel:    v.has_pending_cancel != 0,
-		HasPendingReplace:   v.has_pending_replace != 0,
-		OrderQty:            Qty{Mantissa: int64(v.order_qty.mantissa), Scale: uint8(v.order_qty.scale)},
-		PriceSpec:           priceSpecFromC(v.price_spec),
-		CumExecuted:         Qty{Mantissa: int64(v.cum_executed.mantissa), Scale: uint8(v.cum_executed.scale)},
-		CumAccounted:        Qty{Mantissa: int64(v.cum_accounted.mantissa), Scale: uint8(v.cum_accounted.scale)},
-		CumReported:         Qty{Mantissa: int64(v.cum_reported.mantissa), Scale: uint8(v.cum_reported.scale)},
-		LeavesQty:           Qty{Mantissa: int64(v.leaves_qty.mantissa), Scale: uint8(v.leaves_qty.scale)},
-		ExpireAt:            uint64(v.expire_at),
-		HasExpireAt:         v.has_expire_at != 0,
-		DeadlineRev:         uint64(v.deadline_rev),
-		LastRestateRev:      uint64(v.last_restate_rev),
-		UserData:            uint64(v.user_data),
+		OrderKey:             uint64(v.order_key),
+		OrdStatus:            OrdStatus(v.ord_status),
+		Ack:                  AckState(v.ack),
+		Closure:              ClosureState(v.closure),
+		ClosureSource:        uint8(v.closure_source),
+		Side:                 Side(v.side),
+		OrdType:              OrdType(v.ord_type),
+		TIF:                  TimeInForce(v.tif),
+		IsTriggered:          v.is_triggered != 0,
+		NeedsReconciliation:  v.needs_reconciliation != 0,
+		HistoryIncomplete:    v.history_incomplete != 0,
+		HasPendingCancel:     v.has_pending_cancel != 0,
+		HasPendingReplace:    v.has_pending_replace != 0,
+		TermPriceScale:       uint8(v.term_price_scale),
+		TermQtyScale:         uint8(v.term_qty_scale),
+		AcceptedPriceScale:   uint8(v.accepted_price_scale),
+		AcceptedQtyScale:     uint8(v.accepted_qty_scale),
+		AcctPriceScale:       uint8(v.acct_price_scale),
+		AcctQtyScale:         uint8(v.acct_qty_scale),
+		OrderQty:             Qty{Mantissa: int64(v.order_qty.mantissa), Scale: uint8(v.order_qty.scale)},
+		PriceSpec:            priceSpecFromC(v.price_spec),
+		CumExecuted:          Qty{Mantissa: int64(v.cum_executed.mantissa), Scale: uint8(v.cum_executed.scale)},
+		CumAccounted:         Qty{Mantissa: int64(v.cum_accounted.mantissa), Scale: uint8(v.cum_accounted.scale)},
+		CumReported:          Qty{Mantissa: int64(v.cum_reported.mantissa), Scale: uint8(v.cum_reported.scale)},
+		LeavesQty:            Qty{Mantissa: int64(v.leaves_qty.mantissa), Scale: uint8(v.leaves_qty.scale)},
+		ExpireAt:             uint64(v.expire_at),
+		HasExpireAt:          v.has_expire_at != 0,
+		DeadlineRev:          uint64(v.deadline_rev),
+		LedgerRemainingShare: uint32(v.ledger_remaining_share),
+		SeenReportsRemaining: uint32(v.seen_reports_remaining),
+		ExecInst:             uint32(v.exec_inst),
+		LastRestateRev:       uint64(v.last_restate_rev),
+		UserData:             uint64(v.user_data),
 	}
 	if v.limit_px.is_some != 0 {
 		ov.LimitPx = &Price{Mantissa: int64(v.limit_px.mantissa), Scale: uint8(v.limit_px.scale)}
@@ -639,9 +853,11 @@ func viewFromC(v C.ordstate_order_view_t) OrderView {
 	return ov
 }
 
+func noopFree() {}
+
 func cBytes(s string) (C.ordstate_bytes_t, func()) {
 	if len(s) == 0 {
-		return C.ordstate_bytes_t{}, func() {}
+		return C.ordstate_bytes_t{}, noopFree
 	}
 	cs := C.CBytes([]byte(s))
 	return C.ordstate_bytes_t{
@@ -674,15 +890,22 @@ type VenueNewOrder struct {
 }
 
 // scratch holds reusable CGo call buffers so hot-path transitions avoid per-call
-// heap allocations for output arrays, byte arenas, and <= 64-byte external IDs.
+// heap allocations for output arrays, byte arenas, request structs, and <= 64-byte external IDs.
 // idMem is a single 192-byte C-heap allocation (3 x 64-byte slots) freed in Close(),
 // keeping embedded ordstate_bytes_t pointers C-allocated per cgo pointer-passing rules.
 type scratch struct {
-	outBuf  [C.ORDSTATE_MAX_OUTPUTS_PER_CALL]C.ordstate_output_t
-	arena   [C.ORDSTATE_MAX_ARENA_BYTES_PER_CALL]C.uint8_t
-	idMem   unsafe.Pointer
-	outcome C.ordstate_outcome_t
-	diag    C.ordstate_diag_t
+	outBuf      [C.ORDSTATE_MAX_OUTPUTS_PER_CALL]C.ordstate_output_t
+	arena       [C.ORDSTATE_MAX_ARENA_BYTES_PER_CALL]C.uint8_t
+	idMem       unsafe.Pointer
+	outcome     C.ordstate_outcome_t
+	diag        C.ordstate_diag_t
+	purgeReq    C.ordstate_purge_t
+	venueNew    C.ordstate_venue_client_new_t
+	venueAccept C.ordstate_venue_accept_new_t
+	venueFill   C.ordstate_venue_fill_t
+	clientNew   C.ordstate_client_send_new_t
+	clientAck   C.ordstate_client_ack_new_t
+	clientExec  C.ordstate_client_exec_t
 }
 
 func (sc *scratch) init() {
@@ -699,7 +922,7 @@ func (sc *scratch) free() {
 func (sc *scratch) cBytesSlot(slot int, s string) (C.ordstate_bytes_t, func()) {
 	n := len(s)
 	if n == 0 {
-		return C.ordstate_bytes_t{}, func() {}
+		return C.ordstate_bytes_t{}, noopFree
 	}
 	if n <= 64 && sc.idMem != nil {
 		base := unsafe.Add(sc.idMem, slot*64)
@@ -708,7 +931,7 @@ func (sc *scratch) cBytesSlot(slot int, s string) (C.ordstate_bytes_t, func()) {
 		return C.ordstate_bytes_t{
 			ptr: (*C.uint8_t)(base),
 			len: C.uintptr_t(n),
-		}, func() {}
+		}, noopFree
 	}
 	return cBytes(s)
 }
@@ -848,8 +1071,9 @@ func (r *VenueRegistry) ClientNewOrder(req VenueNewOrder) (ApplyOutcome, error) 
 	inst, freeInst := r.sc.cBytesSlot(2, req.InstrumentID)
 	defer freeInst()
 
-	var creq C.ordstate_venue_client_new_t
-	creq.struct_size = C.uint32_t(unsafe.Sizeof(creq))
+	r.sc.venueNew = C.ordstate_venue_client_new_t{}
+	creq := &r.sc.venueNew
+	creq.struct_size = C.uint32_t(unsafe.Sizeof(*creq))
 	creq.cl_ord_id = cl
 	creq.report_exec_id = rep
 	creq.instrument_id = inst
@@ -893,7 +1117,7 @@ func (r *VenueRegistry) ClientNewOrder(req VenueNewOrder) (ApplyOutcome, error) 
 	r.sc.diag.struct_size = C.uint32_t(unsafe.Sizeof(r.sc.diag))
 
 	st := C.ordstate_venue_on_client_new(
-		r.handle, &creq, &r.sc.outBuf[0], C.uintptr_t(len(r.sc.outBuf)),
+		r.handle, creq, &r.sc.outBuf[0], C.uintptr_t(len(r.sc.outBuf)),
 		C.uintptr_t(unsafe.Sizeof(r.sc.outBuf[0])), &r.sc.arena[0], C.uintptr_t(len(r.sc.arena)),
 		&r.sc.outcome, &r.sc.diag,
 	)
@@ -917,8 +1141,9 @@ func (r *VenueRegistry) EngineAcceptNew(orderKey uint64, execID, venueOrderID st
 	vid, freeVid := r.sc.cBytesSlot(1, venueOrderID)
 	defer freeVid()
 
-	var creq C.ordstate_venue_accept_new_t
-	creq.struct_size = C.uint32_t(unsafe.Sizeof(creq))
+	r.sc.venueAccept = C.ordstate_venue_accept_new_t{}
+	creq := &r.sc.venueAccept
+	creq.struct_size = C.uint32_t(unsafe.Sizeof(*creq))
 	creq.key = C.uint64_t(orderKey)
 	creq.exec_id = eid
 	creq.venue_order_id = vid
@@ -928,7 +1153,7 @@ func (r *VenueRegistry) EngineAcceptNew(orderKey uint64, execID, venueOrderID st
 	r.sc.diag.struct_size = C.uint32_t(unsafe.Sizeof(r.sc.diag))
 
 	st := C.ordstate_venue_on_engine_accept_new(
-		r.handle, &creq, &r.sc.outBuf[0], C.uintptr_t(len(r.sc.outBuf)),
+		r.handle, creq, &r.sc.outBuf[0], C.uintptr_t(len(r.sc.outBuf)),
 		C.uintptr_t(unsafe.Sizeof(r.sc.outBuf[0])), &r.sc.arena[0], C.uintptr_t(len(r.sc.arena)),
 		&r.sc.outcome, &r.sc.diag,
 	)
@@ -946,8 +1171,9 @@ func (r *VenueRegistry) EngineFill(orderKey uint64, execID string, lastQty Qty, 
 	eid, freeEid := r.sc.cBytesSlot(0, execID)
 	defer freeEid()
 
-	var creq C.ordstate_venue_fill_t
-	creq.struct_size = C.uint32_t(unsafe.Sizeof(creq))
+	r.sc.venueFill = C.ordstate_venue_fill_t{}
+	creq := &r.sc.venueFill
+	creq.struct_size = C.uint32_t(unsafe.Sizeof(*creq))
 	creq.key = C.uint64_t(orderKey)
 	creq.exec_id = eid
 	creq.last_qty.mantissa = C.int64_t(lastQty.Mantissa)
@@ -960,7 +1186,7 @@ func (r *VenueRegistry) EngineFill(orderKey uint64, execID string, lastQty Qty, 
 	r.sc.diag.struct_size = C.uint32_t(unsafe.Sizeof(r.sc.diag))
 
 	st := C.ordstate_venue_on_engine_fill(
-		r.handle, &creq, &r.sc.outBuf[0], C.uintptr_t(len(r.sc.outBuf)),
+		r.handle, creq, &r.sc.outBuf[0], C.uintptr_t(len(r.sc.outBuf)),
 		C.uintptr_t(unsafe.Sizeof(r.sc.outBuf[0])), &r.sc.arena[0], C.uintptr_t(len(r.sc.arena)),
 		&r.sc.outcome, &r.sc.diag,
 	)
@@ -975,11 +1201,11 @@ func (r *VenueRegistry) ClientCancelRequest(clOrdID, origClOrdID, reportExecID s
 	if r.handle == nil {
 		return ApplyOutcome{}, ErrClosed
 	}
-	cl, freeCl := cBytes(clOrdID)
+	cl, freeCl := r.sc.cBytesSlot(0, clOrdID)
 	defer freeCl()
-	orig, freeOrig := cBytes(origClOrdID)
+	orig, freeOrig := r.sc.cBytesSlot(1, origClOrdID)
 	defer freeOrig()
-	rep, freeRep := cBytes(reportExecID)
+	rep, freeRep := r.sc.cBytesSlot(2, reportExecID)
 	defer freeRep()
 
 	var creq C.ordstate_venue_client_cancel_t
@@ -989,22 +1215,18 @@ func (r *VenueRegistry) ClientCancelRequest(clOrdID, origClOrdID, reportExecID s
 	creq.report_exec_id = rep
 	creq.ts = C.uint64_t(ts)
 
-	var outBuf [C.ORDSTATE_MAX_OUTPUTS_PER_CALL]C.ordstate_output_t
-	var arena [C.ORDSTATE_MAX_ARENA_BYTES_PER_CALL]C.uint8_t
-	var outcome C.ordstate_outcome_t
-	outcome.struct_size = C.uint32_t(unsafe.Sizeof(outcome))
-	var diag C.ordstate_diag_t
-	diag.struct_size = C.uint32_t(unsafe.Sizeof(diag))
+	r.sc.outcome.struct_size = C.uint32_t(unsafe.Sizeof(r.sc.outcome))
+	r.sc.diag.struct_size = C.uint32_t(unsafe.Sizeof(r.sc.diag))
 
 	st := C.ordstate_venue_on_client_cancel(
-		r.handle, &creq, &outBuf[0], C.uintptr_t(len(outBuf)),
-		C.uintptr_t(unsafe.Sizeof(outBuf[0])), &arena[0], C.uintptr_t(len(arena)),
-		&outcome, &diag,
+		r.handle, &creq, &r.sc.outBuf[0], C.uintptr_t(len(r.sc.outBuf)),
+		C.uintptr_t(unsafe.Sizeof(r.sc.outBuf[0])), &r.sc.arena[0], C.uintptr_t(len(r.sc.arena)),
+		&r.sc.outcome, &r.sc.diag,
 	)
 	if err := checkStatus("ordstate_venue_on_client_cancel", st); err != nil {
 		return ApplyOutcome{}, err
 	}
-	return outcomeFromC(outcome, &outBuf, &arena), nil
+	return outcomeFromC(r.sc.outcome, &r.sc.outBuf, &r.sc.arena), nil
 }
 
 // EngineAcceptCancel accepts a pending cancel (or unsolicited cancel when reqClOrdID == "").
@@ -1012,9 +1234,9 @@ func (r *VenueRegistry) EngineAcceptCancel(orderKey uint64, execID, reqClOrdID s
 	if r.handle == nil {
 		return ApplyOutcome{}, ErrClosed
 	}
-	eid, freeEid := cBytes(execID)
+	eid, freeEid := r.sc.cBytesSlot(0, execID)
 	defer freeEid()
-	req, freeReq := cBytes(reqClOrdID)
+	req, freeReq := r.sc.cBytesSlot(1, reqClOrdID)
 	defer freeReq()
 
 	var creq C.ordstate_venue_accept_cancel_t
@@ -1024,22 +1246,18 @@ func (r *VenueRegistry) EngineAcceptCancel(orderKey uint64, execID, reqClOrdID s
 	creq.req_cl_ord_id = req
 	creq.ts = C.uint64_t(ts)
 
-	var outBuf [C.ORDSTATE_MAX_OUTPUTS_PER_CALL]C.ordstate_output_t
-	var arena [C.ORDSTATE_MAX_ARENA_BYTES_PER_CALL]C.uint8_t
-	var outcome C.ordstate_outcome_t
-	outcome.struct_size = C.uint32_t(unsafe.Sizeof(outcome))
-	var diag C.ordstate_diag_t
-	diag.struct_size = C.uint32_t(unsafe.Sizeof(diag))
+	r.sc.outcome.struct_size = C.uint32_t(unsafe.Sizeof(r.sc.outcome))
+	r.sc.diag.struct_size = C.uint32_t(unsafe.Sizeof(r.sc.diag))
 
 	st := C.ordstate_venue_on_engine_accept_cancel(
-		r.handle, &creq, &outBuf[0], C.uintptr_t(len(outBuf)),
-		C.uintptr_t(unsafe.Sizeof(outBuf[0])), &arena[0], C.uintptr_t(len(arena)),
-		&outcome, &diag,
+		r.handle, &creq, &r.sc.outBuf[0], C.uintptr_t(len(r.sc.outBuf)),
+		C.uintptr_t(unsafe.Sizeof(r.sc.outBuf[0])), &r.sc.arena[0], C.uintptr_t(len(r.sc.arena)),
+		&r.sc.outcome, &r.sc.diag,
 	)
 	if err := checkStatus("ordstate_venue_on_engine_accept_cancel", st); err != nil {
 		return ApplyOutcome{}, err
 	}
-	return outcomeFromC(outcome, &outBuf, &arena), nil
+	return outcomeFromC(r.sc.outcome, &r.sc.outBuf, &r.sc.arena), nil
 }
 
 // PurgeOrder purges a terminal order and releases its slot and history.
@@ -1047,8 +1265,9 @@ func (r *VenueRegistry) PurgeOrder(orderKey, ts uint64) (ApplyOutcome, error) {
 	if r.handle == nil {
 		return ApplyOutcome{}, ErrClosed
 	}
-	var creq C.ordstate_purge_t
-	creq.struct_size = C.uint32_t(unsafe.Sizeof(creq))
+	r.sc.purgeReq = C.ordstate_purge_t{}
+	creq := &r.sc.purgeReq
+	creq.struct_size = C.uint32_t(unsafe.Sizeof(*creq))
 	creq.key = C.uint64_t(orderKey)
 	creq.confirm_discard_history = 1
 	creq.ts = C.uint64_t(ts)
@@ -1057,7 +1276,7 @@ func (r *VenueRegistry) PurgeOrder(orderKey, ts uint64) (ApplyOutcome, error) {
 	r.sc.diag.struct_size = C.uint32_t(unsafe.Sizeof(r.sc.diag))
 
 	st := C.ordstate_venue_purge(
-		r.handle, &creq, &r.sc.outBuf[0], C.uintptr_t(len(r.sc.outBuf)),
+		r.handle, creq, &r.sc.outBuf[0], C.uintptr_t(len(r.sc.outBuf)),
 		C.uintptr_t(unsafe.Sizeof(r.sc.outBuf[0])), &r.sc.arena[0], C.uintptr_t(len(r.sc.arena)),
 		&r.sc.outcome, &r.sc.diag,
 	)
@@ -1222,8 +1441,9 @@ func (r *ClientRegistry) SendNew(req ClientNewOrder) (ApplyOutcome, error) {
 	inst, freeInst := r.sc.cBytesSlot(1, req.InstrumentID)
 	defer freeInst()
 
-	var creq C.ordstate_client_send_new_t
-	creq.struct_size = C.uint32_t(unsafe.Sizeof(creq))
+	r.sc.clientNew = C.ordstate_client_send_new_t{}
+	creq := &r.sc.clientNew
+	creq.struct_size = C.uint32_t(unsafe.Sizeof(*creq))
 	creq.cl_ord_id = cl
 	creq.instrument_id = inst
 	creq.side = C.uint8_t(req.Side)
@@ -1266,7 +1486,7 @@ func (r *ClientRegistry) SendNew(req ClientNewOrder) (ApplyOutcome, error) {
 	r.sc.diag.struct_size = C.uint32_t(unsafe.Sizeof(r.sc.diag))
 
 	st := C.ordstate_client_send_new(
-		r.handle, &creq, &r.sc.outBuf[0], C.uintptr_t(len(r.sc.outBuf)),
+		r.handle, creq, &r.sc.outBuf[0], C.uintptr_t(len(r.sc.outBuf)),
 		C.uintptr_t(unsafe.Sizeof(r.sc.outBuf[0])), &r.sc.arena[0], C.uintptr_t(len(r.sc.arena)),
 		&r.sc.outcome, &r.sc.diag,
 	)
@@ -1325,8 +1545,9 @@ func (r *ClientRegistry) OnAckNewWithObs(orderKey uint64, clOrdID, venueOrderID 
 	vid, freeVid := r.sc.cBytesSlot(1, venueOrderID)
 	defer freeVid()
 
-	var creq C.ordstate_client_ack_new_t
-	creq.struct_size = C.uint32_t(unsafe.Sizeof(creq))
+	r.sc.clientAck = C.ordstate_client_ack_new_t{}
+	creq := &r.sc.clientAck
+	creq.struct_size = C.uint32_t(unsafe.Sizeof(*creq))
 	creq.target = keyTarget(orderKey)
 	creq.cl_ord_id = cl
 	creq.venue_order_id = vid
@@ -1337,7 +1558,7 @@ func (r *ClientRegistry) OnAckNewWithObs(orderKey uint64, clOrdID, venueOrderID 
 	r.sc.diag.struct_size = C.uint32_t(unsafe.Sizeof(r.sc.diag))
 
 	st := C.ordstate_client_on_ack_new(
-		r.handle, &creq, &r.sc.outBuf[0], C.uintptr_t(len(r.sc.outBuf)),
+		r.handle, creq, &r.sc.outBuf[0], C.uintptr_t(len(r.sc.outBuf)),
 		C.uintptr_t(unsafe.Sizeof(r.sc.outBuf[0])), &r.sc.arena[0], C.uintptr_t(len(r.sc.arena)),
 		&r.sc.outcome, &r.sc.diag,
 	)
@@ -1360,8 +1581,9 @@ func (r *ClientRegistry) OnExecutionWithObs(orderKey uint64, execID string, last
 	eid, freeEid := r.sc.cBytesSlot(0, execID)
 	defer freeEid()
 
-	var creq C.ordstate_client_exec_t
-	creq.struct_size = C.uint32_t(unsafe.Sizeof(creq))
+	r.sc.clientExec = C.ordstate_client_exec_t{}
+	creq := &r.sc.clientExec
+	creq.struct_size = C.uint32_t(unsafe.Sizeof(*creq))
 	creq.target = keyTarget(orderKey)
 	creq.exec_id = eid
 	creq.last_qty.mantissa = C.int64_t(lastQty.Mantissa)
@@ -1375,7 +1597,7 @@ func (r *ClientRegistry) OnExecutionWithObs(orderKey uint64, execID string, last
 	r.sc.diag.struct_size = C.uint32_t(unsafe.Sizeof(r.sc.diag))
 
 	st := C.ordstate_client_on_execution(
-		r.handle, &creq, &r.sc.outBuf[0], C.uintptr_t(len(r.sc.outBuf)),
+		r.handle, creq, &r.sc.outBuf[0], C.uintptr_t(len(r.sc.outBuf)),
 		C.uintptr_t(unsafe.Sizeof(r.sc.outBuf[0])), &r.sc.arena[0], C.uintptr_t(len(r.sc.arena)),
 		&r.sc.outcome, &r.sc.diag,
 	)
@@ -1390,7 +1612,7 @@ func (r *ClientRegistry) SendCancel(reqClOrdID string, orderKey, ts uint64) (App
 	if r.handle == nil {
 		return ApplyOutcome{}, ErrClosed
 	}
-	req, freeReq := cBytes(reqClOrdID)
+	req, freeReq := r.sc.cBytesSlot(0, reqClOrdID)
 	defer freeReq()
 
 	var creq C.ordstate_client_send_cancel_t
@@ -1399,22 +1621,18 @@ func (r *ClientRegistry) SendCancel(reqClOrdID string, orderKey, ts uint64) (App
 	creq.target = keyTarget(orderKey)
 	creq.ts = C.uint64_t(ts)
 
-	var outBuf [C.ORDSTATE_MAX_OUTPUTS_PER_CALL]C.ordstate_output_t
-	var arena [C.ORDSTATE_MAX_ARENA_BYTES_PER_CALL]C.uint8_t
-	var outcome C.ordstate_outcome_t
-	outcome.struct_size = C.uint32_t(unsafe.Sizeof(outcome))
-	var diag C.ordstate_diag_t
-	diag.struct_size = C.uint32_t(unsafe.Sizeof(diag))
+	r.sc.outcome.struct_size = C.uint32_t(unsafe.Sizeof(r.sc.outcome))
+	r.sc.diag.struct_size = C.uint32_t(unsafe.Sizeof(r.sc.diag))
 
 	st := C.ordstate_client_send_cancel(
-		r.handle, &creq, &outBuf[0], C.uintptr_t(len(outBuf)),
-		C.uintptr_t(unsafe.Sizeof(outBuf[0])), &arena[0], C.uintptr_t(len(arena)),
-		&outcome, &diag,
+		r.handle, &creq, &r.sc.outBuf[0], C.uintptr_t(len(r.sc.outBuf)),
+		C.uintptr_t(unsafe.Sizeof(r.sc.outBuf[0])), &r.sc.arena[0], C.uintptr_t(len(r.sc.arena)),
+		&r.sc.outcome, &r.sc.diag,
 	)
 	if err := checkStatus("ordstate_client_send_cancel", st); err != nil {
 		return ApplyOutcome{}, err
 	}
-	return outcomeFromC(outcome, &outBuf, &arena), nil
+	return outcomeFromC(r.sc.outcome, &r.sc.outBuf, &r.sc.arena), nil
 }
 
 // OnCanceled applies a counterparty cancellation report without an observation boundary.
@@ -1427,9 +1645,9 @@ func (r *ClientRegistry) OnCanceledWithObs(orderKey uint64, clOrdID, venueOrderI
 	if r.handle == nil {
 		return ApplyOutcome{}, ErrClosed
 	}
-	cl, freeCl := cBytes(clOrdID)
+	cl, freeCl := r.sc.cBytesSlot(0, clOrdID)
 	defer freeCl()
-	vid, freeVid := cBytes(venueOrderID)
+	vid, freeVid := r.sc.cBytesSlot(1, venueOrderID)
 	defer freeVid()
 
 	var creq C.ordstate_client_canceled_t
@@ -1440,22 +1658,18 @@ func (r *ClientRegistry) OnCanceledWithObs(orderKey uint64, clOrdID, venueOrderI
 	creq.obs_boundary = optObsBoundaryToC(obs)
 	creq.ts = C.uint64_t(ts)
 
-	var outBuf [C.ORDSTATE_MAX_OUTPUTS_PER_CALL]C.ordstate_output_t
-	var arena [C.ORDSTATE_MAX_ARENA_BYTES_PER_CALL]C.uint8_t
-	var outcome C.ordstate_outcome_t
-	outcome.struct_size = C.uint32_t(unsafe.Sizeof(outcome))
-	var diag C.ordstate_diag_t
-	diag.struct_size = C.uint32_t(unsafe.Sizeof(diag))
+	r.sc.outcome.struct_size = C.uint32_t(unsafe.Sizeof(r.sc.outcome))
+	r.sc.diag.struct_size = C.uint32_t(unsafe.Sizeof(r.sc.diag))
 
 	st := C.ordstate_client_on_canceled(
-		r.handle, &creq, &outBuf[0], C.uintptr_t(len(outBuf)),
-		C.uintptr_t(unsafe.Sizeof(outBuf[0])), &arena[0], C.uintptr_t(len(arena)),
-		&outcome, &diag,
+		r.handle, &creq, &r.sc.outBuf[0], C.uintptr_t(len(r.sc.outBuf)),
+		C.uintptr_t(unsafe.Sizeof(r.sc.outBuf[0])), &r.sc.arena[0], C.uintptr_t(len(r.sc.arena)),
+		&r.sc.outcome, &r.sc.diag,
 	)
 	if err := checkStatus("ordstate_client_on_canceled", st); err != nil {
 		return ApplyOutcome{}, err
 	}
-	return outcomeFromC(outcome, &outBuf, &arena), nil
+	return outcomeFromC(r.sc.outcome, &r.sc.outBuf, &r.sc.arena), nil
 }
 
 // PurgeOrder purges a terminal order and releases its slot and history.
@@ -1463,8 +1677,9 @@ func (r *ClientRegistry) PurgeOrder(orderKey, ts uint64) (ApplyOutcome, error) {
 	if r.handle == nil {
 		return ApplyOutcome{}, ErrClosed
 	}
-	var creq C.ordstate_purge_t
-	creq.struct_size = C.uint32_t(unsafe.Sizeof(creq))
+	r.sc.purgeReq = C.ordstate_purge_t{}
+	creq := &r.sc.purgeReq
+	creq.struct_size = C.uint32_t(unsafe.Sizeof(*creq))
 	creq.key = C.uint64_t(orderKey)
 	creq.confirm_discard_history = 1
 	creq.ts = C.uint64_t(ts)
@@ -1473,7 +1688,7 @@ func (r *ClientRegistry) PurgeOrder(orderKey, ts uint64) (ApplyOutcome, error) {
 	r.sc.diag.struct_size = C.uint32_t(unsafe.Sizeof(r.sc.diag))
 
 	st := C.ordstate_client_purge(
-		r.handle, &creq, &r.sc.outBuf[0], C.uintptr_t(len(r.sc.outBuf)),
+		r.handle, creq, &r.sc.outBuf[0], C.uintptr_t(len(r.sc.outBuf)),
 		C.uintptr_t(unsafe.Sizeof(r.sc.outBuf[0])), &r.sc.arena[0], C.uintptr_t(len(r.sc.arena)),
 		&r.sc.outcome, &r.sc.diag,
 	)

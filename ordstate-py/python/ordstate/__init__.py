@@ -2,6 +2,7 @@
 
 from ordstate._ordstate import (
     CLEAR,
+    _ClearType,
     ClientRegistry,
     ObsBoundary,
     OrderSnapshot,
@@ -16,6 +17,7 @@ from ordstate._ordstate import (
 
 __all__ = [
     "CLEAR",
+    "_ClearType",
     "ClientRegistry",
     "ObsBoundary",
     "OrderSnapshot",
