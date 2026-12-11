@@ -45,6 +45,13 @@ pub struct OrderSnapshot {
     /// Optional expiration timestamp.
     pub expire_at: Option<Timestamp>,
     /// Cumulative executed quantity observed in the snapshot.
+    ///
+    /// For [`ClientInput::OnOrderSnapshot`] (both authoritative and non-authoritative), this is the
+    /// venue's current reported cumulative quantity: if the order previously observed an
+    /// `OnReplaced { resets_cum_baseline: true }`, the registry adds the stored `cum_baseline` to
+    /// `cum_qty` to obtain lifetime executed quantity. For [`ClientInput::AdoptOrder`] and
+    /// [`crate::client::ClientRegistry::export_order`], `cum_qty` is the lifetime total cumulative
+    /// quantity (`cum_baseline` starts at `0` on adoption).
     pub cum_qty: Qty,
     /// Leaves quantity observed in the snapshot, if reported.
     pub leaves_qty: Option<Qty>,
@@ -426,6 +433,17 @@ pub enum ClientInput {
         ts: Timestamp,
     },
     /// Adopts a pre-existing broker order as a new authoritative anchor (`history_incomplete = true`).
+    ///
+    /// # Cumulative Baseline Handover (`resets_cum_baseline`)
+    /// Under C ABI `1.0` and Replay Schema `v4`, [`OrderSnapshot`] carries lifetime total
+    /// `cum_qty` without a separate `cum_baseline` field, so `AdoptOrder` initializes
+    /// `cum_baseline = 0` and sets `cum_accounted = cum_reported = snapshot.cum_qty`.
+    /// If the venue previously reset its `CumQty` counter on a replace
+    /// (`OnReplaced { resets_cum_baseline: true }`) after pre-reset cumulative quantity `B`,
+    /// the host must either normalize subsequent broker-reported `reported_cum` /
+    /// `OrderSnapshot.cum_qty` values by adding `B` before feeding them to the adopting
+    /// registry, or adopt the post-replace segment with the venue's post-replace
+    /// `order_qty` and `cum_qty` (excluding `B`).
     AdoptOrder {
         /// Optional `ClOrdId` (at least one of `cl_ord_id` or `venue_order_id` must be `Some`).
         cl_ord_id: Option<ClOrdId>,
