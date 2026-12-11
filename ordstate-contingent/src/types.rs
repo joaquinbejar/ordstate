@@ -1,8 +1,8 @@
 //! Domain types for contingent order groups (OCO, OTO, and Bracket / OTOCO).
 
 use ordstate_core::prelude::{
-    ClOrdId, ExecInstFlags, InstrumentId, NonZeroQty, OrdType, OrderKey, Price, PriceSpec, Qty,
-    Side, TimeInForce, Timestamp, UserData,
+    ClOrdId, ExecInstFlags, FieldUpdate, InstrumentId, NonZeroQty, OrdType, OrderKey, Price,
+    PriceSpec, Qty, Side, TimeInForce, Timestamp, UserData,
 };
 
 /// Monotonic identifier for a contingent order group.
@@ -161,8 +161,29 @@ pub struct LegState {
     pub cum_at_cancel_request: Option<Qty>,
     /// Original blueprint quantity for armed/triggered child legs.
     pub blueprint_qty: Option<NonZeroQty>,
+    /// Original blueprint iceberg display quantity for armed/triggered child legs.
+    pub blueprint_display_qty: Option<NonZeroQty>,
+    /// Original blueprint minimum execution quantity for armed/triggered child legs.
+    pub blueprint_min_qty: Option<NonZeroQty>,
+    /// Latest observed (or initially submitted) active iceberg display quantity for this leg.
+    pub active_display_qty: Option<Qty>,
+    /// Latest observed (or initially submitted) active minimum execution quantity for this leg.
+    pub active_min_qty: Option<Qty>,
     /// Last submitted or resize-requested quantity for a child leg.
     pub synced_qty: Option<NonZeroQty>,
+    /// Latest confirmed active order quantity for a child leg.
+    pub confirmed_qty: Option<NonZeroQty>,
+    /// Target quantity of the currently in-flight `ResizeOrder` request, if any.
+    pub resize_requested_qty: Option<NonZeroQty>,
+    /// Whether `OrderView::has_pending_replace == true` has been observed for the current
+    /// in-flight resize request on this leg.
+    pub resize_pending_observed: bool,
+    /// Number of resize retries already performed for this leg after resize rejections.
+    pub resize_retry_count: u32,
+    /// Whether resize retries for this leg have been exhausted and `ResizeFailed` was emitted.
+    pub resize_failed: bool,
+    /// Target quantity for which `ResizeFailed` was emitted, so a new desired quantity can retry.
+    pub last_failed_resize_qty: Option<NonZeroQty>,
 }
 
 impl LegState {
@@ -183,7 +204,17 @@ impl LegState {
             cum_executed: Qty::ZERO,
             cum_at_cancel_request: None,
             blueprint_qty: None,
+            blueprint_display_qty: None,
+            blueprint_min_qty: None,
+            active_display_qty: None,
+            active_min_qty: None,
             synced_qty: None,
+            confirmed_qty: None,
+            resize_requested_qty: None,
+            resize_pending_observed: false,
+            resize_retry_count: 0,
+            resize_failed: false,
+            last_failed_resize_qty: None,
         }
     }
 
@@ -191,6 +222,8 @@ impl LegState {
     #[must_use]
     pub const fn armed(role: LegRole, spec: ChildOrderSpec) -> Self {
         let blueprint_qty = Some(spec.qty);
+        let blueprint_display_qty = spec.display_qty;
+        let blueprint_min_qty = spec.min_qty;
         Self {
             role,
             order_key: None,
@@ -205,7 +238,17 @@ impl LegState {
             cum_executed: Qty::ZERO,
             cum_at_cancel_request: None,
             blueprint_qty,
+            blueprint_display_qty,
+            blueprint_min_qty,
+            active_display_qty: None,
+            active_min_qty: None,
             synced_qty: None,
+            confirmed_qty: None,
+            resize_requested_qty: None,
+            resize_pending_observed: false,
+            resize_retry_count: 0,
+            resize_failed: false,
+            last_failed_resize_qty: None,
         }
     }
 
@@ -232,6 +275,9 @@ pub struct ContingentGroup {
     pub trigger_policy: TriggerPolicy,
     /// Legs belonging to this group (2 for OCO/OTO, 3 for Bracket).
     pub legs: Vec<LegState>,
+    /// Entry executed quantity for which an active over-execution `UnprotectedPosition` alert
+    /// has already been emitted (prevents duplicate alerts on cancel retries).
+    pub over_exec_notified_qty: Option<Qty>,
 }
 
 /// Deterministic action emitted by [`crate::ContingentOrchestrator`] for the host to execute
@@ -278,6 +324,14 @@ pub enum ContingentAction {
         req_cl_ord_id: ClOrdId,
         /// Updated target quantity.
         new_qty: NonZeroQty,
+        /// Updated iceberg display quantity (`FieldUpdate::Keep` when unchanged,
+        /// `FieldUpdate::Set(clamped)` when `new_qty` drops below the active `display_qty` or
+        /// rises toward the blueprint's `display_qty`).
+        new_display_qty: FieldUpdate<NonZeroQty>,
+        /// Updated minimum execution quantity (`FieldUpdate::Keep` when unchanged,
+        /// `FieldUpdate::Set(clamped)` when `new_qty` drops below the active `min_qty` or
+        /// rises toward the blueprint's `min_qty`).
+        new_min_qty: FieldUpdate<NonZeroQty>,
         /// Caller-supplied timestamp carried from the triggering event.
         ts: Timestamp,
     },
@@ -367,6 +421,38 @@ pub enum ContingentEvent {
         role: LegRole,
         /// Order key of the deferred stop order.
         order_key: OrderKey,
+    },
+    /// A previously requested resize on an open child leg was rejected or failed to apply;
+    /// the orchestrator invalidated the optimistic quantity and re-emitted a bounded retry
+    /// [`ContingentAction::ResizeOrder`].
+    ResizeRejected {
+        /// Affected group.
+        group_id: GroupId,
+        /// Role of the leg whose resize was rejected.
+        role: LegRole,
+        /// Order key of the leg whose resize was rejected.
+        order_key: OrderKey,
+        /// Target quantity requested by the rejected resize.
+        requested_qty: NonZeroQty,
+        /// Confirmed active quantity remaining on the leg.
+        active_qty: Qty,
+    },
+    /// Resize retries for an open child leg reached the configured maximum
+    /// (`max_cancel_retries`) without taking effect. No further automatic resize requests
+    /// will be emitted for this target quantity; the host/risk engine must intervene.
+    ResizeFailed {
+        /// Affected group.
+        group_id: GroupId,
+        /// Role of the leg whose resize failed.
+        role: LegRole,
+        /// Order key of the leg whose resize failed.
+        order_key: OrderKey,
+        /// Target quantity that failed to apply.
+        requested_qty: NonZeroQty,
+        /// Confirmed active quantity remaining on the leg.
+        active_qty: Qty,
+        /// Total resize attempts emitted (initial attempt plus retries).
+        attempts: u32,
     },
 }
 
