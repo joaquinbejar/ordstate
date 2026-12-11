@@ -187,7 +187,7 @@ fn sim_broker_profile_tastytrade_non_atomic_replace_and_sequenceless_snapshot() 
         .expect("replaced");
     metrics.record(&r, &buf);
 
-    // 5. Reconnect: sequence-less REST snapshot arrives (omitting expire_at, cum=5 -> filled).
+    // 5. Reconnect: sequence-less REST snapshot arrives (omitting expire_at, 3 filled on new leg + 2 baseline = 5 -> filled).
     let r = creg
         .apply(
             ClientInput::OnOrderSnapshot {
@@ -210,7 +210,7 @@ fn sim_broker_profile_tastytrade_non_atomic_replace_and_sequenceless_snapshot() 
                     display_qty: None,
                     min_qty: None,
                     price_spec: PriceSpec::None,
-                    cum_qty: q(5),
+                    cum_qty: q(3),
                     leaves_qty: Some(q(0)),
                     avg_px: Some(px(-248)),
                     obs_boundary: None,

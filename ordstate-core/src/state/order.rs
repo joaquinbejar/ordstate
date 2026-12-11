@@ -188,12 +188,28 @@ impl OrderState {
             RawQty::ZERO
         } else if let Some(rep_leaves) = self.reported_leaves {
             rep_leaves
+        } else if self.acct_qty_scale >= self.accepted_qty_scale {
+            let delta = self.acct_qty_scale - self.accepted_qty_scale;
+            let factor = crate::types::fixed::pow10_i128(delta).unwrap_or(1);
+            let order_qty_128 = i128::from(self.order_qty.get()) * factor;
+            let cum_128 = i128::from(effective_cum.get());
+            if order_qty_128 > cum_128 {
+                let diff = order_qty_128 - cum_128;
+                RawQty(i64::try_from(diff).unwrap_or(i64::MAX))
+            } else {
+                RawQty::ZERO
+            }
         } else {
-            let order_qty_at_acct = self.order_qty_at_acct_scale().unwrap_or(self.order_qty);
-            if order_qty_at_acct > effective_cum {
-                order_qty_at_acct
-                    .checked_sub(effective_cum)
-                    .unwrap_or(RawQty::ZERO)
+            let delta = self.accepted_qty_scale - self.acct_qty_scale;
+            let factor = crate::types::fixed::pow10_i128(delta).unwrap_or(1);
+            let order_qty_128 = i128::from(self.order_qty.get());
+            let cum_128 = i128::from(effective_cum.get()) * factor;
+            if order_qty_128 > cum_128 {
+                let diff = order_qty_128 - cum_128;
+                // Ceiling division so any positive fractional remainder stays > 0 at
+                // `acct_qty_scale` and never misprojects an open order as `Filled`.
+                let ceil_at_acct = (diff + factor - 1) / factor;
+                RawQty(i64::try_from(ceil_at_acct).unwrap_or(i64::MAX))
             } else {
                 RawQty::ZERO
             }
