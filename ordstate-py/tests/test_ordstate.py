@@ -1186,3 +1186,125 @@ def test_issue_102_obs_boundary_snapshots_and_client_facts():
             limit_px=Price.from_str("100.00"),
             obs_boundary="bad",  # type: ignore[arg-type]
         )
+
+
+def test_issue_119_clear_copy_pickle_and_type_export():
+    import copy
+    import dataclasses
+    import pickle
+    import ordstate
+    import ordstate._ordstate as ext
+
+    assert hasattr(ordstate, "_ClearType")
+    assert hasattr(ext, "_ClearType")
+    assert ordstate._ClearType is ext._ClearType
+    assert isinstance(ordstate.CLEAR, ordstate._ClearType)
+
+    assert copy.copy(ordstate.CLEAR) is ordstate.CLEAR
+    assert copy.deepcopy(ordstate.CLEAR) is ordstate.CLEAR
+    copied_dict = copy.deepcopy({"new_limit_px": ordstate.CLEAR})
+    assert copied_dict["new_limit_px"] is ordstate.CLEAR
+
+    @dataclasses.dataclass
+    class ReplaceArgs:
+        new_display_qty: object = ordstate.CLEAR
+        new_limit_px: object = None
+
+    d = dataclasses.asdict(ReplaceArgs())
+    assert d["new_display_qty"] is ordstate.CLEAR
+    assert d["new_limit_px"] is None
+
+    for proto in range(pickle.HIGHEST_PROTOCOL + 1):
+        roundtripped = pickle.loads(pickle.dumps(ordstate.CLEAR, protocol=proto))
+        assert roundtripped is ordstate.CLEAR
+
+
+def test_issue_119_price_qty_pickle_all_protocols():
+    import pickle
+
+    px = Price.from_str("101.25")
+    qty = Qty.from_str("42.500")
+    for proto in range(pickle.HIGHEST_PROTOCOL + 1):
+        px2 = pickle.loads(pickle.dumps(px, protocol=proto))
+        qty2 = pickle.loads(pickle.dumps(qty, protocol=proto))
+        assert px2 == px and px2.raw == px.raw and px2.scale == px.scale
+        assert qty2 == qty and qty2.raw == qty.raw and qty2.scale == qty.scale
+
+
+def test_issue_119_send_replace_flat_keys_distinguish_clear_from_keep():
+    import ordstate
+
+    cli = ClientRegistry(RegistryConfig(max_orders=16))
+    r = cli.send_new(
+        cl_ord_id="C119-1",
+        instrument_id="AAPL",
+        side="buy",
+        ord_type="limit",
+        tif="gtc",
+        qty=Qty.from_str("10"),
+        limit_px=Price.from_str("100.00"),
+        display_qty=Qty.from_str("2"),
+        min_qty=Qty.from_str("1"),
+        ts=1,
+    )
+    k = r["outputs"][0]["order_key"]
+    cli.on_ack_new(k, ts=2, venue_order_id="V119-1")
+
+    rep = cli.send_replace(
+        "C119-2",
+        k,
+        Qty.from_str("10"),
+        3,
+        new_limit_px=Price.from_str("101.00"),
+        new_display_qty=ordstate.CLEAR,
+        new_min_qty=None,
+    )
+    out = rep["outputs"][0]
+    assert out["kind"] == "send_replace_request"
+    assert out["new_limit_px"] == Price.from_str("101.00")
+    assert out["new_display_qty"] is ordstate.CLEAR
+    assert out["new_min_qty"] is None
+    assert out["new_stop_px"] is None
+    assert out["new_expire_at"] is None
+    assert out["new_price_spec"] is None
+    assert out["replace_terms"]["new_display_qty"] == {"op": "clear"}
+    assert out["replace_terms"]["new_min_qty"] == {"op": "keep"}
+
+
+def test_issue_119_scale_error_mentions_explicit_term_scales():
+    ven = VenueRegistry(RegistryConfig(max_orders=16))
+    r = ven.client_new_order(
+        cl_ord_id="V119-S1",
+        report_exec_id="R119-0",
+        instrument_id="AAPL",
+        side="buy",
+        ord_type="limit",
+        tif="gtc",
+        qty=Qty.from_str("100"),
+        limit_px=Price.from_str("101"),
+        ts=1,
+    )
+    k = r["outputs"][0]["order_key"]
+    ven.engine_accept_new(k, "E119-1", "VV119-1", ts=2)
+
+    with pytest.raises(ValueError, match="term_price_scale.*term_qty_scale"):
+        ven.engine_fill(k, "F119-1", Qty.from_str("40"), Price.from_str("100.50"), ts=3)
+
+    # Explicit term_price_scale / term_qty_scale allows finer decimal fills.
+    r2 = ven.client_new_order(
+        cl_ord_id="V119-S2",
+        report_exec_id="R119-2",
+        instrument_id="AAPL",
+        side="buy",
+        ord_type="limit",
+        tif="gtc",
+        qty=Qty.from_str("100"),
+        limit_px=Price.from_str("101"),
+        term_price_scale=2,
+        term_qty_scale=1,
+        ts=4,
+    )
+    k2 = r2["outputs"][0]["order_key"]
+    ven.engine_accept_new(k2, "E119-2", "VV119-2", ts=5)
+    fill = ven.engine_fill(k2, "F119-2", Qty.from_str("40.5"), Price.from_str("100.50"), ts=6)
+    assert fill["outcome"]["kind"] == "applied"

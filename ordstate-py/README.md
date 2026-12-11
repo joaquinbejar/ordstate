@@ -44,3 +44,9 @@ assert view.cum_executed == Qty.from_str("40")
 assert view.leaves_qty == Qty.from_str("60")
 assert view.avg_px == Price.from_str("101.20")
 ```
+
+### Fixed-Point Scales (`term_price_scale` / `term_qty_scale`)
+
+Every order records an immutable command price scale (`term_price_scale`) and quantity scale (`term_qty_scale`) at entry time. Subsequent fills and replace requests cannot use a finer decimal scale than the order's term scale.
+
+When `term_price_scale` / `term_qty_scale` are omitted from `client_new_order(...)` or `send_new(...)`, they default to the maximum decimal scale of the initial prices (or `2` when no price is supplied, e.g. market orders) and quantities — so `Price.from_str("101")` infers scale `0` while `Price.from_str("101.00")` infers scale `2`. Pass `term_price_scale` and `term_qty_scale` explicitly whenever an order may later be filled or replaced at finer decimal precision (for example `term_price_scale=4, term_qty_scale=2`).
