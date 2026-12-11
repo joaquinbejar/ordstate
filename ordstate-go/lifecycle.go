@@ -231,6 +231,7 @@ type OrderSnapshot struct {
 	DisplayQty        *Qty
 	MinQty            *Qty
 	PriceSpec         PriceSpec
+	ObsBoundary       *ObsBoundary
 }
 
 func (s OrderSnapshot) toC() C.ordstate_order_snapshot_t {
@@ -260,6 +261,7 @@ func (s OrderSnapshot) toC() C.ordstate_order_snapshot_t {
 	c.display_qty = optQtyToC(s.DisplayQty)
 	c.min_qty = optQtyToC(s.MinQty)
 	c.price_spec = s.PriceSpec.toC()
+	c.obs_boundary = optObsBoundaryToC(s.ObsBoundary)
 	return c
 }
 
@@ -279,6 +281,7 @@ func snapshotFromC(c C.ordstate_order_snapshot_t) OrderSnapshot {
 		IsTriggered:       c.is_triggered != 0,
 		ExecInst:          uint32(c.exec_inst),
 		PriceSpec:         priceSpecFromC(c.price_spec),
+		ObsBoundary:       obsBoundaryFromC(c.obs_boundary),
 	}
 	if c.limit_px.is_some != 0 {
 		s.LimitPx = &Price{Mantissa: int64(c.limit_px.mantissa), Scale: uint8(c.limit_px.scale)}
@@ -744,6 +747,7 @@ type ClientReplaced struct {
 	NewPriceSpec      PriceSpecUpdate
 	Unsolicited       bool
 	ResetsCumBaseline bool
+	ObsBoundary       *ObsBoundary
 	TS                uint64
 }
 
@@ -758,6 +762,7 @@ type ClientCancelReject struct {
 	ReportedStatus    byte
 	HasReportedStatus bool
 	VenueCode         int32
+	ObsBoundary       *ObsBoundary
 	TS                uint64
 }
 
@@ -776,6 +781,7 @@ type ClientRestated struct {
 	NewPriceSpec      PriceSpecUpdate
 	ReportedStatus    byte
 	HasReportedStatus bool
+	ObsBoundary       *ObsBoundary
 	TS                uint64
 }
 
@@ -793,6 +799,7 @@ type ClientTradeCancel struct {
 	HasReportedStatus bool
 	FreshnessProven   bool
 	PredecessorProven bool
+	ObsBoundary       *ObsBoundary
 	TS                uint64
 }
 
@@ -812,6 +819,7 @@ type ClientTradeCorrect struct {
 	HasReportedStatus bool
 	FreshnessProven   bool
 	PredecessorProven bool
+	ObsBoundary       *ObsBoundary
 	TS                uint64
 }
 
@@ -882,8 +890,13 @@ func (r *ClientRegistry) ExportOrder(orderKey uint64) (OrderSnapshot, error) {
 	return snapshotFromC(snap), nil
 }
 
-// OnRejectNew applies a venue rejection for a new order.
+// OnRejectNew applies a venue rejection for a new order without an observation boundary.
 func (r *ClientRegistry) OnRejectNew(orderKey uint64, clOrdID, venueOrderID string, reason OrdRejReason, venueCode int32, ts uint64) (ApplyOutcome, error) {
+	return r.OnRejectNewWithObs(orderKey, clOrdID, venueOrderID, reason, venueCode, nil, ts)
+}
+
+// OnRejectNewWithObs applies a venue rejection for a new order with an optional observation boundary.
+func (r *ClientRegistry) OnRejectNewWithObs(orderKey uint64, clOrdID, venueOrderID string, reason OrdRejReason, venueCode int32, obs *ObsBoundary, ts uint64) (ApplyOutcome, error) {
 	if r.handle == nil {
 		return ApplyOutcome{}, ErrClosed
 	}
@@ -899,6 +912,7 @@ func (r *ClientRegistry) OnRejectNew(orderKey uint64, clOrdID, venueOrderID stri
 	creq.venue_order_id = vid
 	creq.reason = C.uint8_t(reason)
 	creq.venue_code = C.int32_t(venueCode)
+	creq.obs_boundary = optObsBoundaryToC(obs)
 	creq.ts = C.uint64_t(ts)
 
 	r.sc.outcome.struct_size = C.uint32_t(unsafe.Sizeof(r.sc.outcome))
@@ -982,6 +996,7 @@ func (r *ClientRegistry) OnReplaced(req ClientReplaced) (ApplyOutcome, error) {
 	creq.new_price_spec = req.NewPriceSpec.toC()
 	creq.unsolicited = boolToU8(req.Unsolicited)
 	creq.resets_cum_baseline = boolToU8(req.ResetsCumBaseline)
+	creq.obs_boundary = optObsBoundaryToC(req.ObsBoundary)
 	creq.ts = C.uint64_t(req.TS)
 
 	r.sc.outcome.struct_size = C.uint32_t(unsafe.Sizeof(r.sc.outcome))
@@ -998,8 +1013,13 @@ func (r *ClientRegistry) OnReplaced(req ClientReplaced) (ApplyOutcome, error) {
 	return outcomeFromC(r.sc.outcome, &r.sc.outBuf, &r.sc.arena), nil
 }
 
-// OnExpired applies a venue expiry report.
+// OnExpired applies a venue expiry report without an observation boundary.
 func (r *ClientRegistry) OnExpired(orderKey uint64, clOrdID, venueOrderID string, reportedCum *Qty, ts uint64) (ApplyOutcome, error) {
+	return r.OnExpiredWithObs(orderKey, clOrdID, venueOrderID, reportedCum, nil, ts)
+}
+
+// OnExpiredWithObs applies a venue expiry report with an optional observation boundary.
+func (r *ClientRegistry) OnExpiredWithObs(orderKey uint64, clOrdID, venueOrderID string, reportedCum *Qty, obs *ObsBoundary, ts uint64) (ApplyOutcome, error) {
 	if r.handle == nil {
 		return ApplyOutcome{}, ErrClosed
 	}
@@ -1014,6 +1034,7 @@ func (r *ClientRegistry) OnExpired(orderKey uint64, clOrdID, venueOrderID string
 	creq.cl_ord_id = cl
 	creq.venue_order_id = vid
 	creq.reported_cum = optQtyToC(reportedCum)
+	creq.obs_boundary = optObsBoundaryToC(obs)
 	creq.ts = C.uint64_t(ts)
 
 	r.sc.outcome.struct_size = C.uint32_t(unsafe.Sizeof(r.sc.outcome))
@@ -1053,6 +1074,7 @@ func (r *ClientRegistry) OnCancelReject(req ClientCancelReject) (ApplyOutcome, e
 	creq.reported_status = C.uint8_t(req.ReportedStatus)
 	creq.has_reported_status = boolToU8(req.HasReportedStatus)
 	creq.venue_code = C.int32_t(req.VenueCode)
+	creq.obs_boundary = optObsBoundaryToC(req.ObsBoundary)
 	creq.ts = C.uint64_t(req.TS)
 
 	r.sc.outcome.struct_size = C.uint32_t(unsafe.Sizeof(r.sc.outcome))
@@ -1094,6 +1116,7 @@ func (r *ClientRegistry) OnRestated(req ClientRestated) (ApplyOutcome, error) {
 	creq.triggered = boolToU8(req.Triggered)
 	creq.reported_status = C.uint8_t(req.ReportedStatus)
 	creq.has_reported_status = boolToU8(req.HasReportedStatus)
+	creq.obs_boundary = optObsBoundaryToC(req.ObsBoundary)
 	creq.ts = C.uint64_t(req.TS)
 
 	r.sc.outcome.struct_size = C.uint32_t(unsafe.Sizeof(r.sc.outcome))
@@ -1141,6 +1164,7 @@ func (r *ClientRegistry) OnTradeCancel(req ClientTradeCancel) (ApplyOutcome, err
 	creq.has_reported_status = boolToU8(req.HasReportedStatus)
 	creq.freshness_proven = boolToU8(req.FreshnessProven)
 	creq.predecessor_proven = boolToU8(req.PredecessorProven)
+	creq.obs_boundary = optObsBoundaryToC(req.ObsBoundary)
 	creq.ts = C.uint64_t(req.TS)
 
 	r.sc.outcome.struct_size = C.uint32_t(unsafe.Sizeof(r.sc.outcome))
@@ -1192,6 +1216,7 @@ func (r *ClientRegistry) OnTradeCorrect(req ClientTradeCorrect) (ApplyOutcome, e
 	creq.has_reported_status = boolToU8(req.HasReportedStatus)
 	creq.freshness_proven = boolToU8(req.FreshnessProven)
 	creq.predecessor_proven = boolToU8(req.PredecessorProven)
+	creq.obs_boundary = optObsBoundaryToC(req.ObsBoundary)
 	creq.ts = C.uint64_t(req.TS)
 
 	r.sc.outcome.struct_size = C.uint32_t(unsafe.Sizeof(r.sc.outcome))
@@ -1288,8 +1313,13 @@ func (r *ClientRegistry) SendAmbiguous(reqClOrdID string, ts uint64) (ApplyOutco
 	return outcomeFromC(r.sc.outcome, &r.sc.outBuf, &r.sc.arena), nil
 }
 
-// OrderNotFound reports a venue response that a queried order is unknown.
+// OrderNotFound reports a venue response that a queried order is unknown without an observation boundary.
 func (r *ClientRegistry) OrderNotFound(orderKey uint64, reqClOrdID string, afterCompletedSend bool, ts uint64) (ApplyOutcome, error) {
+	return r.OrderNotFoundWithObs(orderKey, reqClOrdID, afterCompletedSend, nil, ts)
+}
+
+// OrderNotFoundWithObs reports a venue response that a queried order is unknown with an optional observation boundary.
+func (r *ClientRegistry) OrderNotFoundWithObs(orderKey uint64, reqClOrdID string, afterCompletedSend bool, obs *ObsBoundary, ts uint64) (ApplyOutcome, error) {
 	if r.handle == nil {
 		return ApplyOutcome{}, ErrClosed
 	}
@@ -1301,6 +1331,7 @@ func (r *ClientRegistry) OrderNotFound(orderKey uint64, reqClOrdID string, after
 	creq.target = keyTarget(orderKey)
 	creq.req_cl_ord_id = reqID
 	creq.after_completed_send = boolToU8(afterCompletedSend)
+	creq.obs_boundary = optObsBoundaryToC(obs)
 	creq.ts = C.uint64_t(ts)
 
 	r.sc.outcome.struct_size = C.uint32_t(unsafe.Sizeof(r.sc.outcome))

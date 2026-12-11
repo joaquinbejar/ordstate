@@ -1276,6 +1276,32 @@ func (r *ClientRegistry) SendNew(req ClientNewOrder) (ApplyOutcome, error) {
 	return outcomeFromC(r.sc.outcome, &r.sc.outBuf, &r.sc.arena), nil
 }
 
+// ObsBoundary is an optional monotonic venue observation watermark (epoch + sequence).
+type ObsBoundary struct {
+	Epoch uint64
+	Seq   uint64
+}
+
+func optObsBoundaryToC(obs *ObsBoundary) C.ordstate_obs_boundary_t {
+	var c C.ordstate_obs_boundary_t
+	if obs != nil {
+		c.epoch = C.uint64_t(obs.Epoch)
+		c.seq = C.uint64_t(obs.Seq)
+		c.is_some = 1
+	}
+	return c
+}
+
+func obsBoundaryFromC(c C.ordstate_obs_boundary_t) *ObsBoundary {
+	if c.is_some == 0 {
+		return nil
+	}
+	return &ObsBoundary{
+		Epoch: uint64(c.epoch),
+		Seq:   uint64(c.seq),
+	}
+}
+
 func keyTarget(orderKey uint64) C.ordstate_order_ref_t {
 	var t C.ordstate_order_ref_t
 	t.struct_size = C.uint32_t(unsafe.Sizeof(t))
@@ -1284,8 +1310,13 @@ func keyTarget(orderKey uint64) C.ordstate_order_ref_t {
 	return t
 }
 
-// OnAckNew applies an authoritative venue acknowledgement.
+// OnAckNew applies an authoritative venue acknowledgement without an observation boundary.
 func (r *ClientRegistry) OnAckNew(orderKey uint64, clOrdID, venueOrderID string, ts uint64) (ApplyOutcome, error) {
+	return r.OnAckNewWithObs(orderKey, clOrdID, venueOrderID, nil, ts)
+}
+
+// OnAckNewWithObs applies an authoritative venue acknowledgement with an optional observation boundary.
+func (r *ClientRegistry) OnAckNewWithObs(orderKey uint64, clOrdID, venueOrderID string, obs *ObsBoundary, ts uint64) (ApplyOutcome, error) {
 	if r.handle == nil {
 		return ApplyOutcome{}, ErrClosed
 	}
@@ -1299,6 +1330,7 @@ func (r *ClientRegistry) OnAckNew(orderKey uint64, clOrdID, venueOrderID string,
 	creq.target = keyTarget(orderKey)
 	creq.cl_ord_id = cl
 	creq.venue_order_id = vid
+	creq.obs_boundary = optObsBoundaryToC(obs)
 	creq.ts = C.uint64_t(ts)
 
 	r.sc.outcome.struct_size = C.uint32_t(unsafe.Sizeof(r.sc.outcome))
@@ -1315,8 +1347,13 @@ func (r *ClientRegistry) OnAckNew(orderKey uint64, clOrdID, venueOrderID string,
 	return outcomeFromC(r.sc.outcome, &r.sc.outBuf, &r.sc.arena), nil
 }
 
-// OnExecution applies a counterparty fill report.
+// OnExecution applies a counterparty fill report without an observation boundary.
 func (r *ClientRegistry) OnExecution(orderKey uint64, execID string, lastQty Qty, lastPx Price, ts uint64) (ApplyOutcome, error) {
+	return r.OnExecutionWithObs(orderKey, execID, lastQty, lastPx, nil, ts)
+}
+
+// OnExecutionWithObs applies a counterparty fill report with an optional observation boundary.
+func (r *ClientRegistry) OnExecutionWithObs(orderKey uint64, execID string, lastQty Qty, lastPx Price, obs *ObsBoundary, ts uint64) (ApplyOutcome, error) {
 	if r.handle == nil {
 		return ApplyOutcome{}, ErrClosed
 	}
@@ -1331,6 +1368,7 @@ func (r *ClientRegistry) OnExecution(orderKey uint64, execID string, lastQty Qty
 	creq.last_qty.scale = C.uint8_t(lastQty.Scale)
 	creq.last_px.mantissa = C.int64_t(lastPx.Mantissa)
 	creq.last_px.scale = C.uint8_t(lastPx.Scale)
+	creq.obs_boundary = optObsBoundaryToC(obs)
 	creq.ts = C.uint64_t(ts)
 
 	r.sc.outcome.struct_size = C.uint32_t(unsafe.Sizeof(r.sc.outcome))
@@ -1379,8 +1417,13 @@ func (r *ClientRegistry) SendCancel(reqClOrdID string, orderKey, ts uint64) (App
 	return outcomeFromC(outcome, &outBuf, &arena), nil
 }
 
-// OnCanceled applies a counterparty cancellation report.
+// OnCanceled applies a counterparty cancellation report without an observation boundary.
 func (r *ClientRegistry) OnCanceled(orderKey uint64, clOrdID, venueOrderID string, ts uint64) (ApplyOutcome, error) {
+	return r.OnCanceledWithObs(orderKey, clOrdID, venueOrderID, nil, ts)
+}
+
+// OnCanceledWithObs applies a counterparty cancellation report with an optional observation boundary.
+func (r *ClientRegistry) OnCanceledWithObs(orderKey uint64, clOrdID, venueOrderID string, obs *ObsBoundary, ts uint64) (ApplyOutcome, error) {
 	if r.handle == nil {
 		return ApplyOutcome{}, ErrClosed
 	}
@@ -1394,6 +1437,7 @@ func (r *ClientRegistry) OnCanceled(orderKey uint64, clOrdID, venueOrderID strin
 	creq.target = keyTarget(orderKey)
 	creq.cl_ord_id = cl
 	creq.venue_order_id = vid
+	creq.obs_boundary = optObsBoundaryToC(obs)
 	creq.ts = C.uint64_t(ts)
 
 	var outBuf [C.ORDSTATE_MAX_OUTPUTS_PER_CALL]C.ordstate_output_t

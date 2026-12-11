@@ -29,7 +29,7 @@ use crate::types::modifiers::{
 use crate::types::time::{DeadlineRev, Timestamp};
 
 /// Replay wire schema version (`3` for 1.0.0-rc.1+; rejects v0/v1/v2 logs).
-pub const REPLAY_SCHEMA_VERSION: u32 = 3;
+pub const REPLAY_SCHEMA_VERSION: u32 = 4;
 
 /// Maximum byte length of any canonical input-log replay record.
 pub const MAX_RECORD_BYTES: usize = 1024;

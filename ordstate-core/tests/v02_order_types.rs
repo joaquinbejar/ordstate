@@ -964,18 +964,18 @@ fn test_v02_replay_schema_v0_v1_v2_rejected_with_unsupported_schema_version() {
         &mut buf,
     )
     .expect("encode");
-    assert_eq!(u32::from_le_bytes(buf[0..4].try_into().expect("4")), 3);
-    assert_eq!(REPLAY_SCHEMA_VERSION, 3);
+    assert_eq!(u32::from_le_bytes(buf[0..4].try_into().expect("4")), 4);
+    assert_eq!(REPLAY_SCHEMA_VERSION, 4);
 
-    // Mutate header version to v0 (0.1.0), v1 (0.2.0), and v2 (0.2.1) -> all must fail with UnsupportedSchemaVersion.
-    for old_ver in [0u32, 1u32, 2u32] {
+    // Mutate header version to v0 (0.1.0), v1 (0.2.0), v2 (0.2.1), and v3 (1.0.0–1.2.1) -> all must fail with UnsupportedSchemaVersion.
+    for old_ver in [0u32, 1u32, 2u32, 3u32] {
         buf[0..4].copy_from_slice(&old_ver.to_le_bytes());
         buf[4] = PERSPECTIVE_VENUE;
         assert_eq!(
             decode_venue_input(&buf[..len]),
             Err(ReplayError::UnsupportedSchemaVersion {
                 found: old_ver,
-                expected: 3,
+                expected: 4,
             })
         );
 
@@ -984,12 +984,12 @@ fn test_v02_replay_schema_v0_v1_v2_rejected_with_unsupported_schema_version() {
             decode_client_input(&buf[..len]),
             Err(ReplayError::UnsupportedSchemaVersion {
                 found: old_ver,
-                expected: 3,
+                expected: 4,
             })
         );
     }
 
-    // End-to-end ClientRegistry::replay_record rejects a 0.2.1 (v2) OnTradeCancel log record.
+    // End-to-end ClientRegistry::replay_record rejects a 1.2.1 (v3) log record before mutating state.
     let cfg = RegistryConfig::for_orders(8, [0x59; 16]);
     let mut creg = ClientRegistry::try_new(cfg).expect("creg");
     let mut cbuf = [None; MAX_OUTPUTS_PER_CALL];
@@ -998,10 +998,10 @@ fn test_v02_replay_schema_v0_v1_v2_rejected_with_unsupported_schema_version() {
         &ClientInput::OnTradeCancel {
             target: OrderRef::Key(OrderKey::try_new(0, 1).expect("k")),
             cl_ord_id: None,
-            venue_order_id: Some(vid("V2-LOG")),
+            venue_order_id: Some(vid("V3-LOG")),
             obs_boundary: ObsBoundary::try_new(1, 2).ok(),
-            exec_id: ex("V2-TC1"),
-            exec_ref_id: ex("V2-F1"),
+            exec_id: ex("V3-TC1"),
+            exec_ref_id: ex("V3-F1"),
             rev_num: None,
             reported_cum: Some(qty(0)),
             reported_leaves: Some(qty(0)),
@@ -1013,17 +1013,18 @@ fn test_v02_replay_schema_v0_v1_v2_rejected_with_unsupported_schema_version() {
         &mut c_rec_buf,
     )
     .expect("encode client trade cancel");
-    c_rec_buf[0..4].copy_from_slice(&2u32.to_le_bytes());
+    c_rec_buf[0..4].copy_from_slice(&3u32.to_le_bytes());
     let err = creg
         .replay_record(&c_rec_buf[..c_len], &mut cbuf)
-        .expect_err("v2 client replay record must be rejected");
+        .expect_err("v3 client replay record must be rejected");
     assert_eq!(
         err,
         OrdstateError::Replay(ReplayError::UnsupportedSchemaVersion {
-            found: 2,
-            expected: 3,
+            found: 3,
+            expected: 4,
         })
     );
+    assert_eq!(creg.len(), 0);
 }
 
 #[test]

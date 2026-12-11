@@ -4,10 +4,11 @@ All notable changes to `ordstate` are documented in this file.
 
 ## [1.3.0] - 2026-12-11
 
-Feature, hardening, and polyglot parity release on **C ABI `1.0`** and **Replay Schema `v3`** (MSRV **Rust `1.90.0`**), resolving **#50–#93** across every crate and binding.
+Feature, hardening, and polyglot parity release on **C ABI `1.0`** and **Replay Schema `v4`** (MSRV **Rust `1.90.0`**), resolving **#50–#99** across every crate and binding.
 
-### Breaking / Migration Notes (#62, #92)
-`ordstate-core` and **C ABI `1.0`** remain strictly backwards-compatible with `1.0.0`–`1.2.1`. Downstream users of the auxiliary crates and Python bindings should note:
+### Breaking / Migration Notes (#62, #92, #98)
+`ordstate-core` and **C ABI `1.0`** remain strictly backwards-compatible with `1.0.0`–`1.2.1` at the API and binary ABI level.
+- **Replay Schema `v4` (`REPLAY_SCHEMA_VERSION = 4`, #98)**: Explicitly rejects `v0`–`v3` (`1.0.0`–`1.2.1`) input logs with `ReplayError::UnsupportedSchemaVersion { found: 3, expected: 4 }` before mutating state because reducer state transitions changed (e.g., #82 clears pending requests/aliases on non-authoritative closing snapshots).
 - **`ordstate-contingent`**:
   - `ContingentOrchestrator::with_id_prefix`, `ContingentOrchestrator::with_config`, `MultiLegTracker::with_id_prefix`, and `MultiLegTracker::with_config` now return `Result<Self, _>` and reject empty prefixes or prefixes longer than 17 bytes (orchestrator) / 22 bytes (multi-leg) (#61).
   - `OrchestratorConfig` and `MultiLegConfig` added `max_cancel_retries: u32` (#58).
@@ -20,7 +21,7 @@ Feature, hardening, and polyglot parity release on **C ABI `1.0`** and **Replay 
   - Empty identifiers (`""`) now raise `ValueError`, and unknown keys in `price_spec` dicts raise `ValueError` (#86).
 
 ### Added
-- **`ordstate-go`**: Full `PriceSpec` (`Trail`/`Peg`) support on `VenueNewOrder` and `ClientNewOrder`, plus complete lifecycle coverage (`lifecycle.go`) across `VenueRegistry` and `ClientRegistry` with full `Output` payload decoding and enriched `OrderView` (#90).
+- **`ordstate-go`**: Full `PriceSpec` (`Trail`/`Peg`) support on `VenueNewOrder` and `ClientNewOrder`, `ObsBoundary` support across `OrderSnapshot` (import/export) and client fact inputs (#99), plus complete lifecycle coverage (`lifecycle.go`) across `VenueRegistry` and `ClientRegistry` with full `Output` payload decoding and enriched `OrderView` (#90).
 - **`ordstate-py`**: Tri-state `CLEAR` sentinel for `client_replace_request`, `send_replace`, `on_replaced`, and `on_restated` (`display_qty`, `min_qty`, `expire_at`, `price_spec`) (#85); `price_spec` support across inputs/views/terms, full `replace_terms` in `send_replace_request`, scale-normalized `__hash__`/pickle/copy on `Price` & `Qty`, and complete `_ordstate.pyi` type stubs (#66, #86).
 - **`ordstate-contingent`**: `MAX_MULTILEG_LEGS` (`65_535`) bound and `MultiLegTracker::on_cancel_rejected_with_event` + `drain_pending_events()` (#87).
 - **`ordstate-orderbook`**: Deterministic `BridgeClock` + `expire_due(now)` with buffered exactly-once expiry delivery across failed calls, `try_new_with_id_prefix`, `drain_pending_events()`, and dedicated CI job (`OrderBook-rs bridge`) in `.github/workflows/ci.yml` (#54, #55, #77).
