@@ -1,8 +1,13 @@
 """Type stubs for the native `ordstate._ordstate` extension."""
 
-from typing import Any, Optional
+from typing import Any, Optional, Union
 
 __version__: str
+
+class _ClearType:
+    def __repr__(self) -> str: ...
+
+CLEAR: _ClearType
 
 class Price:
     raw: int
@@ -14,6 +19,10 @@ class Price:
     def __str__(self) -> str: ...
     def __repr__(self) -> str: ...
     def __eq__(self, other: object) -> bool: ...
+    def __hash__(self) -> int: ...
+    def __getnewargs__(self) -> tuple[int, int]: ...
+    def __copy__(self) -> Price: ...
+    def __deepcopy__(self, memo: Any) -> Price: ...
 
 class Qty:
     raw: int
@@ -25,6 +34,10 @@ class Qty:
     def __str__(self) -> str: ...
     def __repr__(self) -> str: ...
     def __eq__(self, other: object) -> bool: ...
+    def __hash__(self) -> int: ...
+    def __getnewargs__(self) -> tuple[int, int]: ...
+    def __copy__(self) -> Qty: ...
+    def __deepcopy__(self, memo: Any) -> Qty: ...
 
 class RegistryConfig:
     max_orders: int
@@ -200,8 +213,12 @@ class VenueRegistry:
         report_exec_id: str,
         new_qty: Qty,
         ts: int,
-        new_limit_px: Optional[Price] = None,
-        new_stop_px: Optional[Price] = None,
+        new_limit_px: Optional[Union[Price, _ClearType]] = None,
+        new_stop_px: Optional[Union[Price, _ClearType]] = None,
+        new_expire_at: Optional[Union[int, _ClearType]] = None,
+        new_display_qty: Optional[Union[Qty, _ClearType]] = None,
+        new_min_qty: Optional[Union[Qty, _ClearType]] = None,
+        new_price_spec: Optional[Union[dict[str, Any], _ClearType]] = None,
     ) -> dict[str, Any]: ...
     def engine_accept_replace(
         self,
@@ -225,7 +242,8 @@ class VenueRegistry:
         exec_id: str,
         exec_ref_id: str,
         ts: int,
-        reopen: bool = False,
+        *,
+        reopen: bool,
     ) -> dict[str, Any]: ...
     def engine_correct(
         self,
@@ -235,7 +253,8 @@ class VenueRegistry:
         new_qty: Qty,
         new_px: Price,
         ts: int,
-        reopen: bool = False,
+        *,
+        reopen: bool,
     ) -> dict[str, Any]: ...
     def venue_timer(
         self, order_key: int, deadline_rev: int, now: int
@@ -347,8 +366,12 @@ class ClientRegistry:
         order_key: int,
         new_qty: Qty,
         ts: int,
-        new_limit_px: Optional[Price] = None,
-        new_stop_px: Optional[Price] = None,
+        new_limit_px: Optional[Union[Price, _ClearType]] = None,
+        new_stop_px: Optional[Union[Price, _ClearType]] = None,
+        new_expire_at: Optional[Union[int, _ClearType]] = None,
+        new_display_qty: Optional[Union[Qty, _ClearType]] = None,
+        new_min_qty: Optional[Union[Qty, _ClearType]] = None,
+        new_price_spec: Optional[Union[dict[str, Any], _ClearType]] = None,
     ) -> dict[str, Any]: ...
     def on_replaced(
         self,
@@ -357,10 +380,14 @@ class ClientRegistry:
         ts: int,
         req_cl_ord_id: Optional[str] = None,
         unsolicited: bool = False,
-        new_limit_px: Optional[Price] = None,
-        new_stop_px: Optional[Price] = None,
+        new_limit_px: Optional[Union[Price, _ClearType]] = None,
+        new_stop_px: Optional[Union[Price, _ClearType]] = None,
         new_venue_order_id: Optional[str] = None,
         resets_cum_baseline: bool = False,
+        new_expire_at: Optional[Union[int, _ClearType]] = None,
+        new_display_qty: Optional[Union[Qty, _ClearType]] = None,
+        new_min_qty: Optional[Union[Qty, _ClearType]] = None,
+        new_price_spec: Optional[Union[dict[str, Any], _ClearType]] = None,
     ) -> dict[str, Any]: ...
     def on_expired(
         self,
@@ -394,6 +421,9 @@ class ClientRegistry:
         cl_ord_id: Optional[str] = None,
         venue_order_id: Optional[str] = None,
         reported_status: Optional[str] = None,
+        new_display_qty: Optional[Union[Qty, _ClearType]] = None,
+        new_min_qty: Optional[Union[Qty, _ClearType]] = None,
+        new_price_spec: Optional[Union[dict[str, Any], _ClearType]] = None,
     ) -> dict[str, Any]: ...
     def on_trade_cancel(
         self,

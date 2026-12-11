@@ -4,7 +4,7 @@ use ordstate_core::prelude::*;
 use pyo3::exceptions::PyValueError;
 use pyo3::intern;
 use pyo3::prelude::*;
-use pyo3::types::{PyBytes, PyDict, PyList, PyString};
+use pyo3::types::{PyBool, PyBytes, PyDict, PyList, PyString};
 
 fn to_py_err<E: core::fmt::Display>(err: E) -> PyErr {
     PyValueError::new_err(err.to_string())
@@ -120,6 +120,43 @@ fn peg_ref_price_str(r: PegRefPrice) -> &'static str {
     }
 }
 
+fn check_price_spec_keys(dict: &Bound<'_, PyDict>, kind: &str, allowed: &[&str]) -> PyResult<()> {
+    for (k, _) in dict.iter() {
+        let key: String = k
+            .extract()
+            .map_err(|_| PyValueError::new_err("price_spec keys must be strings"))?;
+        if !allowed.contains(&key.as_str()) {
+            return Err(PyValueError::new_err(format!(
+                "unknown key '{key}' in {kind} price_spec"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn extract_opt_price_from_keys(
+    dict: &Bound<'_, PyDict>,
+    kind: &str,
+    k1: &str,
+    k2: &str,
+) -> PyResult<Option<ordstate_core::types::fixed::Price>> {
+    let v1 = match dict.get_item(k1)? {
+        Some(v) if !v.is_none() => Some(v.extract::<PyRef<'_, Price>>()?.inner),
+        _ => None,
+    };
+    let v2 = match dict.get_item(k2)? {
+        Some(v) if !v.is_none() => Some(v.extract::<PyRef<'_, Price>>()?.inner),
+        _ => None,
+    };
+    match (v1, v2) {
+        (Some(_), Some(_)) => Err(PyValueError::new_err(format!(
+            "{kind} price_spec cannot specify both '{k1}' and '{k2}'"
+        ))),
+        (Some(p), None) | (None, Some(p)) => Ok(Some(p)),
+        (None, None) => Ok(None),
+    }
+}
+
 fn parse_price_spec(spec: Option<&Bound<'_, PyDict>>) -> PyResult<PriceSpec> {
     let Some(dict) = spec else {
         return Ok(PriceSpec::None);
@@ -129,25 +166,33 @@ fn parse_price_spec(spec: Option<&Bound<'_, PyDict>>) -> PyResult<PriceSpec> {
         .ok_or_else(|| PyValueError::new_err("price_spec dict requires 'kind'"))?
         .extract()?;
     if kind.eq_ignore_ascii_case("none") {
+        check_price_spec_keys(dict, "none", &["kind"])?;
         Ok(PriceSpec::None)
     } else if kind.eq_ignore_ascii_case("peg") {
+        check_price_spec_keys(dict, "peg", &["kind", "ref_price", "offset", "offset_px"])?;
         let ref_s: String = dict
             .get_item("ref_price")?
             .ok_or_else(|| PyValueError::new_err("peg price_spec requires 'ref_price'"))?
             .extract()?;
         let ref_price = parse_peg_ref_price(&ref_s)?;
-        let offset = match dict.get_item("offset")? {
-            Some(v) if !v.is_none() => Some(v.extract::<PyRef<'_, Price>>()?.inner),
-            _ => None,
-        };
+        let offset = extract_opt_price_from_keys(dict, "peg", "offset", "offset_px")?;
         Ok(PriceSpec::Peg(PegSpec { ref_price, offset }))
     } else if kind.eq_ignore_ascii_case("trail") {
-        let offset_px = match dict.get_item("offset_px")? {
-            Some(v) if !v.is_none() => Some(v.extract::<PyRef<'_, Price>>()?.inner),
-            _ => None,
-        };
+        check_price_spec_keys(
+            dict,
+            "trail",
+            &["kind", "offset_px", "offset", "offset_bps", "limit_offset"],
+        )?;
+        let offset_px = extract_opt_price_from_keys(dict, "trail", "offset_px", "offset")?;
         let offset_bps = match dict.get_item("offset_bps")? {
-            Some(v) if !v.is_none() => Some(v.extract::<u32>()?),
+            Some(v) if !v.is_none() => {
+                if v.is_instance_of::<PyBool>() {
+                    return Err(PyValueError::new_err(
+                        "trail price_spec 'offset_bps' must be an int, not bool",
+                    ));
+                }
+                Some(v.extract::<u32>()?)
+            }
             _ => None,
         };
         let offset = match (offset_px, offset_bps) {
@@ -176,6 +221,82 @@ fn parse_price_spec(spec: Option<&Bound<'_, PyDict>>) -> PyResult<PriceSpec> {
         Err(PyValueError::new_err(format!(
             "invalid price_spec kind: {kind}"
         )))
+    }
+}
+
+/// Sentinel object passed to tri-state replace/restate arguments to clear an optional field.
+#[pyclass(frozen, name = "_ClearType", module = "ordstate")]
+#[derive(Clone, Copy, Debug)]
+struct ClearSentinel;
+
+#[pymethods]
+impl ClearSentinel {
+    fn __repr__(&self) -> &'static str {
+        "CLEAR"
+    }
+}
+
+fn parse_field_update_price(
+    v: Option<&Bound<'_, PyAny>>,
+) -> PyResult<FieldUpdate<ordstate_core::types::fixed::Price>> {
+    match v {
+        None => Ok(FieldUpdate::Keep),
+        Some(obj) if obj.is_none() => Ok(FieldUpdate::Keep),
+        Some(obj) if obj.is_instance_of::<ClearSentinel>() => Ok(FieldUpdate::Clear),
+        Some(obj) => Ok(FieldUpdate::Set(obj.extract::<PyRef<'_, Price>>()?.inner)),
+    }
+}
+
+fn parse_field_update_qty(
+    v: Option<&Bound<'_, PyAny>>,
+) -> PyResult<FieldUpdate<ordstate_core::types::fixed::Qty>> {
+    match v {
+        None => Ok(FieldUpdate::Keep),
+        Some(obj) if obj.is_none() => Ok(FieldUpdate::Keep),
+        Some(obj) if obj.is_instance_of::<ClearSentinel>() => Ok(FieldUpdate::Clear),
+        Some(obj) => Ok(FieldUpdate::Set(obj.extract::<PyRef<'_, Qty>>()?.inner)),
+    }
+}
+
+fn parse_field_update_nz_qty(v: Option<&Bound<'_, PyAny>>) -> PyResult<FieldUpdate<NonZeroQty>> {
+    match v {
+        None => Ok(FieldUpdate::Keep),
+        Some(obj) if obj.is_none() => Ok(FieldUpdate::Keep),
+        Some(obj) if obj.is_instance_of::<ClearSentinel>() => Ok(FieldUpdate::Clear),
+        Some(obj) => {
+            let q = obj.extract::<PyRef<'_, Qty>>()?;
+            Ok(FieldUpdate::Set(to_non_zero_qty(&q)?))
+        }
+    }
+}
+
+fn parse_field_update_ts(v: Option<&Bound<'_, PyAny>>) -> PyResult<FieldUpdate<Timestamp>> {
+    match v {
+        None => Ok(FieldUpdate::Keep),
+        Some(obj) if obj.is_none() => Ok(FieldUpdate::Keep),
+        Some(obj) if obj.is_instance_of::<ClearSentinel>() => Ok(FieldUpdate::Clear),
+        Some(obj) => {
+            if obj.is_instance_of::<PyBool>() {
+                return Err(PyValueError::new_err(
+                    "new_expire_at must be an int, CLEAR, or None, not bool",
+                ));
+            }
+            Ok(FieldUpdate::Set(Timestamp(obj.extract::<u64>()?)))
+        }
+    }
+}
+
+fn parse_field_update_price_spec(v: Option<&Bound<'_, PyAny>>) -> PyResult<FieldUpdate<PriceSpec>> {
+    match v {
+        None => Ok(FieldUpdate::Keep),
+        Some(obj) if obj.is_none() => Ok(FieldUpdate::Keep),
+        Some(obj) if obj.is_instance_of::<ClearSentinel>() => Ok(FieldUpdate::Clear),
+        Some(obj) => {
+            let dict = obj.downcast::<PyDict>().map_err(|_| {
+                PyValueError::new_err("new_price_spec must be a dict, CLEAR, or None")
+            })?;
+            Ok(FieldUpdate::Set(parse_price_spec(Some(dict))?))
+        }
     }
 }
 
@@ -701,6 +822,27 @@ fn parse_decimal_i64(s: &str) -> PyResult<(i64, u8)> {
     Ok((raw, scale))
 }
 
+fn normalize_scaled_i64(mut mantissa: i64, mut scale: u8) -> (i64, u8) {
+    if mantissa == 0 {
+        return (0, 0);
+    }
+    while scale > 0 && mantissa % 10 == 0 {
+        mantissa /= 10;
+        scale -= 1;
+    }
+    (mantissa, scale)
+}
+
+fn hash_scaled_i64(mantissa: i64, scale: u8) -> isize {
+    use std::hash::{Hash, Hasher};
+    let (norm_m, norm_s) = normalize_scaled_i64(mantissa, scale);
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    norm_m.hash(&mut hasher);
+    norm_s.hash(&mut hasher);
+    let h = hasher.finish() as isize;
+    if h == -1 { -2 } else { h }
+}
+
 /// Exact fixed-point price (`raw * 10^-scale`, `scale <= 12`).
 #[pyclass(frozen, module = "ordstate")]
 #[derive(Clone, Copy, Debug)]
@@ -751,6 +893,22 @@ impl Price {
 
     fn __eq__(&self, other: &Self) -> bool {
         self.inner.scaled_eq(other.inner)
+    }
+
+    fn __hash__(&self) -> isize {
+        hash_scaled_i64(self.inner.mantissa(), self.inner.scale())
+    }
+
+    fn __getnewargs__(&self) -> (i64, u8) {
+        (self.inner.mantissa(), self.inner.scale())
+    }
+
+    fn __copy__(&self) -> Self {
+        *self
+    }
+
+    fn __deepcopy__(&self, _memo: &Bound<'_, PyAny>) -> Self {
+        *self
     }
 }
 
@@ -804,6 +962,22 @@ impl Qty {
 
     fn __eq__(&self, other: &Self) -> bool {
         self.inner.scaled_eq(other.inner)
+    }
+
+    fn __hash__(&self) -> isize {
+        hash_scaled_i64(self.inner.mantissa(), self.inner.scale())
+    }
+
+    fn __getnewargs__(&self) -> (i64, u8) {
+        (self.inner.mantissa(), self.inner.scale())
+    }
+
+    fn __copy__(&self) -> Self {
+        *self
+    }
+
+    fn __deepcopy__(&self, _memo: &Bound<'_, PyAny>) -> Self {
+        *self
     }
 }
 
@@ -2055,12 +2229,12 @@ impl VenueRegistry {
     }
 
     fn resolve_cl_ord_id(&self, cl_ord_id: &str) -> PyResult<Option<u64>> {
-        let id = ClOrdId::try_from_bytes(cl_ord_id.as_bytes()).map_err(to_py_err)?;
+        let id = ClOrdId::try_new(cl_ord_id.as_bytes()).map_err(to_py_err)?;
         Ok(self.inner.resolve_cl_ord_id(&id).map(OrderKey::to_raw))
     }
 
     fn resolve_venue_order_id(&self, venue_order_id: &str) -> PyResult<Option<u64>> {
-        let id = VenueOrderId::try_from_bytes(venue_order_id.as_bytes()).map_err(to_py_err)?;
+        let id = VenueOrderId::try_new(venue_order_id.as_bytes()).map_err(to_py_err)?;
         Ok(self.inner.resolve_venue_order_id(&id).map(OrderKey::to_raw))
     }
 
@@ -2163,10 +2337,9 @@ impl VenueRegistry {
             s
         });
         let input = VenueInput::ClientNewOrder {
-            cl_ord_id: ClOrdId::try_from_bytes(cl_ord_id.as_bytes()).map_err(to_py_err)?,
-            report_exec_id: ExecId::try_from_bytes(report_exec_id.as_bytes()).map_err(to_py_err)?,
-            instrument_id: InstrumentId::try_from_bytes(instrument_id.as_bytes())
-                .map_err(to_py_err)?,
+            cl_ord_id: ClOrdId::try_new(cl_ord_id.as_bytes()).map_err(to_py_err)?,
+            report_exec_id: ExecId::try_new(report_exec_id.as_bytes()).map_err(to_py_err)?,
+            instrument_id: InstrumentId::try_new(instrument_id.as_bytes()).map_err(to_py_err)?,
             side: parse_side(side)?,
             ord_type: parse_ord_type(ord_type)?,
             tif: parse_tif(tif)?,
@@ -2198,9 +2371,8 @@ impl VenueRegistry {
     ) -> PyResult<Bound<'py, PyDict>> {
         let input = VenueInput::EngineAcceptNew {
             key: key_from_u64(order_key)?,
-            exec_id: ExecId::try_from_bytes(exec_id.as_bytes()).map_err(to_py_err)?,
-            venue_order_id: VenueOrderId::try_from_bytes(venue_order_id.as_bytes())
-                .map_err(to_py_err)?,
+            exec_id: ExecId::try_new(exec_id.as_bytes()).map_err(to_py_err)?,
+            venue_order_id: VenueOrderId::try_new(venue_order_id.as_bytes()).map_err(to_py_err)?,
             ts: Timestamp(ts),
         };
         let mut buf = [None; MAX_OUTPUTS_PER_CALL];
@@ -2220,7 +2392,7 @@ impl VenueRegistry {
     ) -> PyResult<Bound<'py, PyDict>> {
         let input = VenueInput::EngineRejectNew {
             key: key_from_u64(order_key)?,
-            exec_id: ExecId::try_from_bytes(exec_id.as_bytes()).map_err(to_py_err)?,
+            exec_id: ExecId::try_new(exec_id.as_bytes()).map_err(to_py_err)?,
             reason: parse_ord_rej_reason(reason)?,
             venue_code,
             ts: Timestamp(ts),
@@ -2241,7 +2413,7 @@ impl VenueRegistry {
     ) -> PyResult<Bound<'py, PyDict>> {
         let input = VenueInput::EngineFill {
             key: key_from_u64(order_key)?,
-            exec_id: ExecId::try_from_bytes(exec_id.as_bytes()).map_err(to_py_err)?,
+            exec_id: ExecId::try_new(exec_id.as_bytes()).map_err(to_py_err)?,
             last_qty: to_non_zero_qty(last_qty)?,
             last_px: last_px.inner,
             ts: Timestamp(ts),
@@ -2260,10 +2432,9 @@ impl VenueRegistry {
         ts: u64,
     ) -> PyResult<Bound<'py, PyDict>> {
         let input = VenueInput::ClientCancelRequest {
-            cl_ord_id: ClOrdId::try_from_bytes(cl_ord_id.as_bytes()).map_err(to_py_err)?,
-            orig_cl_ord_id: ClOrdId::try_from_bytes(orig_cl_ord_id.as_bytes())
-                .map_err(to_py_err)?,
-            report_exec_id: ExecId::try_from_bytes(report_exec_id.as_bytes()).map_err(to_py_err)?,
+            cl_ord_id: ClOrdId::try_new(cl_ord_id.as_bytes()).map_err(to_py_err)?,
+            orig_cl_ord_id: ClOrdId::try_new(orig_cl_ord_id.as_bytes()).map_err(to_py_err)?,
+            report_exec_id: ExecId::try_new(report_exec_id.as_bytes()).map_err(to_py_err)?,
             ts: Timestamp(ts),
         };
         let mut buf = [None; MAX_OUTPUTS_PER_CALL];
@@ -2281,12 +2452,12 @@ impl VenueRegistry {
         ts: u64,
     ) -> PyResult<Bound<'py, PyDict>> {
         let req = req_cl_ord_id
-            .map(|s| ClOrdId::try_from_bytes(s.as_bytes()))
+            .map(|s| ClOrdId::try_new(s.as_bytes()))
             .transpose()
             .map_err(to_py_err)?;
         let input = VenueInput::EngineAcceptCancel {
             key: key_from_u64(order_key)?,
-            exec_id: ExecId::try_from_bytes(exec_id.as_bytes()).map_err(to_py_err)?,
+            exec_id: ExecId::try_new(exec_id.as_bytes()).map_err(to_py_err)?,
             req_cl_ord_id: req,
             ts: Timestamp(ts),
         };
@@ -2307,7 +2478,7 @@ impl VenueRegistry {
     ) -> PyResult<Bound<'py, PyDict>> {
         let input = VenueInput::EngineRejectCancel {
             key: key_from_u64(order_key)?,
-            req_cl_ord_id: ClOrdId::try_from_bytes(req_cl_ord_id.as_bytes()).map_err(to_py_err)?,
+            req_cl_ord_id: ClOrdId::try_new(req_cl_ord_id.as_bytes()).map_err(to_py_err)?,
             reason: parse_cxl_rej_reason(reason)?,
             venue_code,
             ts: Timestamp(ts),
@@ -2325,6 +2496,10 @@ impl VenueRegistry {
         ts,
         new_limit_px = None,
         new_stop_px = None,
+        new_expire_at = None,
+        new_display_qty = None,
+        new_min_qty = None,
+        new_price_spec = None,
     ))]
     #[allow(clippy::too_many_arguments)]
     fn client_replace_request<'py>(
@@ -2335,27 +2510,24 @@ impl VenueRegistry {
         report_exec_id: &str,
         new_qty: &Qty,
         ts: u64,
-        new_limit_px: Option<&Price>,
-        new_stop_px: Option<&Price>,
+        new_limit_px: Option<&Bound<'_, PyAny>>,
+        new_stop_px: Option<&Bound<'_, PyAny>>,
+        new_expire_at: Option<&Bound<'_, PyAny>>,
+        new_display_qty: Option<&Bound<'_, PyAny>>,
+        new_min_qty: Option<&Bound<'_, PyAny>>,
+        new_price_spec: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Bound<'py, PyDict>> {
         let input = VenueInput::ClientReplaceRequest {
-            cl_ord_id: ClOrdId::try_from_bytes(cl_ord_id.as_bytes()).map_err(to_py_err)?,
-            orig_cl_ord_id: ClOrdId::try_from_bytes(orig_cl_ord_id.as_bytes())
-                .map_err(to_py_err)?,
-            report_exec_id: ExecId::try_from_bytes(report_exec_id.as_bytes()).map_err(to_py_err)?,
+            cl_ord_id: ClOrdId::try_new(cl_ord_id.as_bytes()).map_err(to_py_err)?,
+            orig_cl_ord_id: ClOrdId::try_new(orig_cl_ord_id.as_bytes()).map_err(to_py_err)?,
+            report_exec_id: ExecId::try_new(report_exec_id.as_bytes()).map_err(to_py_err)?,
             new_qty: new_qty.inner,
-            new_limit_px: match new_limit_px {
-                Some(p) => FieldUpdate::Set(p.inner),
-                None => FieldUpdate::Keep,
-            },
-            new_stop_px: match new_stop_px {
-                Some(p) => FieldUpdate::Set(p.inner),
-                None => FieldUpdate::Keep,
-            },
-            new_expire_at: FieldUpdate::Keep,
-            new_display_qty: FieldUpdate::Keep,
-            new_min_qty: FieldUpdate::Keep,
-            new_price_spec: FieldUpdate::Keep,
+            new_limit_px: parse_field_update_price(new_limit_px)?,
+            new_stop_px: parse_field_update_price(new_stop_px)?,
+            new_expire_at: parse_field_update_ts(new_expire_at)?,
+            new_display_qty: parse_field_update_qty(new_display_qty)?,
+            new_min_qty: parse_field_update_qty(new_min_qty)?,
+            new_price_spec: parse_field_update_price_spec(new_price_spec)?,
             ts: Timestamp(ts),
         };
         let mut buf = [None; MAX_OUTPUTS_PER_CALL];
@@ -2374,13 +2546,13 @@ impl VenueRegistry {
         ts: u64,
     ) -> PyResult<Bound<'py, PyDict>> {
         let vid = new_venue_order_id
-            .map(|s| VenueOrderId::try_from_bytes(s.as_bytes()))
+            .map(|s| VenueOrderId::try_new(s.as_bytes()))
             .transpose()
             .map_err(to_py_err)?;
         let input = VenueInput::EngineAcceptReplace {
             key: key_from_u64(order_key)?,
-            exec_id: ExecId::try_from_bytes(exec_id.as_bytes()).map_err(to_py_err)?,
-            req_cl_ord_id: ClOrdId::try_from_bytes(req_cl_ord_id.as_bytes()).map_err(to_py_err)?,
+            exec_id: ExecId::try_new(exec_id.as_bytes()).map_err(to_py_err)?,
+            req_cl_ord_id: ClOrdId::try_new(req_cl_ord_id.as_bytes()).map_err(to_py_err)?,
             new_venue_order_id: vid,
             ts: Timestamp(ts),
         };
@@ -2401,7 +2573,7 @@ impl VenueRegistry {
     ) -> PyResult<Bound<'py, PyDict>> {
         let input = VenueInput::EngineRejectReplace {
             key: key_from_u64(order_key)?,
-            req_cl_ord_id: ClOrdId::try_from_bytes(req_cl_ord_id.as_bytes()).map_err(to_py_err)?,
+            req_cl_ord_id: ClOrdId::try_new(req_cl_ord_id.as_bytes()).map_err(to_py_err)?,
             reason: parse_cxl_rej_reason(reason)?,
             venue_code,
             ts: Timestamp(ts),
@@ -2411,7 +2583,7 @@ impl VenueRegistry {
         pack_venue_result(py, res, &buf)
     }
 
-    #[pyo3(signature = (order_key, exec_id, exec_ref_id, ts, reopen = false))]
+    #[pyo3(signature = (order_key, exec_id, exec_ref_id, ts, *, reopen))]
     fn engine_bust<'py>(
         &mut self,
         py: Python<'py>,
@@ -2423,8 +2595,8 @@ impl VenueRegistry {
     ) -> PyResult<Bound<'py, PyDict>> {
         let input = VenueInput::EngineBust {
             key: key_from_u64(order_key)?,
-            exec_id: ExecId::try_from_bytes(exec_id.as_bytes()).map_err(to_py_err)?,
-            exec_ref_id: ExecId::try_from_bytes(exec_ref_id.as_bytes()).map_err(to_py_err)?,
+            exec_id: ExecId::try_new(exec_id.as_bytes()).map_err(to_py_err)?,
+            exec_ref_id: ExecId::try_new(exec_ref_id.as_bytes()).map_err(to_py_err)?,
             reopen,
             ts: Timestamp(ts),
         };
@@ -2433,7 +2605,7 @@ impl VenueRegistry {
         pack_venue_result(py, res, &buf)
     }
 
-    #[pyo3(signature = (order_key, exec_id, exec_ref_id, new_qty, new_px, ts, reopen = false))]
+    #[pyo3(signature = (order_key, exec_id, exec_ref_id, new_qty, new_px, ts, *, reopen))]
     #[allow(clippy::too_many_arguments)]
     fn engine_correct<'py>(
         &mut self,
@@ -2448,8 +2620,8 @@ impl VenueRegistry {
     ) -> PyResult<Bound<'py, PyDict>> {
         let input = VenueInput::EngineCorrect {
             key: key_from_u64(order_key)?,
-            exec_id: ExecId::try_from_bytes(exec_id.as_bytes()).map_err(to_py_err)?,
-            exec_ref_id: ExecId::try_from_bytes(exec_ref_id.as_bytes()).map_err(to_py_err)?,
+            exec_id: ExecId::try_new(exec_id.as_bytes()).map_err(to_py_err)?,
+            exec_ref_id: ExecId::try_new(exec_ref_id.as_bytes()).map_err(to_py_err)?,
             new_qty: to_non_zero_qty(new_qty)?,
             new_px: new_px.inner,
             reopen,
@@ -2488,7 +2660,7 @@ impl VenueRegistry {
         activated_limit_px: Option<&Price>,
     ) -> PyResult<Bound<'py, PyDict>> {
         let eid = exec_id
-            .map(|s| ExecId::try_from_bytes(s.as_bytes()))
+            .map(|s| ExecId::try_new(s.as_bytes()))
             .transpose()
             .map_err(to_py_err)?;
         let input = VenueInput::EngineTriggerStop {
@@ -2517,7 +2689,7 @@ impl VenueRegistry {
     ) -> PyResult<Bound<'py, PyDict>> {
         let input = VenueInput::EngineRestate {
             key: key_from_u64(order_key)?,
-            exec_id: ExecId::try_from_bytes(exec_id.as_bytes()).map_err(to_py_err)?,
+            exec_id: ExecId::try_new(exec_id.as_bytes()).map_err(to_py_err)?,
             reason: parse_restate_reason(reason)?,
             restate_rev,
             new_stop_px: new_stop_px.inner,
@@ -2539,7 +2711,7 @@ impl VenueRegistry {
     ) -> PyResult<Bound<'py, PyDict>> {
         let input = VenueInput::EngineExpire {
             key: key_from_u64(order_key)?,
-            exec_id: ExecId::try_from_bytes(exec_id.as_bytes()).map_err(to_py_err)?,
+            exec_id: ExecId::try_new(exec_id.as_bytes()).map_err(to_py_err)?,
             expected_deadline_rev: expected_deadline_rev.map(DeadlineRev::new),
             ts: Timestamp(ts),
         };
@@ -2622,12 +2794,12 @@ impl ClientRegistry {
     }
 
     fn resolve_cl_ord_id(&self, cl_ord_id: &str) -> PyResult<Option<u64>> {
-        let id = ClOrdId::try_from_bytes(cl_ord_id.as_bytes()).map_err(to_py_err)?;
+        let id = ClOrdId::try_new(cl_ord_id.as_bytes()).map_err(to_py_err)?;
         Ok(self.inner.resolve_cl_ord_id(&id).map(OrderKey::to_raw))
     }
 
     fn resolve_venue_order_id(&self, venue_order_id: &str) -> PyResult<Option<u64>> {
-        let id = VenueOrderId::try_from_bytes(venue_order_id.as_bytes()).map_err(to_py_err)?;
+        let id = VenueOrderId::try_new(venue_order_id.as_bytes()).map_err(to_py_err)?;
         Ok(self.inner.resolve_venue_order_id(&id).map(OrderKey::to_raw))
     }
 
@@ -2713,9 +2885,8 @@ impl ClientRegistry {
             s
         });
         let input = ClientInput::SendNew {
-            cl_ord_id: ClOrdId::try_from_bytes(cl_ord_id.as_bytes()).map_err(to_py_err)?,
-            instrument_id: InstrumentId::try_from_bytes(instrument_id.as_bytes())
-                .map_err(to_py_err)?,
+            cl_ord_id: ClOrdId::try_new(cl_ord_id.as_bytes()).map_err(to_py_err)?,
+            instrument_id: InstrumentId::try_new(instrument_id.as_bytes()).map_err(to_py_err)?,
             side: parse_side(side)?,
             ord_type: parse_ord_type(ord_type)?,
             tif: parse_tif(tif)?,
@@ -2749,11 +2920,11 @@ impl ClientRegistry {
         let input = ClientInput::OnAckNew {
             target: OrderRef::Key(key_from_u64(order_key)?),
             cl_ord_id: cl_ord_id
-                .map(|s| ClOrdId::try_from_bytes(s.as_bytes()))
+                .map(|s| ClOrdId::try_new(s.as_bytes()))
                 .transpose()
                 .map_err(to_py_err)?,
             venue_order_id: venue_order_id
-                .map(|s| VenueOrderId::try_from_bytes(s.as_bytes()))
+                .map(|s| VenueOrderId::try_new(s.as_bytes()))
                 .transpose()
                 .map_err(to_py_err)?,
             obs_boundary: None,
@@ -2779,11 +2950,11 @@ impl ClientRegistry {
         let input = ClientInput::OnRejectNew {
             target: OrderRef::Key(key_from_u64(order_key)?),
             cl_ord_id: cl_ord_id
-                .map(|s| ClOrdId::try_from_bytes(s.as_bytes()))
+                .map(|s| ClOrdId::try_new(s.as_bytes()))
                 .transpose()
                 .map_err(to_py_err)?,
             venue_order_id: venue_order_id
-                .map(|s| VenueOrderId::try_from_bytes(s.as_bytes()))
+                .map(|s| VenueOrderId::try_new(s.as_bytes()))
                 .transpose()
                 .map_err(to_py_err)?,
             obs_boundary: None,
@@ -2828,15 +2999,15 @@ impl ClientRegistry {
         let input = ClientInput::OnExecution {
             target: OrderRef::Key(key_from_u64(order_key)?),
             cl_ord_id: cl_ord_id
-                .map(|s| ClOrdId::try_from_bytes(s.as_bytes()))
+                .map(|s| ClOrdId::try_new(s.as_bytes()))
                 .transpose()
                 .map_err(to_py_err)?,
             venue_order_id: venue_order_id
-                .map(|s| VenueOrderId::try_from_bytes(s.as_bytes()))
+                .map(|s| VenueOrderId::try_new(s.as_bytes()))
                 .transpose()
                 .map_err(to_py_err)?,
             obs_boundary: None,
-            exec_id: ExecId::try_from_bytes(exec_id.as_bytes()).map_err(to_py_err)?,
+            exec_id: ExecId::try_new(exec_id.as_bytes()).map_err(to_py_err)?,
             last_qty: to_non_zero_qty(last_qty)?,
             last_px: last_px.inner,
             reported_cum: reported_cum.map(|q| q.inner),
@@ -2860,7 +3031,7 @@ impl ClientRegistry {
         ts: u64,
     ) -> PyResult<Bound<'py, PyDict>> {
         let input = ClientInput::SendCancel {
-            req_cl_ord_id: ClOrdId::try_from_bytes(req_cl_ord_id.as_bytes()).map_err(to_py_err)?,
+            req_cl_ord_id: ClOrdId::try_new(req_cl_ord_id.as_bytes()).map_err(to_py_err)?,
             target: OrderRef::Key(key_from_u64(order_key)?),
             ts: Timestamp(ts),
         };
@@ -2882,11 +3053,11 @@ impl ClientRegistry {
         let input = ClientInput::OnCanceled {
             target: OrderRef::Key(key_from_u64(order_key)?),
             cl_ord_id: cl_ord_id
-                .map(|s| ClOrdId::try_from_bytes(s.as_bytes()))
+                .map(|s| ClOrdId::try_new(s.as_bytes()))
                 .transpose()
                 .map_err(to_py_err)?,
             venue_order_id: venue_order_id
-                .map(|s| VenueOrderId::try_from_bytes(s.as_bytes()))
+                .map(|s| VenueOrderId::try_new(s.as_bytes()))
                 .transpose()
                 .map_err(to_py_err)?,
             obs_boundary: None,
@@ -2900,7 +3071,18 @@ impl ClientRegistry {
         pack_client_result(py, res, &buf)
     }
 
-    #[pyo3(signature = (req_cl_ord_id, order_key, new_qty, ts, new_limit_px = None, new_stop_px = None))]
+    #[pyo3(signature = (
+        req_cl_ord_id,
+        order_key,
+        new_qty,
+        ts,
+        new_limit_px = None,
+        new_stop_px = None,
+        new_expire_at = None,
+        new_display_qty = None,
+        new_min_qty = None,
+        new_price_spec = None,
+    ))]
     #[allow(clippy::too_many_arguments)]
     fn send_replace<'py>(
         &mut self,
@@ -2909,25 +3091,23 @@ impl ClientRegistry {
         order_key: u64,
         new_qty: &Qty,
         ts: u64,
-        new_limit_px: Option<&Price>,
-        new_stop_px: Option<&Price>,
+        new_limit_px: Option<&Bound<'_, PyAny>>,
+        new_stop_px: Option<&Bound<'_, PyAny>>,
+        new_expire_at: Option<&Bound<'_, PyAny>>,
+        new_display_qty: Option<&Bound<'_, PyAny>>,
+        new_min_qty: Option<&Bound<'_, PyAny>>,
+        new_price_spec: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Bound<'py, PyDict>> {
         let input = ClientInput::SendReplace {
-            req_cl_ord_id: ClOrdId::try_from_bytes(req_cl_ord_id.as_bytes()).map_err(to_py_err)?,
+            req_cl_ord_id: ClOrdId::try_new(req_cl_ord_id.as_bytes()).map_err(to_py_err)?,
             target: OrderRef::Key(key_from_u64(order_key)?),
             new_qty: to_non_zero_qty(new_qty)?,
-            new_limit_px: match new_limit_px {
-                Some(p) => FieldUpdate::Set(p.inner),
-                None => FieldUpdate::Keep,
-            },
-            new_stop_px: match new_stop_px {
-                Some(p) => FieldUpdate::Set(p.inner),
-                None => FieldUpdate::Keep,
-            },
-            new_expire_at: FieldUpdate::Keep,
-            new_display_qty: FieldUpdate::Keep,
-            new_min_qty: FieldUpdate::Keep,
-            new_price_spec: FieldUpdate::Keep,
+            new_limit_px: parse_field_update_price(new_limit_px)?,
+            new_stop_px: parse_field_update_price(new_stop_px)?,
+            new_expire_at: parse_field_update_ts(new_expire_at)?,
+            new_display_qty: parse_field_update_nz_qty(new_display_qty)?,
+            new_min_qty: parse_field_update_nz_qty(new_min_qty)?,
+            new_price_spec: parse_field_update_price_spec(new_price_spec)?,
             ts: Timestamp(ts),
         };
         let mut buf = [None; MAX_OUTPUTS_PER_CALL];
@@ -2945,6 +3125,10 @@ impl ClientRegistry {
         new_stop_px = None,
         new_venue_order_id = None,
         resets_cum_baseline = false,
+        new_expire_at = None,
+        new_display_qty = None,
+        new_min_qty = None,
+        new_price_spec = None,
     ))]
     #[allow(clippy::too_many_arguments)]
     fn on_replaced<'py>(
@@ -2955,10 +3139,14 @@ impl ClientRegistry {
         ts: u64,
         req_cl_ord_id: Option<&str>,
         unsolicited: bool,
-        new_limit_px: Option<&Price>,
-        new_stop_px: Option<&Price>,
+        new_limit_px: Option<&Bound<'_, PyAny>>,
+        new_stop_px: Option<&Bound<'_, PyAny>>,
         new_venue_order_id: Option<&str>,
         resets_cum_baseline: bool,
+        new_expire_at: Option<&Bound<'_, PyAny>>,
+        new_display_qty: Option<&Bound<'_, PyAny>>,
+        new_min_qty: Option<&Bound<'_, PyAny>>,
+        new_price_spec: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Bound<'py, PyDict>> {
         let input = ClientInput::OnReplaced {
             target: OrderRef::Key(key_from_u64(order_key)?),
@@ -2966,27 +3154,21 @@ impl ClientRegistry {
             venue_order_id: None,
             obs_boundary: None,
             req_cl_ord_id: req_cl_ord_id
-                .map(|s| ClOrdId::try_from_bytes(s.as_bytes()))
+                .map(|s| ClOrdId::try_new(s.as_bytes()))
                 .transpose()
                 .map_err(to_py_err)?,
             unsolicited,
             new_venue_order_id: new_venue_order_id
-                .map(|s| VenueOrderId::try_from_bytes(s.as_bytes()))
+                .map(|s| VenueOrderId::try_new(s.as_bytes()))
                 .transpose()
                 .map_err(to_py_err)?,
             new_qty: to_non_zero_qty(new_qty)?,
-            new_limit_px: match new_limit_px {
-                Some(p) => FieldUpdate::Set(p.inner),
-                None => FieldUpdate::Keep,
-            },
-            new_stop_px: match new_stop_px {
-                Some(p) => FieldUpdate::Set(p.inner),
-                None => FieldUpdate::Keep,
-            },
-            new_expire_at: FieldUpdate::Keep,
-            new_display_qty: FieldUpdate::Keep,
-            new_min_qty: FieldUpdate::Keep,
-            new_price_spec: FieldUpdate::Keep,
+            new_limit_px: parse_field_update_price(new_limit_px)?,
+            new_stop_px: parse_field_update_price(new_stop_px)?,
+            new_expire_at: parse_field_update_ts(new_expire_at)?,
+            new_display_qty: parse_field_update_nz_qty(new_display_qty)?,
+            new_min_qty: parse_field_update_nz_qty(new_min_qty)?,
+            new_price_spec: parse_field_update_price_spec(new_price_spec)?,
             resets_cum_baseline,
             ts: Timestamp(ts),
         };
@@ -3008,11 +3190,11 @@ impl ClientRegistry {
         let input = ClientInput::OnExpired {
             target: OrderRef::Key(key_from_u64(order_key)?),
             cl_ord_id: cl_ord_id
-                .map(|s| ClOrdId::try_from_bytes(s.as_bytes()))
+                .map(|s| ClOrdId::try_new(s.as_bytes()))
                 .transpose()
                 .map_err(to_py_err)?,
             venue_order_id: venue_order_id
-                .map(|s| VenueOrderId::try_from_bytes(s.as_bytes()))
+                .map(|s| VenueOrderId::try_new(s.as_bytes()))
                 .transpose()
                 .map_err(to_py_err)?,
             obs_boundary: None,
@@ -3052,15 +3234,15 @@ impl ClientRegistry {
         let input = ClientInput::OnCancelReject {
             target: OrderRef::Key(key_from_u64(order_key)?),
             cl_ord_id: cl_ord_id
-                .map(|s| ClOrdId::try_from_bytes(s.as_bytes()))
+                .map(|s| ClOrdId::try_new(s.as_bytes()))
                 .transpose()
                 .map_err(to_py_err)?,
             venue_order_id: venue_order_id
-                .map(|s| VenueOrderId::try_from_bytes(s.as_bytes()))
+                .map(|s| VenueOrderId::try_new(s.as_bytes()))
                 .transpose()
                 .map_err(to_py_err)?,
             obs_boundary: None,
-            req_cl_ord_id: ClOrdId::try_from_bytes(req_cl_ord_id.as_bytes()).map_err(to_py_err)?,
+            req_cl_ord_id: ClOrdId::try_new(req_cl_ord_id.as_bytes()).map_err(to_py_err)?,
             response_to: parse_cxl_rej_response_to(response_to)?,
             reason: parse_cxl_rej_reason(reason)?,
             reported_status: reported_status.map(parse_reported_status).transpose()?,
@@ -3083,6 +3265,9 @@ impl ClientRegistry {
         cl_ord_id = None,
         venue_order_id = None,
         reported_status = None,
+        new_display_qty = None,
+        new_min_qty = None,
+        new_price_spec = None,
     ))]
     #[allow(clippy::too_many_arguments)]
     fn on_restated<'py>(
@@ -3098,15 +3283,18 @@ impl ClientRegistry {
         cl_ord_id: Option<&str>,
         venue_order_id: Option<&str>,
         reported_status: Option<&str>,
+        new_display_qty: Option<&Bound<'_, PyAny>>,
+        new_min_qty: Option<&Bound<'_, PyAny>>,
+        new_price_spec: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Bound<'py, PyDict>> {
         let input = ClientInput::OnRestated {
             target: OrderRef::Key(key_from_u64(order_key)?),
             cl_ord_id: cl_ord_id
-                .map(|s| ClOrdId::try_from_bytes(s.as_bytes()))
+                .map(|s| ClOrdId::try_new(s.as_bytes()))
                 .transpose()
                 .map_err(to_py_err)?,
             venue_order_id: venue_order_id
-                .map(|s| VenueOrderId::try_from_bytes(s.as_bytes()))
+                .map(|s| VenueOrderId::try_new(s.as_bytes()))
                 .transpose()
                 .map_err(to_py_err)?,
             obs_boundary: None,
@@ -3115,9 +3303,9 @@ impl ClientRegistry {
             new_qty: new_qty.map(to_non_zero_qty).transpose()?,
             new_limit_px: new_limit_px.map(|p| p.inner),
             new_stop_px: new_stop_px.map(|p| p.inner),
-            new_display_qty: FieldUpdate::Keep,
-            new_min_qty: FieldUpdate::Keep,
-            new_price_spec: FieldUpdate::Keep,
+            new_display_qty: parse_field_update_nz_qty(new_display_qty)?,
+            new_min_qty: parse_field_update_nz_qty(new_min_qty)?,
+            new_price_spec: parse_field_update_price_spec(new_price_spec)?,
             reported_status: reported_status.map(parse_reported_status).transpose()?,
             ts: Timestamp(ts),
         };
@@ -3160,16 +3348,16 @@ impl ClientRegistry {
         let input = ClientInput::OnTradeCancel {
             target: OrderRef::Key(key_from_u64(order_key)?),
             cl_ord_id: cl_ord_id
-                .map(|s| ClOrdId::try_from_bytes(s.as_bytes()))
+                .map(|s| ClOrdId::try_new(s.as_bytes()))
                 .transpose()
                 .map_err(to_py_err)?,
             venue_order_id: venue_order_id
-                .map(|s| VenueOrderId::try_from_bytes(s.as_bytes()))
+                .map(|s| VenueOrderId::try_new(s.as_bytes()))
                 .transpose()
                 .map_err(to_py_err)?,
             obs_boundary: None,
-            exec_id: ExecId::try_from_bytes(exec_id.as_bytes()).map_err(to_py_err)?,
-            exec_ref_id: ExecId::try_from_bytes(exec_ref_id.as_bytes()).map_err(to_py_err)?,
+            exec_id: ExecId::try_new(exec_id.as_bytes()).map_err(to_py_err)?,
+            exec_ref_id: ExecId::try_new(exec_ref_id.as_bytes()).map_err(to_py_err)?,
             rev_num,
             reported_cum: reported_cum.map(|q| q.inner),
             reported_leaves: reported_leaves.map(|q| q.inner),
@@ -3221,16 +3409,16 @@ impl ClientRegistry {
         let input = ClientInput::OnTradeCorrect {
             target: OrderRef::Key(key_from_u64(order_key)?),
             cl_ord_id: cl_ord_id
-                .map(|s| ClOrdId::try_from_bytes(s.as_bytes()))
+                .map(|s| ClOrdId::try_new(s.as_bytes()))
                 .transpose()
                 .map_err(to_py_err)?,
             venue_order_id: venue_order_id
-                .map(|s| VenueOrderId::try_from_bytes(s.as_bytes()))
+                .map(|s| VenueOrderId::try_new(s.as_bytes()))
                 .transpose()
                 .map_err(to_py_err)?,
             obs_boundary: None,
-            exec_id: ExecId::try_from_bytes(exec_id.as_bytes()).map_err(to_py_err)?,
-            exec_ref_id: ExecId::try_from_bytes(exec_ref_id.as_bytes()).map_err(to_py_err)?,
+            exec_id: ExecId::try_new(exec_id.as_bytes()).map_err(to_py_err)?,
+            exec_ref_id: ExecId::try_new(exec_ref_id.as_bytes()).map_err(to_py_err)?,
             rev_num,
             new_qty: to_non_zero_qty(new_qty)?,
             new_px: new_px.inner,
@@ -3274,22 +3462,22 @@ impl ClientRegistry {
         let input = ClientInput::OnOrderSnapshot {
             target: OrderRef::Key(key_from_u64(order_key)?),
             cl_ord_id: cl_ord_id
-                .map(|s| ClOrdId::try_from_bytes(s.as_bytes()))
+                .map(|s| ClOrdId::try_new(s.as_bytes()))
                 .transpose()
                 .map_err(to_py_err)?,
             venue_order_id: venue_order_id
-                .map(|s| VenueOrderId::try_from_bytes(s.as_bytes()))
+                .map(|s| VenueOrderId::try_new(s.as_bytes()))
                 .transpose()
                 .map_err(to_py_err)?,
             snapshot: snapshot.inner,
             authoritative,
             cutover_proven,
             resolved_cancel_req_id: resolved_cancel_req_id
-                .map(|s| ClOrdId::try_from_bytes(s.as_bytes()))
+                .map(|s| ClOrdId::try_new(s.as_bytes()))
                 .transpose()
                 .map_err(to_py_err)?,
             resolved_replace_req_id: resolved_replace_req_id
-                .map(|s| ClOrdId::try_from_bytes(s.as_bytes()))
+                .map(|s| ClOrdId::try_new(s.as_bytes()))
                 .transpose()
                 .map_err(to_py_err)?,
             ts: Timestamp(ts),
@@ -3320,15 +3508,14 @@ impl ClientRegistry {
     ) -> PyResult<Bound<'py, PyDict>> {
         let input = ClientInput::AdoptOrder {
             cl_ord_id: cl_ord_id
-                .map(|s| ClOrdId::try_from_bytes(s.as_bytes()))
+                .map(|s| ClOrdId::try_new(s.as_bytes()))
                 .transpose()
                 .map_err(to_py_err)?,
             venue_order_id: venue_order_id
-                .map(|s| VenueOrderId::try_from_bytes(s.as_bytes()))
+                .map(|s| VenueOrderId::try_new(s.as_bytes()))
                 .transpose()
                 .map_err(to_py_err)?,
-            instrument_id: InstrumentId::try_from_bytes(instrument_id.as_bytes())
-                .map_err(to_py_err)?,
+            instrument_id: InstrumentId::try_new(instrument_id.as_bytes()).map_err(to_py_err)?,
             snapshot: snapshot.inner,
             user_data: UserData(user_data),
             ts: Timestamp(ts),
@@ -3364,7 +3551,7 @@ impl ClientRegistry {
         reason: &str,
     ) -> PyResult<Bound<'py, PyDict>> {
         let input = ClientInput::SendFailed {
-            req_cl_ord_id: ClOrdId::try_from_bytes(req_cl_ord_id.as_bytes()).map_err(to_py_err)?,
+            req_cl_ord_id: ClOrdId::try_new(req_cl_ord_id.as_bytes()).map_err(to_py_err)?,
             reason: parse_local_reject_reason(reason)?,
             ts: Timestamp(ts),
         };
@@ -3380,7 +3567,7 @@ impl ClientRegistry {
         ts: u64,
     ) -> PyResult<Bound<'py, PyDict>> {
         let input = ClientInput::SendAmbiguous {
-            req_cl_ord_id: ClOrdId::try_from_bytes(req_cl_ord_id.as_bytes()).map_err(to_py_err)?,
+            req_cl_ord_id: ClOrdId::try_new(req_cl_ord_id.as_bytes()).map_err(to_py_err)?,
             ts: Timestamp(ts),
         };
         let mut buf = [None; MAX_OUTPUTS_PER_CALL];
@@ -3399,7 +3586,7 @@ impl ClientRegistry {
     ) -> PyResult<Bound<'py, PyDict>> {
         let input = ClientInput::OrderNotFound {
             target: OrderRef::Key(key_from_u64(order_key)?),
-            req_cl_ord_id: ClOrdId::try_from_bytes(req_cl_ord_id.as_bytes()).map_err(to_py_err)?,
+            req_cl_ord_id: ClOrdId::try_new(req_cl_ord_id.as_bytes()).map_err(to_py_err)?,
             after_completed_send,
             obs_boundary: None,
             ts: Timestamp(ts),
@@ -3430,6 +3617,7 @@ impl ClientRegistry {
 #[pymodule]
 fn _ordstate(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
+    m.add("CLEAR", Py::new(m.py(), ClearSentinel)?)?;
     m.add_class::<Price>()?;
     m.add_class::<Qty>()?;
     m.add_class::<RegistryConfig>()?;
