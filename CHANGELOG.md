@@ -4,7 +4,7 @@ All notable changes to `ordstate` are documented in this file.
 
 ## [1.3.0] - 2026-12-11
 
-Feature, hardening, and polyglot parity release on **C ABI `1.0`** and **Replay Schema `v4`** (MSRV **Rust `1.90.0`**), resolving **#50–#103** across every crate and binding.
+Feature, hardening, and polyglot parity release on **C ABI `1.0`** and **Replay Schema `v4`** (MSRV **Rust `1.90.0`**), resolving **#50–#105** across every crate and binding.
 
 ### Breaking / Migration Notes (#62, #92, #98)
 `ordstate-core` and **C ABI `1.0`** remain strictly backwards-compatible with `1.0.0`–`1.2.1` at the API and binary ABI level.
@@ -36,7 +36,7 @@ Feature, hardening, and polyglot parity release on **C ABI `1.0`** and **Replay 
   - Set `ordstate-ffi` shared library SONAME / `install_name` major version to `1` (`libordstate.so.1` / `@rpath/libordstate.1.dylib`) and staged versioned symlinks in `release.yml` (#91).
   - Fixed `README.md` Rust Quick Start (with doctest), single-feature test builds, rustdoc links, and C header enum range comments (#93).
 - **`ordstate-contingent`**:
-  - Kept `TriggerPolicy::OnFirstFill` groups alive while `Entry` remains open, resized exits down on trade busts, and clamped `display_qty`/`min_qty` (#57); observed `has_pending_cancel` before retrying and bounded retries (#58); fixed `OnFullFill` OCO single-leg fill during `cancel_group` and single protective leg closure (`Degraded`) (#59); processed post-terminal trade busts/price corrections in `MultiLegTracker` (#60); validated `id_prefix` atomically (#61); covered partially filled protective exit cancel, entry bust below exit fills, and `cancel_group` with filled entry (#78); aligned `LeggedOut` terminal/purge semantics and coalesced cancel-reject retry (#87).
+  - Kept `TriggerPolicy::OnFirstFill` groups alive while `Entry` remains open, resized exits down on trade busts, and clamped `display_qty`/`min_qty` (#57); observed `has_pending_cancel` before retrying and bounded retries (#58); fixed `OnFullFill` OCO single-leg fill during `cancel_group` and single protective leg closure (`Degraded`) (#59); processed post-terminal trade busts/price corrections in `MultiLegTracker` (#60); validated `id_prefix` atomically (#61); covered partially filled protective exit cancel, entry bust below exit fills, and `cancel_group` with filled entry (#78); aligned `LeggedOut` terminal/purge semantics and coalesced cancel-reject retry (#87); canceled open OTO/Bracket exits on entry bust to zero under `OnFirstFill` and resized/canceled exits on entry busts under `OnFullFill` (#105).
 - **`ordstate-orderbook`**:
   - Routed IOC limits through `OrderBook::match_limit_order` (#50); exact price-time FIFO index in `preflight_match_capacity` with lazy level walking, per-trade iceberg replenishment priority tracking (#101), O(1) non-crossing fast path, indexed stop lookups, and `allow_venue_ledger_eviction` degradable-history alignment (#51, #56, #73, #89); `ResizeOrder` cascade handling (#52); isolated stop/child cascade failures without orphaning sibling legs (#53, #74); isolated internal cancel/replace IDs (#54); auto-canceled ledger-exhausted resting makers, switched icebergs to `ReserveOrder`, and emitted `StopTriggerDeferred` (#76); triggered immediate cascades on `register_*` for pre-filled legs (#77); surfaced registry rejects as `BridgeError::OrderRejected` (#88).
 

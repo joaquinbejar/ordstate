@@ -2363,3 +2363,342 @@ fn issue_87_coalesced_fill_and_cancel_reject_retries_in_one_call() {
         }]
     );
 }
+
+#[test]
+fn issue_105_entry_bust_to_zero_on_first_fill_and_any_bust_on_full_fill() {
+    let mut reg = ClientRegistry::try_new(RegistryConfig::for_orders(32, [0xA5; 16])).expect("reg");
+    let mut orch = ContingentOrchestrator::new();
+    let mut buf = [None; MAX_OUTPUTS_PER_CALL];
+
+    // 1. Bracket + OnFirstFill: entry fills 10 -> exits go live for 10 -> bust F1 down to 0.
+    //    Both open exits must be canceled even when they have zero executions.
+    let e1 = client_send_and_ack(
+        &mut reg,
+        &limit_spec("E105-1", Side::Buy, 100, 10_000),
+        "VE105-1",
+        1,
+        2,
+    );
+    let g1 = orch
+        .register_bracket(
+            e1,
+            limit_spec("TP105-1", Side::Sell, 100, 10_500),
+            limit_spec("SL105-1", Side::Sell, 100, 9_500),
+            TriggerPolicy::OnFirstFill,
+            OcoCancelPolicy::OnFirstFill,
+        )
+        .expect("register bracket 1");
+    client_fill(&mut reg, e1, "EX105-1", 10, 10_000, 3);
+    let trig1 = step_client(&mut orch, &reg, e1, 3);
+    assert_eq!(trig1.actions.len(), 2);
+    let tp1 = client_send_and_ack(
+        &mut reg,
+        &limit_spec("TP105-1", Side::Sell, 10, 10_500),
+        "VTP105-1",
+        4,
+        5,
+    );
+    let sl1 = client_send_and_ack(
+        &mut reg,
+        &limit_spec("SL105-1", Side::Sell, 10, 9_500),
+        "VSL105-1",
+        6,
+        7,
+    );
+    orch.bind_triggered_leg(g1, LegRole::TakeProfit, tp1)
+        .expect("bind tp1");
+    orch.bind_triggered_leg(g1, LegRole::StopLoss, sl1)
+        .expect("bind sl1");
+
+    let _ = reg
+        .apply(
+            ClientInput::OnTradeCancel {
+                target: OrderRef::Key(e1),
+                cl_ord_id: None,
+                venue_order_id: None,
+                obs_boundary: None,
+                exec_id: ExecId::try_new(b"BUST105-1").unwrap(),
+                exec_ref_id: ExecId::try_new(b"EX105-1").unwrap(),
+                rev_num: None,
+                reported_cum: None,
+                reported_leaves: None,
+                reported_status: None,
+                freshness_proven: false,
+                predecessor_proven: false,
+                ts: Timestamp(8),
+            },
+            &mut buf,
+        )
+        .expect("bust F1");
+    let bust1 = step_client(&mut orch, &reg, e1, 8);
+    assert_eq!(
+        bust1.actions.len(),
+        2,
+        "must cancel both TP and SL: {bust1:?}"
+    );
+    assert!(bust1.actions.iter().any(|a| matches!(
+        a,
+        ContingentAction::CancelOrder {
+            role: LegRole::TakeProfit,
+            order_key,
+            ..
+        } if *order_key == tp1
+    )));
+    assert!(bust1.actions.iter().any(|a| matches!(
+        a,
+        ContingentAction::CancelOrder {
+            role: LegRole::StopLoss,
+            order_key,
+            ..
+        } if *order_key == sl1
+    )));
+    assert!(
+        bust1.events.is_empty(),
+        "no UnprotectedPosition when exits have 0 fills: {bust1:?}"
+    );
+
+    // 2. OTO + OnFirstFill: entry fills 10 -> child live for 10 -> bust down to 0 -> cancel child.
+    let e2 = client_send_and_ack(
+        &mut reg,
+        &limit_spec("E105-2", Side::Buy, 100, 10_000),
+        "VE105-2",
+        10,
+        11,
+    );
+    let g2 = orch
+        .register_oto(
+            e2,
+            limit_spec("C105-2", Side::Sell, 100, 10_500),
+            TriggerPolicy::OnFirstFill,
+        )
+        .expect("register oto 2");
+    client_fill(&mut reg, e2, "EX105-2", 10, 10_000, 12);
+    let _ = step_client(&mut orch, &reg, e2, 12);
+    let c2 = client_send_and_ack(
+        &mut reg,
+        &limit_spec("C105-2", Side::Sell, 10, 10_500),
+        "VC105-2",
+        13,
+        14,
+    );
+    orch.bind_triggered_leg(g2, LegRole::Child, c2)
+        .expect("bind c2");
+    let _ = reg
+        .apply(
+            ClientInput::OnTradeCancel {
+                target: OrderRef::Key(e2),
+                cl_ord_id: None,
+                venue_order_id: None,
+                obs_boundary: None,
+                exec_id: ExecId::try_new(b"BUST105-2").unwrap(),
+                exec_ref_id: ExecId::try_new(b"EX105-2").unwrap(),
+                rev_num: None,
+                reported_cum: None,
+                reported_leaves: None,
+                reported_status: None,
+                freshness_proven: false,
+                predecessor_proven: false,
+                ts: Timestamp(15),
+            },
+            &mut buf,
+        )
+        .expect("bust F2");
+    let bust2 = step_client(&mut orch, &reg, e2, 15);
+    assert_eq!(bust2.actions.len(), 1);
+    assert!(matches!(
+        bust2.actions[0],
+        ContingentAction::CancelOrder {
+            role: LegRole::Child,
+            order_key,
+            ..
+        } if order_key == c2
+    ));
+
+    // 3. Bracket + OnFullFill: entry fills 40 + 60 -> exits live for 100 -> bust 60 -> resize to 40
+    //    -> bust remaining 40 -> cancel both exits.
+    let e3 = client_send_and_ack(
+        &mut reg,
+        &limit_spec("E105-3", Side::Buy, 100, 10_000),
+        "VE105-3",
+        20,
+        21,
+    );
+    let g3 = orch
+        .register_bracket(
+            e3,
+            limit_spec("TP105-3", Side::Sell, 100, 10_500),
+            limit_spec("SL105-3", Side::Sell, 100, 9_500),
+            TriggerPolicy::OnFullFill,
+            OcoCancelPolicy::OnFirstFill,
+        )
+        .expect("register bracket 3");
+    client_fill(&mut reg, e3, "EX105-3A", 40, 10_000, 22);
+    let _ = step_client(&mut orch, &reg, e3, 22);
+    client_fill(&mut reg, e3, "EX105-3B", 60, 10_000, 23);
+    let trig3 = step_client(&mut orch, &reg, e3, 23);
+    assert_eq!(trig3.actions.len(), 2);
+    let tp3 = client_send_and_ack(
+        &mut reg,
+        &limit_spec("TP105-3", Side::Sell, 100, 10_500),
+        "VTP105-3",
+        24,
+        25,
+    );
+    let sl3 = client_send_and_ack(
+        &mut reg,
+        &limit_spec("SL105-3", Side::Sell, 100, 9_500),
+        "VSL105-3",
+        26,
+        27,
+    );
+    orch.bind_triggered_leg(g3, LegRole::TakeProfit, tp3)
+        .expect("bind tp3");
+    orch.bind_triggered_leg(g3, LegRole::StopLoss, sl3)
+        .expect("bind sl3");
+
+    // Bust 60 -> entry drops to 40 -> both exits must resize to 40.
+    let _ = reg
+        .apply(
+            ClientInput::OnTradeCancel {
+                target: OrderRef::Key(e3),
+                cl_ord_id: None,
+                venue_order_id: None,
+                obs_boundary: None,
+                exec_id: ExecId::try_new(b"BUST105-3B").unwrap(),
+                exec_ref_id: ExecId::try_new(b"EX105-3B").unwrap(),
+                rev_num: None,
+                reported_cum: None,
+                reported_leaves: None,
+                reported_status: None,
+                freshness_proven: false,
+                predecessor_proven: false,
+                ts: Timestamp(28),
+            },
+            &mut buf,
+        )
+        .expect("bust 3B");
+    let bust3b = step_client(&mut orch, &reg, e3, 28);
+    assert_eq!(
+        bust3b.actions.len(),
+        2,
+        "OnFullFill bust to 40 must resize both exits to 40: {bust3b:?}"
+    );
+    assert!(bust3b.actions.iter().any(|a| matches!(
+        a,
+        ContingentAction::ResizeOrder {
+            role: LegRole::TakeProfit,
+            order_key,
+            new_qty,
+            ..
+        } if *order_key == tp3 && new_qty.mantissa() == 40
+    )));
+    assert!(bust3b.actions.iter().any(|a| matches!(
+        a,
+        ContingentAction::ResizeOrder {
+            role: LegRole::StopLoss,
+            order_key,
+            new_qty,
+            ..
+        } if *order_key == sl3 && new_qty.mantissa() == 40
+    )));
+
+    // Bust remaining 40 -> entry drops to 0 -> both exits must cancel.
+    let _ = reg
+        .apply(
+            ClientInput::OnTradeCancel {
+                target: OrderRef::Key(e3),
+                cl_ord_id: None,
+                venue_order_id: None,
+                obs_boundary: None,
+                exec_id: ExecId::try_new(b"BUST105-3A").unwrap(),
+                exec_ref_id: ExecId::try_new(b"EX105-3A").unwrap(),
+                rev_num: None,
+                reported_cum: None,
+                reported_leaves: None,
+                reported_status: None,
+                freshness_proven: false,
+                predecessor_proven: false,
+                ts: Timestamp(29),
+            },
+            &mut buf,
+        )
+        .expect("bust 3A");
+    let bust3a = step_client(&mut orch, &reg, e3, 29);
+    assert_eq!(bust3a.actions.len(), 2);
+    assert!(
+        bust3a
+            .actions
+            .iter()
+            .all(|a| matches!(a, ContingentAction::CancelOrder { .. }))
+    );
+
+    // 4. OTO + OnFullFill: entry fills 100, child fills 50, entry busts 60 -> entry=40 < child=50
+    //    -> cancel child + emit UnprotectedPosition.
+    let e4 = client_send_and_ack(
+        &mut reg,
+        &limit_spec("E105-4", Side::Buy, 100, 10_000),
+        "VE105-4",
+        30,
+        31,
+    );
+    let g4 = orch
+        .register_oto(
+            e4,
+            limit_spec("C105-4", Side::Sell, 100, 10_500),
+            TriggerPolicy::OnFullFill,
+        )
+        .expect("register oto 4");
+    client_fill(&mut reg, e4, "EX105-4A", 40, 10_000, 32);
+    client_fill(&mut reg, e4, "EX105-4B", 60, 10_000, 33);
+    let _ = step_client(&mut orch, &reg, e4, 33);
+    let c4 = client_send_and_ack(
+        &mut reg,
+        &limit_spec("C105-4", Side::Sell, 100, 10_500),
+        "VC105-4",
+        34,
+        35,
+    );
+    orch.bind_triggered_leg(g4, LegRole::Child, c4)
+        .expect("bind c4");
+    client_fill(&mut reg, c4, "EX105-4C", 50, 10_500, 36);
+    let _ = step_client(&mut orch, &reg, c4, 36);
+
+    let _ = reg
+        .apply(
+            ClientInput::OnTradeCancel {
+                target: OrderRef::Key(e4),
+                cl_ord_id: None,
+                venue_order_id: None,
+                obs_boundary: None,
+                exec_id: ExecId::try_new(b"BUST105-4B").unwrap(),
+                exec_ref_id: ExecId::try_new(b"EX105-4B").unwrap(),
+                rev_num: None,
+                reported_cum: None,
+                reported_leaves: None,
+                reported_status: None,
+                freshness_proven: false,
+                predecessor_proven: false,
+                ts: Timestamp(37),
+            },
+            &mut buf,
+        )
+        .expect("bust 4B");
+    let bust4 = step_client(&mut orch, &reg, e4, 37);
+    assert_eq!(bust4.actions.len(), 1);
+    assert!(matches!(
+        bust4.actions[0],
+        ContingentAction::CancelOrder {
+            role: LegRole::Child,
+            order_key,
+            ..
+        } if order_key == c4
+    ));
+    assert!(bust4.events.iter().any(|ev| matches!(
+        ev,
+        ContingentEvent::UnprotectedPosition {
+            group_id,
+            entry_key,
+            executed_qty,
+        } if *group_id == g4 && *entry_key == e4 && executed_qty.mantissa() == 40
+    )));
+}
