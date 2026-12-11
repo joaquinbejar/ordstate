@@ -984,26 +984,38 @@ impl ContingentOrchestrator {
         }
 
         if group.status == GroupStatus::Active {
-            // Under OnFirstFill, emit ResizeOrder if the entry's executed quantity changes
-            // (up on additional fills, or down on trade busts) while the child leg is open.
-            // If an entry bust drops the desired size at or below what the child already
-            // executed, cancel the open child remainder and emit UnprotectedPosition when
-            // over-executed.
-            if trigger_policy == TriggerPolicy::OnFirstFill
-                && !child.is_terminal()
+            // Emit ResizeOrder if the entry's executed quantity changes (up on additional fills
+            // under OnFirstFill, or down on trade busts under either TriggerPolicy) while the
+            // child leg is open. When an entry bust drops executed quantity to zero or at/below
+            // what the child already executed, cancel the open child and emit
+            // UnprotectedPosition when over-executed (#57, #78, #105).
+            if !child.is_terminal()
                 && !child.cancel_requested
                 && let (Some(child_key), Some(blueprint_qty)) =
                     (child.order_key, child.blueprint_qty)
             {
                 let (over_executed, cancel_child, desired_opt) =
                     if entry.cum_executed.mantissa() <= 0 {
-                        (
-                            child.cum_executed.mantissa() > 0,
-                            child.cum_executed.mantissa() > 0,
-                            None,
-                        )
+                        (child.cum_executed.mantissa() > 0, true, None)
+                    } else if trigger_policy == TriggerPolicy::OnFullFill
+                        && entry.is_filled
+                        && child.synced_qty.is_some_and(|prev| {
+                            !qty_ne_raw(
+                                prev.mantissa(),
+                                prev.scale(),
+                                blueprint_qty.mantissa(),
+                                blueprint_qty.scale(),
+                            )
+                        })
+                    {
+                        (false, false, None)
                     } else {
-                        let desired = sized_child_qty(entry.cum_executed, blueprint_qty);
+                        let desired =
+                            if trigger_policy == TriggerPolicy::OnFullFill && entry.is_filled {
+                                blueprint_qty
+                            } else {
+                                sized_child_qty(entry.cum_executed, blueprint_qty)
+                            };
                         match qty_cmp_raw(
                             child.cum_executed.mantissa(),
                             child.cum_executed.scale(),
@@ -1224,14 +1236,12 @@ impl ContingentOrchestrator {
             return Ok(());
         }
 
-        // Under OnFirstFill, emit ResizeOrder for open exit legs when the entry's executed
-        // quantity changes (up on additional fills, or down on trade busts) while the bracket
-        // is Active or Degraded. If an entry bust drops the desired size at or below what an
-        // open exit already executed, cancel that exit and emit UnprotectedPosition on
-        // over-execution.
-        if matches!(group.status, GroupStatus::Active | GroupStatus::Degraded)
-            && trigger_policy == TriggerPolicy::OnFirstFill
-        {
+        // Emit ResizeOrder for open exit legs when the entry's executed quantity changes
+        // (up on additional fills under OnFirstFill, or down on trade busts under either
+        // TriggerPolicy) while the bracket is Active or Degraded. When an entry bust drops
+        // executed quantity to zero or at/below what an open exit already executed, cancel
+        // that exit and emit UnprotectedPosition on over-execution (#57, #78, #105).
+        if matches!(group.status, GroupStatus::Active | GroupStatus::Degraded) {
             let mut resizes: Vec<(usize, LegRole, OrderKey, NonZeroQty)> = Vec::new();
             let mut cancels: Vec<(usize, LegRole, OrderKey)> = Vec::new();
             let mut any_over_executed = false;
@@ -1242,13 +1252,31 @@ impl ContingentOrchestrator {
                     && let (Some(key), Some(blueprint_qty)) = (leg.order_key, leg.blueprint_qty)
                 {
                     if entry.cum_executed.mantissa() <= 0 {
+                        cancels.push((idx, leg.role, key));
                         if leg.cum_executed.mantissa() > 0 {
-                            cancels.push((idx, leg.role, key));
                             any_over_executed = true;
                         }
                         continue;
                     }
-                    let desired = sized_child_qty(entry.cum_executed, blueprint_qty);
+                    if trigger_policy == TriggerPolicy::OnFullFill
+                        && entry.is_filled
+                        && leg.synced_qty.is_some_and(|prev| {
+                            !qty_ne_raw(
+                                prev.mantissa(),
+                                prev.scale(),
+                                blueprint_qty.mantissa(),
+                                blueprint_qty.scale(),
+                            )
+                        })
+                    {
+                        continue;
+                    }
+                    let desired = if trigger_policy == TriggerPolicy::OnFullFill && entry.is_filled
+                    {
+                        blueprint_qty
+                    } else {
+                        sized_child_qty(entry.cum_executed, blueprint_qty)
+                    };
                     match qty_cmp_raw(
                         leg.cum_executed.mantissa(),
                         leg.cum_executed.scale(),
