@@ -3592,7 +3592,14 @@ fn issue_154_dual_fill_on_stop_trigger_cancels_resting_exit_remainder() {
 
     // Fill entry so both StopLimit exits are submitted and parked off-book.
     let _ = v
-        .submit_limit("FILL-E154", Side::Sell, 5, 100, TimeInForce::Ioc, Timestamp(2))
+        .submit_limit(
+            "FILL-E154",
+            Side::Sell,
+            5,
+            100,
+            TimeInForce::Ioc,
+            Timestamp(2),
+        )
         .expect("fill entry");
     let grp = v.contingent().get_group(g).expect("group");
     assert_eq!(grp.status, GroupStatus::Active);
