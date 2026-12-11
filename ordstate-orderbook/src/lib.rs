@@ -201,8 +201,8 @@ impl OrderBookVenue {
             price_scale,
             qty_scale,
             config,
-            ContingentOrchestrator::with_id_prefix(prefix.clone()),
-            MultiLegTracker::with_id_prefix(prefix),
+            ContingentOrchestrator::with_id_prefix(prefix.clone())?,
+            MultiLegTracker::with_id_prefix(prefix)?,
         )
     }
 

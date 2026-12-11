@@ -2,24 +2,52 @@
 
 All notable changes to `ordstate` are documented in this file.
 
-## [1.2.1] - 2026-12-10
+## [Unreleased]
 
-Patch release on **C ABI `1.0`** and **Replay Schema `v3`** fixing all 7 correctness, ergonomics, and performance issues across `ordstate-core`, `ordstate-contingent`, and `ordstate-orderbook`.
-
-### Added
-- **`VenueRegistry::order_notional` & `ClientRegistry::order_notional`** (and `RawNotional` re-exported in `ordstate_core::prelude`) for exact cumulative execution notional access without changing `OrderView` or C ABI `1.0`.
-- **`MultiLegTracker::on_order_update_with_notional`** for exact multi-leg cashflow accounting across non-integer average fill prices (#18).
-- **`OrderBookVenue::purge_terminal_order`** (plus `purge_terminal_contingent_group` and `purge_terminal_multileg`) for bounded-slab reclamation (#17).
-- **`OrderBookVenue::submit_limit_with_expiry`** for explicit `TimeInForce::Day` and `TimeInForce::Gtd` deadlines (#19).
+### Breaking / SemVer Note
+- Because `v1.2.1` introduced source-level API updates in `ordstate-contingent` (`MultiLegAction`, `OrchestratorConfig`, `GroupStatus::UnprotectedPosition`, `MultiLegStatus::PartiallyFilledClosed`) and `ordstate-orderbook` (`BridgeError::CancelRejected`), and this unreleased cycle adds prefix-validation `Result` returns (`with_id_prefix`), required parameters in `ordstate-py` (`cum_qty`, `authoritative`, `response_to`), and `GroupStatus::Degraded`, the next release will ship as **`v1.3.0`** (preserving **C ABI `1.0`** and **Replay Schema `v3`**) (#62).
 
 ### Fixed
-- **`ordstate-orderbook` preflight ledger capacity check (#14)**: validates taker and reachable resting maker `ledger_remaining_share` before matching on `OrderBook`, preventing book/registry divergence on `LedgerCapacityExceeded`.
-- **`ordstate-orderbook` immediately matched icebergs (#15)**: uses `OrderBook::add_order_with_result` to propagate all immediate iceberg fills (full and partial) to `VenueRegistry` and contingent/multi-leg cascades.
-- **`ordstate-orderbook` unfillable FOK rejection (#16)**: stages `ClientNewOrder` and submits to `OrderBook` before `EngineAcceptNew`, resolving rejected FOKs to terminal `Rejected` and removing active book mappings.
-- **`ordstate-orderbook` DAY orders without `expire_at` (#19)**: rejected upfront with a clear `BridgeError::Unsupported` before touching `VenueRegistry` or `OrderBook`.
+- **`ordstate-core`**:
+  - Zero-allocation exact dry-run alias capacity preflight (`AliasIndex::would_exceed_capacity`) matching commit behavior across all counterparty-fact handlers (#63).
+  - Folded secondary alias-exhaustion outputs in `OnOrderSnapshot` so output emission never exceeds `MAX_OUTPUTS_PER_CALL = 8` (#64).
+- **`ordstate-contingent`**:
+  - Kept `TriggerPolicy::OnFirstFill` groups alive while `Entry` remains open, resized child legs down on trade busts, and clamped `display_qty`/`min_qty` to child size (#57).
+  - Tracked `cancel_pending_observed` and bounded automatic cancel retries (`max_cancel_retries`) with `CancelFailed` notifications (#58).
+  - Fixed `OnFullFill` OCO single-leg fill during `cancel_group` and added `GroupStatus::Degraded` / `ProtectiveLegClosed` for single protective leg closure (#59).
+  - Applied post-terminal trade busts and price corrections in `MultiLegTracker` (#60).
+  - Validated `id_prefix` lengths in `with_id_prefix`/`with_config` and generated all cancel/replace IDs before mutating state (#61).
+- **`ordstate-orderbook`**:
+  - Routed IOC limit orders through `OrderBook::match_limit_order` so partial and empty IOC fills propagate to `VenueRegistry` (#50).
+  - Replaced `get_all_orders()` scan with O(1) non-crossing fast path and lazy FIFO level-walking preflight covering per-order and shared ledger/seen-report pools (#51, #56).
+  - Implemented `ContingentAction::ResizeOrder` in cascades (#52), isolated stop/child errors without orphaning orders (#53), isolated internal cancel IDs from client `ClOrdId`s (#54), and added deterministic `BridgeClock` + `expire_due` for `DAY`/`GTD` orders (#55).
+- **`ordstate-py`**:
+  - Removed unsafe defaults on `OrderSnapshot.cum_qty`, `on_order_snapshot.authoritative`, and `on_cancel_reject.response_to` (#65).
+  - Populated full `replace_terms` in `send_replace_request`, added `price_spec` (`peg`/`trail`) support across inputs/views/terms, and updated `_ordstate.pyi` stubs (#66).
+
+## [1.2.1] - 2026-12-10
+
+Comprehensive correctness, performance, and polyglot API release on **C ABI `1.0`** and **Replay Schema `v3`** (MSRV **Rust `1.90.0`**), resolving 30 issues (**#14–#45**) across all crates and bindings.
+
+> **Compatibility note (#62):** `ordstate-contingent 1.2.1` introduced `MultiLegAction` for `cancel_remaining_legs` and new non-exhaustive/exhaustive enum variants (`GroupStatus::UnprotectedPosition`, `MultiLegStatus::PartiallyFilledClosed`), and `ordstate-orderbook 1.2.1` added `BridgeError::CancelRejected`. `ordstate-core` and C ABI `1.0` remained strictly additive and backwards-compatible.
+
+### Added
+- **`ordstate-core`**: `VenueRegistry::order_notional`, `ClientRegistry::order_notional`, and `RawNotional` re-exported in `prelude` (#18).
+- **`ordstate-contingent`**: `MultiLegTracker::on_order_update_with_notional` (#18), `GroupStatus::UnprotectedPosition` + `ContingentAction::ResizeOrder` (#25), `on_cancel_rejected` (#27), `OrchestratorConfig` / `MultiLegConfig` with configurable ID prefixes and persistable counters (#28), `MultiLegStatus::PartiallyFilledClosed` (#29).
+- **`ordstate-orderbook`**: `purge_terminal_order`, `purge_terminal_contingent_group`, `purge_terminal_multileg` (#17), `submit_limit_with_expiry` (#19), `Stop`/`StopLimit`/`Market` child order cascade support (#23).
+- **`ordstate-go`**: `HasExpireAt` on `VenueNewOrder`/`ClientNewOrder`, decoded `Outputs` on `ApplyOutcome`, and `ErrOrderRejected`/`*RejectError` for venue wire rejects (#41).
+- **`ordstate-py`**: Full `VenueRegistry` (18/18) and `ClientRegistry` (20/20) input coverage, `VenueOrderSnapshot`/`OrderSnapshot` (#45), structured output dicts for all 16 client outputs + reject reasons (#42), max-scale inference across all prices/quantities (#43).
+
+### Fixed
+- **`ordstate-core` & `ordstate-ffi`**: Atomic alias preflight on `BufferTooSmall` (#31), output-buffer preflight before commit in `replay_record` (#32), preserved `history_incomplete` on self-evicted seen-reports (#33), adopted order `exec_inst` handling (#34), FFI output record mantissa rescaling to labelled scales (#38).
+- **`ordstate-contingent`**: `OnFullFill` OCO partial-fill handling (#26), scale widening and exact cross-multiplied ratio checks (#30).
+- **`ordstate-orderbook`**: Preflight ledger capacity check (#14), immediate iceberg fill propagation (#15), clean FOK rejection (#16), upfront DAY expiry validation (#19), rejected-cancel guard (#22).
 
 ### Performance
-- **`MultiLegTracker::on_order_update` (#20)**: O(1) fast path when a leg's cumulative quantity and terminal state are unchanged, and consolidated single-pass aggregate scan on real changes.
+- **`ordstate-core`**: `O(1)` `LedgerPool::find_exec_by_ref` & per-order `anchor_epoch` (#35), single-hash table lookups and eliminated redundant 832-byte `OrderState` copies (#36), compact 16-byte `seen_index` buckets and 10,000-live-order benchmark (#37).
+- **`ordstate-ffi`**: Eliminated full-registry deep-clone on small output/arena buffers (#39), `O(page)` cursor-resumed `ordstate_*_iter_orders` (#40).
+- **`ordstate-contingent`**: `O(1)` fast path on unchanged leg views and single-pass aggregate scan (#20).
+- **`ordstate-py`**: `pyo3::intern!` dict keys and zero-alloc enum parsing (#44).
 
 ## [1.2.0] - 2026-12-10
 
