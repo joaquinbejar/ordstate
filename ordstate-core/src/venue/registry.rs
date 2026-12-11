@@ -2556,11 +2556,6 @@ impl VenueRegistry {
         if raw_cum > raw_qty {
             return Err(TransitionError::Overfill.into());
         }
-        if snap.notional.get() < 0 {
-            return Err(OrdstateError::validation(
-                "venue import notional must be non-negative",
-            ));
-        }
         if raw_cum.get() == 0 && snap.notional.get() != 0 {
             return Err(OrdstateError::validation(
                 "venue import notional must be zero when cum_executed is zero",
