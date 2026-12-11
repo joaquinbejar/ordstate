@@ -242,29 +242,18 @@ fn issue_14_preflight_ledger_capacity_prevents_book_registry_divergence() {
     cfg.max_execs_per_order = 1;
     let mut venue = OrderBookVenue::try_new("AAPL", 0, 0, cfg).expect("venue");
 
-    // Rest a GTC sell of 2 at tick 100.
-    let maker = venue
-        .submit_limit("M-1", Side::Sell, 2, 100, TimeInForce::Gtc, Timestamp(10))
-        .expect("maker");
+    // Rest two 1-lot GTC sells at tick 100.
+    let m1 = venue
+        .submit_limit("M-1", Side::Sell, 1, 100, TimeInForce::Gtc, Timestamp(10))
+        .expect("maker 1");
+    let m2 = venue
+        .submit_limit("M-2", Side::Sell, 1, 100, TimeInForce::Gtc, Timestamp(11))
+        .expect("maker 2");
 
-    // First market buy of 1 succeeds (uses maker's single ledger slot).
-    let b1 = venue
-        .submit_market("B-1", Side::Buy, 1, Timestamp(20))
-        .expect("b1");
-    assert_eq!(b1.trade_count, 1);
-    assert_eq!(
-        venue
-            .view(maker.order_key)
-            .expect("m")
-            .cum_executed
-            .mantissa(),
-        1
-    );
-    assert_eq!(venue.book().best_ask(), Some(100));
-
-    // Second market buy of 1 MUST fail preflight with LedgerCapacityExceeded BEFORE matching!
+    // A 2-lot market buy would need 2 fills on the taker (exceeding max_execs_per_order = 1):
+    // preflight MUST reject BEFORE matching so book and registry stay 100% consistent!
     let err = venue
-        .submit_market("B-2", Side::Buy, 1, Timestamp(30))
+        .submit_market("B-2", Side::Buy, 2, Timestamp(30))
         .expect_err("must fail preflight");
     assert!(matches!(
         err,
@@ -273,20 +262,18 @@ fn issue_14_preflight_ledger_capacity_prevents_book_registry_divergence() {
         ))
     ));
 
-    // Book and registry remain 100% consistent: ask of 1 at 100 is STILL on the book!
+    // Book and registry remain 100% consistent: both asks are STILL untouched on the book!
     assert_eq!(venue.book().best_ask(), Some(100));
-    assert_eq!(
-        venue.view(maker.order_key).expect("m").ord_status,
-        OrdStatus::PartiallyFilled
-    );
-    assert_eq!(
-        venue
-            .view(maker.order_key)
-            .expect("m")
-            .cum_executed
-            .mantissa(),
-        1
-    );
+    for m in [m1, m2] {
+        assert_eq!(
+            venue.view(m.order_key).expect("m").ord_status,
+            OrdStatus::New
+        );
+        assert_eq!(
+            venue.view(m.order_key).expect("m").cum_executed.mantissa(),
+            0
+        );
+    }
 }
 
 #[test]
@@ -1672,4 +1659,609 @@ fn degradable_history_zero_and_small_caps_match_venue_registry_contract() {
     assert_eq!(m3v.ord_status, OrdStatus::Filled);
     assert_eq!(m3v.cum_executed.mantissa(), 3);
     assert!(m3v.history_incomplete);
+}
+
+#[test]
+fn issue_73_preflight_exact_time_priority_and_randomized_book_registry_consistency() {
+    // 1. Exact reproduction from #73 across 20 independent venues: zero divergence.
+    for seed in 0..20u8 {
+        let mut v =
+            OrderBookVenue::try_new("AAPL", 2, 0, RegistryConfig::for_orders(256, [seed; 16]))
+                .expect("venue");
+        let a = v
+            .submit_limit(
+                "A",
+                Side::Sell,
+                1000,
+                10_000,
+                TimeInForce::Gtc,
+                Timestamp(1),
+            )
+            .expect("A");
+        for i in 0..8 {
+            v.submit_limit(
+                &format!("B{i}"),
+                Side::Sell,
+                1000,
+                10_000,
+                TimeInForce::Gtc,
+                Timestamp(2),
+            )
+            .expect("B");
+        }
+        for i in 0..16u64 {
+            v.submit_limit(
+                &format!("T{i}"),
+                Side::Buy,
+                1,
+                10_000,
+                TimeInForce::Ioc,
+                Timestamp(3 + i),
+            )
+            .expect("T0..T15");
+        }
+        // T16 must either trade cleanly against B0 (since A was unsolicited-canceled at 0 share)
+        // and book vs registry MUST agree for A!
+        let r = v
+            .submit_limit("T16", Side::Buy, 1, 10_000, TimeInForce::Ioc, Timestamp(30))
+            .expect("T16 trades against B0");
+        assert_eq!(r.trade_count, 1);
+        let view = v.view(a.order_key).expect("view A");
+        let book_qty = v.book().get_order(a.book_id).map_or(0, |o| {
+            o.visible_quantity().as_u64() + o.hidden_quantity().as_u64()
+        });
+        assert_eq!(book_qty as i64, view.leaves_qty.mantissa());
+        assert_eq!(view.ord_status, OrdStatus::Canceled);
+    }
+
+    // 2. Randomized book-vs-registry invariant check across limit/IOC/FOK/GTD/iceberg/market,
+    //    cancels, OCO, bracket, evaluate_stops, and expire_due.
+    let mut state: u64 = 0xDEAD_BEEF_CAFE_0073;
+    let mut next_rand = || -> u64 {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        state >> 16
+    };
+
+    let mut v = OrderBookVenue::try_new("AAPL", 2, 0, RegistryConfig::for_orders(1024, [0x73; 16]))
+        .expect("venue");
+    let mut tracked: Vec<(OrderKey, orderbook_rs::Id)> = Vec::new();
+    let mut seq = 0u64;
+
+    for step in 1..=300u64 {
+        let ts = Timestamp(step * 10);
+        let op = next_rand() % 10;
+        let side = if next_rand() % 2 == 0 {
+            Side::Buy
+        } else {
+            Side::Sell
+        };
+        let px = 9_995 + u128::from(next_rand() % 11);
+        let qty = 1 + (next_rand() % 15);
+        seq += 1;
+
+        match op {
+            0..=3 => {
+                // GTC or GTD limit
+                let res = if op == 3 {
+                    v.submit_limit_with_expiry(
+                        &format!("L{seq}"),
+                        side,
+                        qty,
+                        px,
+                        TimeInForce::Gtd,
+                        Some(Timestamp(ts.0 + 50)),
+                        ts,
+                    )
+                } else {
+                    v.submit_limit(&format!("L{seq}"), side, qty, px, TimeInForce::Gtc, ts)
+                };
+                if let Ok(o) = res {
+                    tracked.push((o.order_key, o.book_id));
+                }
+            }
+            4 => {
+                // IOC or FOK limit
+                let tif = if next_rand() % 2 == 0 {
+                    TimeInForce::Ioc
+                } else {
+                    TimeInForce::Fok
+                };
+                if let Ok(o) = v.submit_limit(&format!("I{seq}"), side, qty, px, tif, ts) {
+                    tracked.push((o.order_key, o.book_id));
+                }
+            }
+            5 => {
+                // Iceberg
+                let vis = 1 + (next_rand() % 4);
+                let hid = 1 + (next_rand() % 12);
+                if let Ok(o) = v.submit_iceberg(
+                    &format!("ICE{seq}"),
+                    side,
+                    vis,
+                    hid,
+                    px,
+                    TimeInForce::Gtc,
+                    ts,
+                ) {
+                    tracked.push((o.order_key, o.book_id));
+                }
+            }
+            6 => {
+                // Market
+                if let Ok(o) = v.submit_market(&format!("M{seq}"), side, qty, ts) {
+                    tracked.push((o.order_key, o.book_id));
+                }
+            }
+            7 => {
+                // Cancel a random open order
+                if !tracked.is_empty() {
+                    let idx = (next_rand() as usize) % tracked.len();
+                    let key = tracked[idx].0;
+                    let _ = v.cancel_order(key, &format!("CXL{seq}"), ts);
+                }
+            }
+            8 => {
+                // Register bracket on a resting order if unbound
+                if let Some(&(k, _)) = tracked
+                    .iter()
+                    .rev()
+                    .find(|&&(k, _)| v.contingent().group_for_order(k).is_none())
+                {
+                    let tp = child_limit(&format!("TP{seq}"), "AAPL", Side::Sell, 5, 10_010);
+                    let sl = ChildOrderSpec {
+                        cl_ord_id: ClOrdId::try_new(format!("SL{seq}").as_bytes()).unwrap(),
+                        instrument_id: InstrumentId::try_new(b"AAPL").unwrap(),
+                        side: Side::Sell,
+                        ord_type: OrdType::Stop,
+                        tif: TimeInForce::Gtc,
+                        term_price_scale: 2,
+                        term_qty_scale: 0,
+                        qty: NonZeroQty::try_new(5, 0).unwrap(),
+                        limit_px: None,
+                        stop_px: Some(Price::try_new(9_990, 2).unwrap()),
+                        expire_at: None,
+                        exec_inst: ExecInstFlags::NONE,
+                        display_qty: None,
+                        min_qty: None,
+                        price_spec: PriceSpec::None,
+                        user_data: UserData(0),
+                    };
+                    let _ = v.register_bracket(
+                        k,
+                        tp,
+                        sl,
+                        TriggerPolicy::OnFirstFill,
+                        OcoCancelPolicy::OnFirstFill,
+                    );
+                }
+            }
+            _ => {
+                let _ = v.evaluate_stops(px, ts);
+                let _ = v.expire_due(ts);
+            }
+        }
+
+        // Verify book quantity == registry leaves_qty for EVERY tracked non-stop order!
+        for &(key, ob_id) in &tracked {
+            let Ok(view) = v.view(key) else {
+                continue;
+            };
+            if matches!(view.ord_type, OrdType::Stop | OrdType::StopLimit) && !view.is_triggered {
+                continue;
+            }
+            let book_qty = v.book().get_order(ob_id).map_or(0, |o| {
+                o.visible_quantity().as_u64() + o.hidden_quantity().as_u64()
+            });
+            assert_eq!(
+                book_qty as i64,
+                view.leaves_qty.mantissa(),
+                "step {step}: book/registry divergence for {key:?} (status={:?})",
+                view.ord_status
+            );
+        }
+    }
+}
+
+#[test]
+fn issue_74_failed_bracket_child_skips_sibling_and_leaves_no_orphan() {
+    let mut v = OrderBookVenue::try_new("AAPL", 2, 0, RegistryConfig::for_orders(64, [0x74; 16]))
+        .expect("venue");
+    // Occupy "TP" ClOrdId so bracket TP submission collides and fails.
+    v.submit_limit("TP", Side::Sell, 1, 500, TimeInForce::Gtc, Timestamp(1))
+        .expect("collide");
+    let e = v
+        .submit_limit("E", Side::Buy, 100, 100, TimeInForce::Gtc, Timestamp(1))
+        .expect("entry");
+    let tp = child_limit("TP", "AAPL", Side::Sell, 100, 110);
+    let sl = ChildOrderSpec {
+        cl_ord_id: ClOrdId::try_new(b"SL").unwrap(),
+        instrument_id: InstrumentId::try_new(b"AAPL").unwrap(),
+        side: Side::Sell,
+        ord_type: OrdType::Stop,
+        tif: TimeInForce::Gtc,
+        term_price_scale: 2,
+        term_qty_scale: 0,
+        qty: NonZeroQty::try_new(100, 0).unwrap(),
+        limit_px: None,
+        stop_px: Some(Price::try_new(90, 2).unwrap()),
+        expire_at: None,
+        exec_inst: ExecInstFlags::NONE,
+        display_qty: None,
+        min_qty: None,
+        price_spec: PriceSpec::None,
+        user_data: UserData(0),
+    };
+    let g = v
+        .register_bracket(
+            e.order_key,
+            tp,
+            sl,
+            TriggerPolicy::OnFirstFill,
+            OcoCancelPolicy::OnFirstFill,
+        )
+        .expect("bracket");
+
+    // Partial entry fill triggers bracket; TP fails, SL MUST NOT be submitted!
+    let s = v
+        .submit_market("S1", Side::Sell, 5, Timestamp(2))
+        .expect("partial fill");
+    assert_eq!(s.trade_count, 1);
+    assert_eq!(v.pending_stop_count(), 0);
+    assert_eq!(
+        v.contingent().get_group(g).expect("g").status,
+        GroupStatus::UnprotectedPosition
+    );
+    assert!(s.contingent_events.iter().any(|ev| matches!(
+        ev,
+        ContingentEvent::UnprotectedPosition {
+            group_id,
+            executed_qty,
+            ..
+        } if *group_id == g && executed_qty.mantissa() == 5
+    )));
+    v.purge_terminal_contingent_group(g)
+        .expect("terminal group is purgeable");
+
+    // Evaluating stops at 90 does nothing because no orphan SL was submitted.
+    v.submit_limit("BID", Side::Buy, 50, 89, TimeInForce::Gtc, Timestamp(3))
+        .expect("bid");
+    let (c_ev, _) = v.evaluate_stops(90, Timestamp(4)).expect("eval stops");
+    assert!(c_ev.is_empty());
+    assert_eq!(v.book().best_bid(), Some(89));
+}
+
+#[test]
+fn issue_76_exhausted_maker_unfreezes_level_iceberg_replenishes_display_qty_and_deferred_stop_reports()
+ {
+    // 1. Exhausted maker (16 partial fills) is unsolicited-canceled and does NOT freeze the level.
+    let mut v1 = OrderBookVenue::try_new("X", 0, 0, RegistryConfig::for_orders(64, [9; 16]))
+        .expect("venue 1");
+    let a = v1
+        .submit_limit("A", Side::Sell, 1000, 100, TimeInForce::Gtc, Timestamp(1))
+        .expect("A");
+    let b = v1
+        .submit_limit("B", Side::Sell, 100, 100, TimeInForce::Gtc, Timestamp(2))
+        .expect("B");
+    for i in 0..19u64 {
+        let r = v1
+            .submit_limit(
+                &format!("T{i}"),
+                Side::Buy,
+                1,
+                100,
+                TimeInForce::Ioc,
+                Timestamp(3 + i),
+            )
+            .expect("takers must never be blocked by exhausted maker");
+        assert_eq!(r.trade_count, 1);
+        v1.purge_terminal_order(r.order_key, true, Timestamp(3 + i))
+            .expect("purge taker");
+    }
+    let mk = v1
+        .submit_market("MK", Side::Buy, 1, Timestamp(50))
+        .expect("market buy succeeds");
+    assert_eq!(mk.trade_count, 1);
+    assert_eq!(
+        v1.view(a.order_key).expect("A").ord_status,
+        OrdStatus::Canceled
+    );
+    assert_eq!(v1.view(a.order_key).expect("A").cum_executed.mantissa(), 16);
+    assert_eq!(v1.view(b.order_key).expect("B").cum_executed.mantissa(), 4);
+
+    // 2. Iceberg replenishes to its display_qty (not 1 lot after a partial hit).
+    let mut v2 = OrderBookVenue::try_new("X", 0, 0, RegistryConfig::for_orders(64, [10; 16]))
+        .expect("venue 2");
+    let ice = v2
+        .submit_iceberg(
+            "ICE",
+            Side::Sell,
+            10,
+            1000,
+            100,
+            TimeInForce::Gtc,
+            Timestamp(1),
+        )
+        .expect("iceberg");
+    let m1 = v2
+        .submit_market("M1", Side::Buy, 9, Timestamp(2))
+        .expect("M1");
+    assert_eq!(m1.trade_count, 1);
+    // M2 buys 12: consumes remaining 1 visible, replenishes 10 (display_qty), consumes 10,
+    // replenishes 10, consumes 1 -> 3 trades (NOT 12 one-lot trades)!
+    let m2 = v2
+        .submit_market("M2", Side::Buy, 12, Timestamp(3))
+        .expect("M2");
+    assert_eq!(m2.trade_count, 3);
+    // M3 buys 40: consumes 9 + 10 + 10 + 10 + 1 -> 5 trades and succeeds cleanly!
+    let m3 = v2
+        .submit_market("M3", Side::Buy, 40, Timestamp(4))
+        .expect("M3");
+    assert_eq!(m3.trade_count, 5);
+    assert_eq!(
+        v2.view(ice.order_key).expect("ice").cum_executed.mantissa(),
+        61
+    );
+
+    // 3. Crossed stop deferred by capacity preflight emits StopTriggerDeferred.
+    let mut v3 = OrderBookVenue::try_new("X", 0, 0, RegistryConfig::for_orders(64, [11; 16]))
+        .expect("venue 3");
+    let e = v3
+        .submit_limit("E", Side::Buy, 40, 100, TimeInForce::Gtc, Timestamp(1))
+        .expect("entry");
+    let tp = ChildOrderSpec {
+        cl_ord_id: ClOrdId::try_new(b"TP").unwrap(),
+        instrument_id: InstrumentId::try_new(b"X").unwrap(),
+        side: Side::Sell,
+        ord_type: OrdType::Limit,
+        tif: TimeInForce::Gtc,
+        term_price_scale: 0,
+        term_qty_scale: 0,
+        qty: NonZeroQty::try_new(40, 0).unwrap(),
+        limit_px: Some(Price::try_new(110, 0).unwrap()),
+        stop_px: None,
+        expire_at: None,
+        exec_inst: ExecInstFlags::NONE,
+        display_qty: None,
+        min_qty: None,
+        price_spec: PriceSpec::None,
+        user_data: UserData(0),
+    };
+    let sl = ChildOrderSpec {
+        cl_ord_id: ClOrdId::try_new(b"SL").unwrap(),
+        instrument_id: InstrumentId::try_new(b"X").unwrap(),
+        side: Side::Sell,
+        ord_type: OrdType::Stop,
+        tif: TimeInForce::Gtc,
+        term_price_scale: 0,
+        term_qty_scale: 0,
+        qty: NonZeroQty::try_new(40, 0).unwrap(),
+        limit_px: None,
+        stop_px: Some(Price::try_new(90, 0).unwrap()),
+        expire_at: None,
+        exec_inst: ExecInstFlags::NONE,
+        display_qty: None,
+        min_qty: None,
+        price_spec: PriceSpec::None,
+        user_data: UserData(0),
+    };
+    let g = v3
+        .register_bracket(
+            e.order_key,
+            tp,
+            sl,
+            TriggerPolicy::OnFullFill,
+            OcoCancelPolicy::OnFirstFill,
+        )
+        .expect("bracket");
+    v3.submit_limit("F", Side::Sell, 40, 100, TimeInForce::Gtc, Timestamp(2))
+        .expect("fill");
+    for i in 0..20 {
+        v3.submit_limit(
+            &format!("BID{i}"),
+            Side::Buy,
+            1,
+            89,
+            TimeInForce::Gtc,
+            Timestamp(3),
+        )
+        .expect("bid");
+    }
+    v3.submit_limit("UB", Side::Buy, 1, 90, TimeInForce::Gtc, Timestamp(4))
+        .expect("ub");
+    let t = v3
+        .submit_limit("US", Side::Sell, 1, 90, TimeInForce::Gtc, Timestamp(5))
+        .expect("us");
+    assert!(t.contingent_events.iter().any(|ev| matches!(
+        ev,
+        ContingentEvent::StopTriggerDeferred { group_id, .. } if *group_id == g
+    )));
+    assert_eq!(v3.pending_stop_count(), 1);
+
+    let (ev, _) = v3.evaluate_stops(85, Timestamp(6)).expect("eval stops");
+    assert!(ev.iter().any(|e| matches!(
+        e,
+        ContingentEvent::StopTriggerDeferred { group_id, .. } if *group_id == g
+    )));
+    assert_eq!(v3.pending_stop_count(), 1);
+}
+
+#[test]
+fn issue_77_register_contingent_evaluates_already_executed_orders() {
+    // 1. Marketable entry fills on submit_limit, then register_bracket immediately submits exits.
+    let mut v = OrderBookVenue::try_new("AAPL", 2, 0, RegistryConfig::for_orders(64, [0x77; 16]))
+        .expect("venue");
+    v.submit_limit("ASK", Side::Sell, 10, 100, TimeInForce::Gtc, Timestamp(1))
+        .expect("ask");
+    let e = v
+        .submit_limit("E", Side::Buy, 10, 100, TimeInForce::Gtc, Timestamp(2))
+        .expect("entry fills");
+    assert_eq!(
+        v.view(e.order_key).expect("e").ord_status,
+        OrdStatus::Filled
+    );
+
+    let tp = child_limit("TP", "AAPL", Side::Sell, 10, 110);
+    let sl = ChildOrderSpec {
+        cl_ord_id: ClOrdId::try_new(b"SL").unwrap(),
+        instrument_id: InstrumentId::try_new(b"AAPL").unwrap(),
+        side: Side::Sell,
+        ord_type: OrdType::Stop,
+        tif: TimeInForce::Gtc,
+        term_price_scale: 2,
+        term_qty_scale: 0,
+        qty: NonZeroQty::try_new(10, 0).unwrap(),
+        limit_px: None,
+        stop_px: Some(Price::try_new(90, 2).unwrap()),
+        expire_at: None,
+        exec_inst: ExecInstFlags::NONE,
+        display_qty: None,
+        min_qty: None,
+        price_spec: PriceSpec::None,
+        user_data: UserData(0),
+    };
+    let g = v
+        .register_bracket(
+            e.order_key,
+            tp,
+            sl,
+            TriggerPolicy::OnFullFill,
+            OcoCancelPolicy::OnFirstFill,
+        )
+        .expect("register bracket");
+    assert_eq!(
+        v.contingent().get_group(g).expect("g").status,
+        GroupStatus::Active
+    );
+    assert_eq!(v.pending_stop_count(), 1);
+    let (reg_c_ev, _) = v.drain_pending_events();
+    assert!(reg_c_ev.iter().any(|ev| matches!(
+        ev,
+        ContingentEvent::GroupTriggered { group_id, .. } if *group_id == g
+    )));
+
+    // Resting bid at 80 lets SL execute when evaluate_stops(80) runs.
+    v.submit_limit("BID", Side::Buy, 10, 80, TimeInForce::Gtc, Timestamp(3))
+        .expect("bid");
+    let (ev, _) = v.evaluate_stops(80, Timestamp(4)).expect("eval stops");
+    assert!(ev.contains(&ContingentEvent::GroupCompleted { group_id: g }));
+    assert_eq!(
+        v.contingent().get_group(g).expect("g").status,
+        GroupStatus::Completed
+    );
+    v.purge_terminal_contingent_group(g).expect("purge group");
+    v.purge_terminal_order(e.order_key, true, Timestamp(5))
+        .expect("purge entry");
+
+    // 2. register_oco when one leg already has fills immediately cancels sibling.
+    let a = v
+        .submit_limit(
+            "OCO-A",
+            Side::Sell,
+            10,
+            200,
+            TimeInForce::Gtc,
+            Timestamp(10),
+        )
+        .expect("a");
+    let b = v
+        .submit_limit(
+            "OCO-B",
+            Side::Sell,
+            10,
+            210,
+            TimeInForce::Gtc,
+            Timestamp(10),
+        )
+        .expect("b");
+    v.submit_limit("HIT-A", Side::Buy, 5, 200, TimeInForce::Ioc, Timestamp(11))
+        .expect("hit a");
+    let _g_oco = v
+        .register_oco(a.order_key, b.order_key, OcoCancelPolicy::OnFirstFill)
+        .expect("register oco");
+    assert_eq!(
+        v.view(b.order_key).expect("b").ord_status,
+        OrdStatus::Canceled
+    );
+}
+
+#[test]
+fn issue_88_registry_order_rejects_and_zero_price_return_order_rejected() {
+    let mut v = OrderBookVenue::try_new("AAPL", 2, 0, RegistryConfig::for_orders(64, [0x88; 16]))
+        .expect("venue");
+
+    let _first = v
+        .submit_limit("DUP", Side::Sell, 10, 100, TimeInForce::Gtc, Timestamp(1))
+        .expect("first");
+    // Duplicate ClOrdId -> OrderRejected(DuplicateOrder)
+    let err_dup = v
+        .submit_limit("DUP", Side::Sell, 10, 100, TimeInForce::Gtc, Timestamp(2))
+        .expect_err("duplicate id");
+    assert!(matches!(
+        err_dup,
+        BridgeError::OrderRejected(OrdRejReason::DuplicateOrder)
+    ));
+
+    // Limit qty 0 -> OrderRejected(InvalidOrderParams)
+    let err_l0 = v
+        .submit_limit("L0", Side::Sell, 0, 100, TimeInForce::Gtc, Timestamp(3))
+        .expect_err("limit qty 0");
+    assert!(matches!(
+        err_l0,
+        BridgeError::OrderRejected(OrdRejReason::InvalidOrderParams)
+    ));
+
+    // Market qty 0 -> OrderRejected(InvalidOrderParams)
+    let err_m0 = v
+        .submit_market("M0", Side::Buy, 0, Timestamp(4))
+        .expect_err("market qty 0");
+    assert!(matches!(
+        err_m0,
+        BridgeError::OrderRejected(OrdRejReason::InvalidOrderParams)
+    ));
+
+    // Limit price 0 -> OrderRejected(InvalidOrderParams)
+    let err_p0 = v
+        .submit_limit("P0", Side::Sell, 10, 0, TimeInForce::Gtc, Timestamp(5))
+        .expect_err("price 0");
+    assert!(matches!(
+        err_p0,
+        BridgeError::OrderRejected(OrdRejReason::InvalidOrderParams)
+    ));
+}
+
+#[test]
+fn issue_89_crossing_preflight_bounded_iceberg_and_stop_index_performance() {
+    // 1. Unbounded iceberg preflight loop now terminates immediately after exceeding
+    //    max_execs_per_order (16) even with 300,000,000 hidden lots!
+    let mut v = OrderBookVenue::try_new("AAPL", 0, 0, RegistryConfig::for_orders(64, [0x89; 16]))
+        .expect("venue");
+    v.submit_iceberg(
+        "ICE-HUGE",
+        Side::Sell,
+        1,
+        300_000_000,
+        100,
+        TimeInForce::Gtc,
+        Timestamp(1),
+    )
+    .expect("iceberg");
+    let start = std::time::Instant::now();
+    let err = v
+        .submit_market("M", Side::Buy, 300_000_000, Timestamp(2))
+        .expect_err("must reject taker_execution_ledger");
+    let elapsed = start.elapsed();
+    assert!(matches!(
+        err,
+        BridgeError::Ordstate(OrdstateError::Storage(
+            StorageError::LedgerCapacityExceeded {
+                resource: "taker_execution_ledger"
+            }
+        ))
+    ));
+    assert!(
+        elapsed.as_millis() < 200,
+        "iceberg preflight must short-circuit in microseconds, took {elapsed:?}"
+    );
 }

@@ -1497,3 +1497,143 @@ fn multileg_rejects_above_max_legs_and_maps_last_leg_without_wrapping() {
     assert_eq!(ml.legs[0].cum_qty_raw, 0);
     assert_eq!(ml.legs[MAX_MULTILEG_LEGS - 1].cum_qty_raw, 1);
 }
+
+#[test]
+fn issue_87_explicit_cancel_rejected_emits_cancel_failed_and_legged_out_terminal_agreement() {
+    let mut reg = ClientRegistry::try_new(RegistryConfig::for_orders(16, [0x87; 16])).expect("reg");
+    let mut tracker = MultiLegTracker::new();
+
+    // 1. Explicit on_cancel_rejected_with_event and on_cancel_rejected emit CancelFailed on exhaustion.
+    let ka = submit_and_ack(&mut reg, "M87-A", "LEG-A", Side::Buy, 10, 500, "VA", 1);
+    let kb = submit_and_ack(&mut reg, "M87-B", "LEG-B", Side::Sell, 10, 400, "VB", 2);
+    let ml1 = tracker
+        .register_multileg(&[
+            MultiLegLegSpec {
+                order_key: ka,
+                instrument_id: inst("LEG-A"),
+                side: Side::Buy,
+                ratio: 1,
+                target_qty: nz_qty(10),
+            },
+            MultiLegLegSpec {
+                order_key: kb,
+                instrument_id: inst("LEG-B"),
+                side: Side::Sell,
+                ratio: 1,
+                target_qty: nz_qty(10),
+            },
+        ])
+        .expect("register ml1");
+
+    let initial = tracker
+        .cancel_remaining_legs(ml1, Timestamp(10))
+        .expect("initial cancel");
+    assert_eq!(initial.len(), 2);
+
+    // Exhaust retries on leg A via on_cancel_rejected_with_event (default max_cancel_retries = 3).
+    for round in 1..=3 {
+        let (allowed, ev) = tracker.on_cancel_rejected_with_event(ka);
+        assert!(allowed, "round {round} should allow retry");
+        assert!(ev.is_none());
+        let acts = tracker
+            .cancel_remaining_legs(ml1, Timestamp(10 + round))
+            .expect("retry cancel");
+        assert_eq!(acts.len(), 1);
+    }
+    let (allowed4, ev4) = tracker.on_cancel_rejected_with_event(ka);
+    assert!(!allowed4);
+    assert_eq!(
+        ev4,
+        Some(MultiLegEvent::CancelFailed {
+            multi_leg_id: ml1,
+            leg_id: LegId(0),
+            order_key: ka,
+            attempts: 4,
+        })
+    );
+    // Subsequent call does not re-emit CancelFailed.
+    assert_eq!(tracker.on_cancel_rejected_with_event(ka), (false, None));
+
+    // Exhaust retries on leg B via bool-returning on_cancel_rejected -> buffered in drain_pending_events.
+    for round in 1..=3 {
+        assert!(tracker.on_cancel_rejected(kb));
+        let acts = tracker
+            .cancel_remaining_legs(ml1, Timestamp(20 + round))
+            .expect("retry cancel b");
+        assert_eq!(acts.len(), 1);
+    }
+    assert!(!tracker.on_cancel_rejected(kb));
+    assert_eq!(
+        tracker.drain_pending_events(),
+        vec![MultiLegEvent::CancelFailed {
+            multi_leg_id: ml1,
+            leg_id: LegId(1),
+            order_key: kb,
+            attempts: 4,
+        }]
+    );
+
+    // 2. LeggedOut is_terminal agrees with purge_terminal when a leg is still open.
+    let k0 = submit_and_ack(&mut reg, "M87-0", "L0", Side::Buy, 10, 500, "V0", 30);
+    let k1 = submit_and_ack(&mut reg, "M87-1", "L1", Side::Sell, 10, 400, "V1", 31);
+    let k2 = submit_and_ack(&mut reg, "M87-2", "L2", Side::Sell, 10, 100, "V2", 32);
+    let ml2 = tracker
+        .register_multileg(&[
+            MultiLegLegSpec {
+                order_key: k0,
+                instrument_id: inst("L0"),
+                side: Side::Buy,
+                ratio: 1,
+                target_qty: nz_qty(10),
+            },
+            MultiLegLegSpec {
+                order_key: k1,
+                instrument_id: inst("L1"),
+                side: Side::Sell,
+                ratio: 1,
+                target_qty: nz_qty(10),
+            },
+            MultiLegLegSpec {
+                order_key: k2,
+                instrument_id: inst("L2"),
+                side: Side::Sell,
+                ratio: 1,
+                target_qty: nz_qty(10),
+            },
+        ])
+        .expect("register ml2");
+
+    fill(&mut reg, k0, "EX87-0", 10, 500, 33);
+    let _ = tracker
+        .on_order_update(k0, &reg.get_order(k0).expect("v0"))
+        .expect("u0");
+    cancel_order(&mut reg, k1, cl("CXL87-1"), 34);
+    let ev_lo = tracker
+        .on_order_update(k1, &reg.get_order(k1).expect("v1"))
+        .expect("u1");
+    assert_eq!(
+        ev_lo,
+        vec![MultiLegEvent::LeggedOut {
+            multi_leg_id: ml2,
+            filled_legs: 1,
+            short_legs: 1,
+        }]
+    );
+
+    let snap = tracker.get(ml2).expect("ml2");
+    assert_eq!(snap.status, MultiLegStatus::LeggedOut);
+    assert!(!snap.status.is_terminal());
+    assert!(!snap.is_terminal());
+    assert_eq!(
+        tracker.purge_terminal(ml2),
+        Err(MultiLegError::NotTerminal(ml2))
+    );
+
+    // Once leg 2 closes, order.is_terminal() is true and purge_terminal succeeds!
+    cancel_order(&mut reg, k2, cl("CXL87-2"), 36);
+    let _ = tracker
+        .on_order_update(k2, &reg.get_order(k2).expect("v2"))
+        .expect("u2");
+    assert!(tracker.get(ml2).expect("ml2").is_terminal());
+    tracker.purge_terminal(ml2).expect("purge terminal");
+}
