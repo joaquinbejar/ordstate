@@ -23,23 +23,28 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
-use orderbook_rs::{Id as ObId, OrderBook, OrderBookError, Side as ObSide, TimeInForce as ObTif};
+use orderbook_rs::{
+    Clock, Id as ObId, OrderBook, OrderBookError, Side as ObSide, TimeInForce as ObTif,
+};
 use ordstate_contingent::{
     ChildOrderSpec, ContingentAction, ContingentError, ContingentEvent, ContingentOrchestrator,
-    GroupId, MultiLegError, MultiLegEvent, MultiLegId, MultiLegLegSpec, MultiLegTracker,
+    GroupId, LegRole, MultiLegError, MultiLegEvent, MultiLegId, MultiLegLegSpec, MultiLegTracker,
     OcoCancelPolicy, TriggerPolicy,
 };
 use ordstate_core::prelude::{
-    ClOrdId, CxlRejReason, ExecId, ExecInstFlags, IdError, InstrumentId, MAX_OUTPUTS_PER_CALL,
-    MathError, NonZeroQty, OrdRejReason, OrdStatus, OrdType, OrderKey, OrderView, OrdstateError,
-    Price, PriceSpec, Qty, RegistryConfig, Side, StorageError, TimeInForce, Timestamp, UserData,
-    VenueInput, VenueOrderId, VenueOutput, VenueRegistry,
+    ClOrdId, CxlRejReason, ExecId, ExecInstFlags, FieldUpdate, IdError, InstrumentId,
+    MAX_OUTPUTS_PER_CALL, MathError, NonZeroQty, OrdRejReason, OrdStatus, OrdType, OrderKey,
+    OrderView, OrdstateError, Price, PriceSpec, Qty, RegistryConfig, Side, StorageError,
+    TimeInForce, Timestamp, UserData, VenueInput, VenueOrderId, VenueOutput, VenueRegistry,
 };
 use pricelevel::{
-    Hash32 as ObHash32, MatchResult as ObMatchResult, OrderType as ObOrderType, Price as ObPrice,
-    Quantity as ObQty, TimestampMs as ObTimestampMs,
+    Hash32 as ObHash32, MatchResult as ObMatchResult, OrderType as ObOrderType,
+    OrderUpdate as ObOrderUpdate, Price as ObPrice, Quantity as ObQty,
+    TimestampMs as ObTimestampMs,
 };
 use thiserror::Error;
 
@@ -110,6 +115,26 @@ pub struct SubmitOutcome {
     pub multileg_events: Vec<MultiLegEvent>,
 }
 
+/// Deterministic millisecond clock driven by caller-supplied [`Timestamp`] values.
+#[derive(Debug)]
+struct BridgeClock(AtomicU64);
+
+impl BridgeClock {
+    fn new() -> Self {
+        Self(AtomicU64::new(0))
+    }
+
+    fn set_ts(&self, ts: Timestamp) {
+        self.0.store(ts.0 / 1_000_000, Ordering::Relaxed);
+    }
+}
+
+impl Clock for BridgeClock {
+    fn now_millis(&self) -> ObTimestampMs {
+        ObTimestampMs::new(self.0.load(Ordering::Relaxed))
+    }
+}
+
 /// Authoritative single-symbol matching venue combining `ordstate-core`, `ordstate-contingent`,
 /// and `orderbook-rs`.
 pub struct OrderBookVenue {
@@ -117,16 +142,23 @@ pub struct OrderBookVenue {
     instrument_id: InstrumentId,
     price_scale: u8,
     qty_scale: u8,
+    clock: Arc<BridgeClock>,
     book: OrderBook<()>,
     registry: VenueRegistry,
+    max_ledger_entries: u32,
+    ledger_used_by_order: HashMap<OrderKey, u32>,
+    total_ledger_used: u32,
     contingent: ContingentOrchestrator,
     multileg: MultiLegTracker,
     key_to_book: BTreeMap<OrderKey, ObId>,
     book_to_key: HashMap<ObId, OrderKey>,
     key_to_cl: BTreeMap<OrderKey, ClOrdId>,
     stop_orders: BTreeMap<OrderKey, RestingStopOrder>,
+    expiring_orders: BTreeSet<(Timestamp, OrderKey)>,
+    order_expiry: HashMap<OrderKey, Timestamp>,
     next_book_seq: u64,
     next_exec_seq: u64,
+    next_internal_cl_seq: u64,
 }
 
 impl OrderBookVenue {
@@ -141,23 +173,74 @@ impl OrderBookVenue {
         qty_scale: u8,
         config: RegistryConfig,
     ) -> Result<Self, BridgeError> {
+        Self::try_new_inner(
+            symbol,
+            price_scale,
+            qty_scale,
+            config,
+            ContingentOrchestrator::new(),
+            MultiLegTracker::new(),
+        )
+    }
+
+    /// Creates a new [`OrderBookVenue`] with a custom identifier prefix for internal
+    /// contingent and multi-leg request IDs.
+    ///
+    /// # Errors
+    /// Returns [`BridgeError::Id`] or [`BridgeError::Ordstate`] if `symbol` or `config` is invalid.
+    pub fn try_new_with_id_prefix(
+        symbol: &str,
+        price_scale: u8,
+        qty_scale: u8,
+        config: RegistryConfig,
+        id_prefix: impl Into<String>,
+    ) -> Result<Self, BridgeError> {
+        let prefix = id_prefix.into();
+        Self::try_new_inner(
+            symbol,
+            price_scale,
+            qty_scale,
+            config,
+            ContingentOrchestrator::with_id_prefix(prefix.clone()),
+            MultiLegTracker::with_id_prefix(prefix),
+        )
+    }
+
+    fn try_new_inner(
+        symbol: &str,
+        price_scale: u8,
+        qty_scale: u8,
+        config: RegistryConfig,
+        contingent: ContingentOrchestrator,
+        multileg: MultiLegTracker,
+    ) -> Result<Self, BridgeError> {
         let instrument_id = InstrumentId::try_new(symbol.as_bytes())?;
+        let max_ledger_entries = config.max_ledger_entries;
         let registry = VenueRegistry::try_new(config)?;
+        let clock = Arc::new(BridgeClock::new());
+        let book = OrderBook::with_clock(symbol, clock.clone());
         Ok(Self {
             symbol: symbol.to_string(),
             instrument_id,
             price_scale,
             qty_scale,
-            book: OrderBook::new(symbol),
+            clock,
+            book,
             registry,
-            contingent: ContingentOrchestrator::new(),
-            multileg: MultiLegTracker::new(),
+            max_ledger_entries,
+            ledger_used_by_order: HashMap::new(),
+            total_ledger_used: 0,
+            contingent,
+            multileg,
             key_to_book: BTreeMap::new(),
             book_to_key: HashMap::new(),
             key_to_cl: BTreeMap::new(),
             stop_orders: BTreeMap::new(),
+            expiring_orders: BTreeSet::new(),
+            order_expiry: HashMap::new(),
             next_book_seq: 0,
             next_exec_seq: 0,
+            next_internal_cl_seq: 0,
         })
     }
 
@@ -255,8 +338,21 @@ impl OrderBookVenue {
         expire_at: Option<Timestamp>,
         ts: Timestamp,
     ) -> Result<SubmitOutcome, BridgeError> {
+        let (exp_c_ev, exp_m_ev) = self.expire_due(ts)?;
         let cl = ClOrdId::try_new(cl_ord_id.as_bytes())?;
-        self.submit_limit_inner(cl, side, qty, price, tif, expire_at, None, UserData(0), ts)
+        let mut outcome =
+            self.submit_limit_inner(cl, side, qty, price, tif, expire_at, None, UserData(0), ts)?;
+        if !exp_c_ev.is_empty() {
+            let mut merged = exp_c_ev;
+            merged.extend(outcome.contingent_events);
+            outcome.contingent_events = merged;
+        }
+        if !exp_m_ev.is_empty() {
+            let mut merged = exp_m_ev;
+            merged.extend(outcome.multileg_events);
+            outcome.multileg_events = merged;
+        }
+        Ok(outcome)
     }
 
     /// Submits an iceberg limit order (`visible_qty` displayed + `hidden_qty` reserve) through
@@ -283,8 +379,9 @@ impl OrderBookVenue {
         let total_qty = visible_qty
             .checked_add(hidden_qty)
             .ok_or(BridgeError::Conversion("iceberg total qty overflow"))?;
+        let (exp_c_ev, exp_m_ev) = self.expire_due(ts)?;
         let cl = ClOrdId::try_new(cl_ord_id.as_bytes())?;
-        self.submit_limit_inner(
+        let mut outcome = self.submit_limit_inner(
             cl,
             side,
             total_qty,
@@ -294,7 +391,18 @@ impl OrderBookVenue {
             Some(visible_qty),
             UserData(0),
             ts,
-        )
+        )?;
+        if !exp_c_ev.is_empty() {
+            let mut merged = exp_c_ev;
+            merged.extend(outcome.contingent_events);
+            outcome.contingent_events = merged;
+        }
+        if !exp_m_ev.is_empty() {
+            let mut merged = exp_m_ev;
+            merged.extend(outcome.multileg_events);
+            outcome.multileg_events = merged;
+        }
+        Ok(outcome)
     }
 
     /// Submits a market order through `VenueRegistry` and `OrderBook`, preflighting execution
@@ -310,8 +418,85 @@ impl OrderBookVenue {
         qty: u64,
         ts: Timestamp,
     ) -> Result<SubmitOutcome, BridgeError> {
+        let (exp_c_ev, exp_m_ev) = self.expire_due(ts)?;
         let cl = ClOrdId::try_new(cl_ord_id.as_bytes())?;
-        self.submit_market_inner(cl, side, qty, UserData(0), ts)
+        let mut outcome = self.submit_market_inner(cl, side, qty, UserData(0), ts)?;
+        if !exp_c_ev.is_empty() {
+            let mut merged = exp_c_ev;
+            merged.extend(outcome.contingent_events);
+            outcome.contingent_events = merged;
+        }
+        if !exp_m_ev.is_empty() {
+            let mut merged = exp_m_ev;
+            merged.extend(outcome.multileg_events);
+            outcome.multileg_events = merged;
+        }
+        Ok(outcome)
+    }
+
+    /// Expires all resting book orders and untriggered stop orders whose `expire_at <= now`,
+    /// removing them from the book, applying `EngineExpire` in `VenueRegistry`, and cascading
+    /// any contingent or multi-leg updates.
+    ///
+    /// Expiry uses the caller-supplied `now` timestamp rather than the wall clock so backtests
+    /// and deterministic replays behave identically.
+    ///
+    /// # Errors
+    /// Returns [`BridgeError`] if expiry or cascade processing fails.
+    pub fn expire_due(
+        &mut self,
+        now: Timestamp,
+    ) -> Result<(Vec<ContingentEvent>, Vec<MultiLegEvent>), BridgeError> {
+        self.clock.set_ts(now);
+        if self
+            .expiring_orders
+            .first()
+            .is_none_or(|&(exp, _)| exp > now)
+        {
+            return Ok((Vec::new(), Vec::new()));
+        }
+
+        let mut due_keys = Vec::new();
+        while let Some(&(exp, key)) = self.expiring_orders.first() {
+            if exp > now {
+                break;
+            }
+            let _ = self.expiring_orders.pop_first();
+            self.order_expiry.remove(&key);
+            due_keys.push(key);
+        }
+
+        let mut buf = [None; MAX_OUTPUTS_PER_CALL];
+        let mut touched_keys = Vec::new();
+        for key in due_keys {
+            let Ok(view) = self.registry.get_order(key) else {
+                continue;
+            };
+            if is_terminal(view.ord_status) {
+                continue;
+            }
+            if self.stop_orders.remove(&key).is_none()
+                && let Some(&ob_id) = self.key_to_book.get(&key)
+            {
+                let _ = self.book.cancel_order(ob_id);
+            }
+            let exp_exec = self.next_exec_id()?;
+            let _ = self.registry.apply(
+                VenueInput::EngineExpire {
+                    key,
+                    exec_id: exp_exec,
+                    expected_deadline_rev: None,
+                    ts: now,
+                },
+                &mut buf,
+            )?;
+            touched_keys.push(key);
+        }
+
+        if touched_keys.is_empty() {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        self.cascade_updates(touched_keys, now)
     }
 
     fn submit_market_inner(
@@ -356,11 +541,12 @@ impl OrderBookVenue {
         let ob_id = self.alloc_book_id(key, cl);
 
         // Preflight ledger capacity for taker + all reachable resting makers BEFORE mutating book.
-        if let Err(err) = self.preflight_match_capacity(key, side, None, qty) {
+        if let Err(err) = self.preflight_match_capacity(key, side, None, qty, false) {
             self.reject_staged_order(key, OrdRejReason::Other, ts)?;
             return Err(err);
         }
 
+        self.clock.set_ts(ts);
         let match_result = match self.book.submit_market_order(ob_id, qty, to_ob_side(side)) {
             Ok(mr) => Some(mr),
             Err(OrderBookError::InsufficientLiquidity { .. }) => None,
@@ -432,8 +618,12 @@ impl OrderBookVenue {
         req_cl_ord_id: &str,
         ts: Timestamp,
     ) -> Result<(Vec<ContingentEvent>, Vec<MultiLegEvent>), BridgeError> {
+        let (mut c_ev, mut m_ev) = self.expire_due(ts)?;
         let req_cl = ClOrdId::try_new(req_cl_ord_id.as_bytes())?;
-        self.cancel_order_inner(key, req_cl, ts)
+        let (c2, m2) = self.cancel_order_inner(key, req_cl, ts)?;
+        c_ev.extend(c2);
+        m_ev.extend(m2);
+        Ok((c_ev, m_ev))
     }
 
     /// Purges a terminal order from `VenueRegistry` (using `ordstate-core`'s explicit
@@ -465,6 +655,9 @@ impl OrderBookVenue {
             &mut buf,
         )?;
 
+        if let Some(used) = self.ledger_used_by_order.remove(&key) {
+            self.total_ledger_used = self.total_ledger_used.saturating_sub(used);
+        }
         self.remove_book_mapping(key);
         Ok(())
     }
@@ -541,12 +734,16 @@ impl OrderBookVenue {
         reference_price: u128,
         ts: Timestamp,
     ) -> Result<(Vec<ContingentEvent>, Vec<MultiLegEvent>), BridgeError> {
+        let (mut c_ev, mut m_ev) = self.expire_due(ts)?;
         let mut touched_keys = Vec::new();
         self.trigger_stops_for_prices(&[reference_price], ts, &mut touched_keys)?;
         if touched_keys.is_empty() {
-            return Ok((Vec::new(), Vec::new()));
+            return Ok((c_ev, m_ev));
         }
-        self.cascade_updates(touched_keys, ts)
+        let (c2, m2) = self.cascade_updates(touched_keys, ts)?;
+        c_ev.extend(c2);
+        m_ev.extend(m2);
+        Ok((c_ev, m_ev))
     }
 
     /// Registers `N >= 2` active orders as a native multi-leg strategy with per-leg fill tracking.
@@ -592,10 +789,17 @@ impl OrderBookVenue {
         user_data: UserData,
         ts: Timestamp,
     ) -> Result<SubmitOutcome, BridgeError> {
-        if matches!(tif, TimeInForce::Day | TimeInForce::Gtd) && expire_at.is_none() {
-            return Err(BridgeError::Unsupported(
-                "DAY and GTD orders require explicit expire_at via submit_limit_with_expiry",
-            ));
+        if matches!(tif, TimeInForce::Day | TimeInForce::Gtd) {
+            let Some(exp) = expire_at else {
+                return Err(BridgeError::Unsupported(
+                    "DAY and GTD orders require explicit expire_at via submit_limit_with_expiry",
+                ));
+            };
+            if exp <= ts {
+                return Err(BridgeError::Unsupported(
+                    "DAY/GTD order expire_at is already in the past",
+                ));
+            }
         }
 
         let qty_i64 = i64::try_from(qty).map_err(|_| BridgeError::Conversion("qty exceeds i64"))?;
@@ -644,37 +848,63 @@ impl OrderBookVenue {
         let ob_id = self.alloc_book_id(key, cl_ord_id);
 
         // Preflight ledger capacity BEFORE matching on the book.
-        if let Err(err) = self.preflight_match_capacity(key, side, Some(price), qty) {
+        if let Err(err) =
+            self.preflight_match_capacity(key, side, Some(price), qty, tif == TimeInForce::Fok)
+        {
             self.reject_staged_order(key, OrdRejReason::Other, ts)?;
             return Err(err);
         }
 
-        // Submit to OrderBook BEFORE EngineAcceptNew so FOK / book rejections resolve cleanly
-        // to terminal Rejected without leaving a live New order or active book mapping.
-        let book_outcome = if let Some(visible) = display_qty {
-            let hidden = qty - visible;
-            let order = ObOrderType::IcebergOrder {
-                id: ob_id,
-                price: ObPrice::new(price),
-                visible_quantity: ObQty::new(visible),
-                hidden_quantity: ObQty::new(hidden),
-                side: to_ob_side(side),
-                user_id: ObHash32::zero(),
-                timestamp: ObTimestampMs::new(ts.0 / 1_000_000),
-                time_in_force: ob_tif,
-                extra_fields: (),
-            };
-            self.book.add_order_with_result(order)
-        } else {
-            self.book
-                .add_limit_order_with_result(ob_id, price, qty, to_ob_side(side), ob_tif, None)
-        };
+        self.clock.set_ts(ts);
 
-        let (_resting, maybe_trade) = match book_outcome {
-            Ok(res) => res,
-            Err(err) => {
-                self.reject_staged_order(key, OrdRejReason::Other, ts)?;
-                return Err(BridgeError::OrderBook(err));
+        // IOC limit orders match immediately without resting and must preserve partial fills
+        // rather than discarding them on `InsufficientLiquidity`.
+        let maybe_match: Option<ObMatchResult> = if tif == TimeInForce::Ioc {
+            match self
+                .book
+                .match_limit_order(ob_id, qty, to_ob_side(side), price)
+            {
+                Ok(mr) => Some(mr),
+                Err(OrderBookError::InsufficientLiquidity { .. }) => None,
+                Err(err) => {
+                    self.reject_staged_order(key, OrdRejReason::Other, ts)?;
+                    return Err(BridgeError::OrderBook(err));
+                }
+            }
+        } else {
+            // Submit to OrderBook BEFORE EngineAcceptNew so FOK / book rejections resolve cleanly
+            // to terminal Rejected without leaving a live New order or active book mapping.
+            let book_outcome = if let Some(visible) = display_qty {
+                let hidden = qty - visible;
+                let order = ObOrderType::IcebergOrder {
+                    id: ob_id,
+                    price: ObPrice::new(price),
+                    visible_quantity: ObQty::new(visible),
+                    hidden_quantity: ObQty::new(hidden),
+                    side: to_ob_side(side),
+                    user_id: ObHash32::zero(),
+                    timestamp: ObTimestampMs::new(ts.0 / 1_000_000),
+                    time_in_force: ob_tif,
+                    extra_fields: (),
+                };
+                self.book.add_order_with_result(order)
+            } else {
+                self.book.add_limit_order_with_result(
+                    ob_id,
+                    price,
+                    qty,
+                    to_ob_side(side),
+                    ob_tif,
+                    None,
+                )
+            };
+
+            match book_outcome {
+                Ok((_resting, maybe_trade)) => maybe_trade.map(|tr| tr.match_result),
+                Err(err) => {
+                    self.reject_staged_order(key, OrdRejReason::Other, ts)?;
+                    return Err(BridgeError::OrderBook(err));
+                }
             }
         };
 
@@ -692,17 +922,17 @@ impl OrderBookVenue {
 
         let mut touched_keys = vec![key];
         let mut trade_prices = Vec::new();
-        let trade_count = if let Some(tr) = maybe_trade {
-            let count = tr.match_result.trades().as_vec().len();
-            trade_prices = self.apply_match_result(key, &tr.match_result, ts, &mut touched_keys)?;
+        let trade_count = if let Some(mr) = maybe_match {
+            let count = mr.trades().as_vec().len();
+            trade_prices = self.apply_match_result(key, &mr, ts, &mut touched_keys)?;
             count
         } else {
             0
         };
 
         // For IOC limit orders, cancel any unfilled remainder in VenueRegistry.
+        let view = self.registry.get_order(key)?;
         if tif == TimeInForce::Ioc {
-            let view = self.registry.get_order(key)?;
             if !is_terminal(view.ord_status) {
                 let cxl_exec = self.next_exec_id()?;
                 let _ = self.registry.apply(
@@ -715,6 +945,10 @@ impl OrderBookVenue {
                     &mut buf,
                 )?;
             }
+        } else if !is_terminal(view.ord_status)
+            && let Some(exp) = expire_at
+        {
+            self.track_expiry(key, exp);
         }
 
         // Trigger any already-resting stop orders crossed by these trades BEFORE cascading
@@ -896,6 +1130,18 @@ impl OrderBookVenue {
         spec: &ChildOrderSpec,
         ts: Timestamp,
     ) -> Result<SubmitOutcome, BridgeError> {
+        if matches!(spec.tif, TimeInForce::Day | TimeInForce::Gtd) {
+            let Some(exp) = spec.expire_at else {
+                return Err(BridgeError::Unsupported(
+                    "DAY and GTD stop orders require explicit expire_at",
+                ));
+            };
+            if exp <= ts {
+                return Err(BridgeError::Unsupported(
+                    "DAY/GTD stop order expire_at is already in the past",
+                ));
+            }
+        }
         let stop_px = spec
             .stop_px
             .ok_or(BridgeError::Unsupported("stop order missing stop_px"))?;
@@ -982,6 +1228,9 @@ impl OrderBookVenue {
                 expire_at: spec.expire_at,
             },
         );
+        if let Some(exp) = spec.expire_at {
+            self.track_expiry(key, exp);
+        }
 
         Ok(SubmitOutcome {
             order_key: key,
@@ -1015,6 +1264,29 @@ impl OrderBookVenue {
                 .collect();
 
             for key in to_trigger {
+                let Some(&stop) = self.stop_orders.get(&key) else {
+                    continue;
+                };
+                // Validate ledger capacity BEFORE removing the stop from `stop_orders` or
+                // transitioning its state. If capacity is currently insufficient, keep the stop
+                // pending rather than losing it or aborting the triggering trade's cascade.
+                let limit_px_opt = match stop.ord_type {
+                    OrdType::Stop => None,
+                    OrdType::StopLimit => stop.limit_px,
+                    _ => continue,
+                };
+                if self
+                    .preflight_match_capacity(
+                        stop.key,
+                        stop.side,
+                        limit_px_opt,
+                        stop.qty,
+                        stop.tif == TimeInForce::Fok,
+                    )
+                    .is_err()
+                {
+                    continue;
+                }
                 let Some(stop) = self.stop_orders.remove(&key) else {
                     continue;
                 };
@@ -1031,6 +1303,7 @@ impl OrderBookVenue {
         ts: Timestamp,
         touched_keys: &mut Vec<OrderKey>,
     ) -> Result<Vec<u128>, BridgeError> {
+        self.untrack_expiry(stop.key);
         let mut buf = [None; MAX_OUTPUTS_PER_CALL];
         let _ = self.registry.apply(
             VenueInput::EngineTriggerStop {
@@ -1043,19 +1316,14 @@ impl OrderBookVenue {
             &mut buf,
         )?;
         touched_keys.push(stop.key);
+        self.clock.set_ts(ts);
 
         match stop.ord_type {
             OrdType::Stop => {
-                self.preflight_match_capacity(stop.key, stop.side, None, stop.qty)?;
-                let match_result =
-                    match self
-                        .book
-                        .submit_market_order(stop.ob_id, stop.qty, to_ob_side(stop.side))
-                    {
-                        Ok(mr) => Some(mr),
-                        Err(OrderBookError::InsufficientLiquidity { .. }) => None,
-                        Err(err) => return Err(BridgeError::OrderBook(err)),
-                    };
+                let match_result = self
+                    .book
+                    .submit_market_order(stop.ob_id, stop.qty, to_ob_side(stop.side))
+                    .ok();
                 let trade_prices = if let Some(mr) = match_result {
                     self.apply_match_result(stop.key, &mr, ts, touched_keys)?
                 } else {
@@ -1077,13 +1345,31 @@ impl OrderBookVenue {
                 Ok(trade_prices)
             }
             OrdType::StopLimit => {
-                let price = stop.limit_px.ok_or(BridgeError::Unsupported(
-                    "StopLimit missing limit_px on trigger",
-                ))?;
-                let ob_tif = to_ob_tif(stop.tif, stop.expire_at)?;
-                self.preflight_match_capacity(stop.key, stop.side, Some(price), stop.qty)?;
+                let Some(price) = stop.limit_px else {
+                    self.close_unsolicited_if_open(stop.key, ts)?;
+                    return Ok(Vec::new());
+                };
+                let Ok(ob_tif) = to_ob_tif(stop.tif, stop.expire_at) else {
+                    self.close_unsolicited_if_open(stop.key, ts)?;
+                    return Ok(Vec::new());
+                };
+
+                if stop.tif == TimeInForce::Ioc {
+                    let match_result = self
+                        .book
+                        .match_limit_order(stop.ob_id, stop.qty, to_ob_side(stop.side), price)
+                        .ok();
+                    let trade_prices = if let Some(mr) = match_result {
+                        self.apply_match_result(stop.key, &mr, ts, touched_keys)?
+                    } else {
+                        Vec::new()
+                    };
+                    self.close_unsolicited_if_open(stop.key, ts)?;
+                    return Ok(trade_prices);
+                }
+
                 let book_outcome = if let Some(visible) = stop.display_qty {
-                    let hidden = stop.qty - visible;
+                    let hidden = stop.qty.saturating_sub(visible);
                     let order = ObOrderType::IcebergOrder {
                         id: stop.ob_id,
                         price: ObPrice::new(price),
@@ -1106,116 +1392,198 @@ impl OrderBookVenue {
                         None,
                     )
                 };
-                let (_resting, maybe_trade) = book_outcome?;
-                let trade_prices = if let Some(tr) = maybe_trade {
-                    self.apply_match_result(stop.key, &tr.match_result, ts, touched_keys)?
-                } else {
-                    Vec::new()
-                };
-                if stop.tif == TimeInForce::Ioc {
-                    let view = self.registry.get_order(stop.key)?;
-                    if !is_terminal(view.ord_status) {
-                        let cxl_exec = self.next_exec_id()?;
-                        let _ = self.registry.apply(
-                            VenueInput::EngineAcceptCancel {
-                                key: stop.key,
-                                exec_id: cxl_exec,
-                                req_cl_ord_id: None,
-                                ts,
-                            },
-                            &mut buf,
-                        )?;
+
+                match book_outcome {
+                    Ok((_resting, maybe_trade)) => {
+                        let trade_prices = if let Some(tr) = maybe_trade {
+                            self.apply_match_result(stop.key, &tr.match_result, ts, touched_keys)?
+                        } else {
+                            Vec::new()
+                        };
+                        let view = self.registry.get_order(stop.key)?;
+                        if !is_terminal(view.ord_status)
+                            && let Some(exp) = stop.expire_at
+                        {
+                            self.track_expiry(stop.key, exp);
+                        }
+                        Ok(trade_prices)
+                    }
+                    Err(_) => {
+                        // Unfillable FOK or book rejection on a triggered stop: close the stop
+                        // cleanly via unsolicited cancel so the orchestrator can react without
+                        // aborting the triggering trade's cascade.
+                        self.close_unsolicited_if_open(stop.key, ts)?;
+                        Ok(Vec::new())
                     }
                 }
-                Ok(trade_prices)
             }
-            _ => Err(BridgeError::Unsupported("unexpected stop order type")),
+            _ => {
+                self.close_unsolicited_if_open(stop.key, ts)?;
+                Ok(Vec::new())
+            }
         }
     }
 
-    /// Preflights execution ledger capacity for the taker and every resting maker on the opposite
-    /// side of `self.book` that could be filled by this order, preventing book/registry divergence.
+    fn close_unsolicited_if_open(
+        &mut self,
+        key: OrderKey,
+        ts: Timestamp,
+    ) -> Result<(), BridgeError> {
+        let view = self.registry.get_order(key)?;
+        if !is_terminal(view.ord_status) {
+            let mut buf = [None; MAX_OUTPUTS_PER_CALL];
+            let cxl_exec = self.next_exec_id()?;
+            let _ = self.registry.apply(
+                VenueInput::EngineAcceptCancel {
+                    key,
+                    exec_id: cxl_exec,
+                    req_cl_ord_id: None,
+                    ts,
+                },
+                &mut buf,
+            )?;
+        }
+        self.untrack_expiry(key);
+        Ok(())
+    }
+
+    /// Preflights execution ledger and seen-report capacity for the taker and every resting maker
+    /// that would actually trade in price-time priority, returning immediately in O(1) when the
+    /// incoming order does not cross the best opposite price.
     fn preflight_match_capacity(
         &self,
         taker_key: OrderKey,
         taker_side: Side,
         taker_limit_px: Option<u128>,
         taker_qty: u64,
+        is_fok: bool,
     ) -> Result<(), BridgeError> {
         let opp_side = match taker_side {
             Side::Buy => ObSide::Sell,
             Side::Sell => ObSide::Buy,
         };
 
-        // Collect all opposite-side resting orders whose price crosses the taker.
-        let mut crossable: Vec<(u128, u64, ObId)> = self
-            .book
-            .get_all_orders()
-            .into_iter()
-            .filter(|o| o.side() == opp_side)
-            .filter(|o| {
-                let px = o.price().as_u128();
-                match (taker_side, taker_limit_px) {
-                    (_, None) => true,
-                    (Side::Buy, Some(lim)) => px <= lim,
-                    (Side::Sell, Some(lim)) => px >= lim,
-                }
-            })
-            .map(|o| {
-                (
-                    o.price().as_u128(),
-                    o.visible_quantity()
-                        .as_u64()
-                        .saturating_add(o.hidden_quantity().as_u64()),
-                    o.id(),
-                )
-            })
-            .collect();
+        // O(1) fast path: return immediately if the book has no crossing liquidity.
+        let best_opp = match taker_side {
+            Side::Buy => self.book.best_ask(),
+            Side::Sell => self.book.best_bid(),
+        };
+        let Some(best_px) = best_opp else {
+            return Ok(());
+        };
+        if let Some(lim) = taker_limit_px {
+            let crosses = match taker_side {
+                Side::Buy => best_px <= lim,
+                Side::Sell => best_px >= lim,
+            };
+            if !crosses {
+                return Ok(());
+            }
+        }
 
-        if crossable.is_empty() {
+        // Walk crossing price levels in strict price-time order, simulating iceberg visible-slice
+        // replenishment and stopping as soon as `taker_qty` is covered.
+        let mut remaining = taker_qty;
+        let mut taker_fills: u32 = 0;
+        let mut total_tracked_maker_fills: u32 = 0;
+        let mut maker_fills: HashMap<OrderKey, u32> = HashMap::new();
+
+        for level_res in self.book.levels_with_cumulative_depth(opp_side) {
+            let level = level_res?;
+            if let Some(lim) = taker_limit_px {
+                let crosses = match taker_side {
+                    Side::Buy => level.price <= lim,
+                    Side::Sell => level.price >= lim,
+                };
+                if !crosses {
+                    break;
+                }
+            }
+
+            let orders = self.book.get_orders_at_price(level.price, opp_side);
+            let mut fifo: VecDeque<(ObId, u64, u64)> = orders
+                .into_iter()
+                .map(|o| {
+                    (
+                        o.id(),
+                        o.visible_quantity().as_u64(),
+                        o.hidden_quantity().as_u64(),
+                    )
+                })
+                .collect();
+
+            while remaining > 0 {
+                let Some((ob_id, vis, hid)) = fifo.pop_front() else {
+                    break;
+                };
+                if vis == 0 {
+                    if hid > 0 {
+                        fifo.push_back((ob_id, hid, 0));
+                    }
+                    continue;
+                }
+
+                let consumed = remaining.min(vis);
+                remaining -= consumed;
+                taker_fills = taker_fills.saturating_add(1);
+
+                if let Some(&maker_key) = self.book_to_key.get(&ob_id) {
+                    let count = maker_fills.entry(maker_key).or_insert(0);
+                    *count = count.saturating_add(1);
+                    total_tracked_maker_fills = total_tracked_maker_fills.saturating_add(1);
+                }
+
+                if consumed == vis && hid > 0 {
+                    let refresh = hid.min(vis);
+                    fifo.push_back((ob_id, refresh, hid - refresh));
+                }
+            }
+
+            if remaining == 0 {
+                break;
+            }
+        }
+
+        if taker_fills == 0 || (is_fok && remaining > 0) {
             return Ok(());
         }
 
-        // Sort by matching price priority (ascending for asks, descending for bids).
-        match taker_side {
-            Side::Buy => crossable.sort_by_key(|&(px, _, _)| px),
-            Side::Sell => crossable.sort_by_key(|a| std::cmp::Reverse(a.0)),
-        }
-
-        // Walk crossable levels until `taker_qty` is covered, checking every maker up through
-        // the boundary price level (conservative against intra-level FIFO tie-breaking).
-        let mut remaining = taker_qty;
-        let mut boundary_px: Option<u128> = None;
-        let mut needed_fills: u32 = 0;
-
-        for (px, maker_qty, ob_id) in crossable {
-            if remaining == 0 && boundary_px != Some(px) {
-                break;
-            }
-            if let Some(&maker_key) = self.book_to_key.get(&ob_id) {
-                let maker_view = self.registry.get_order(maker_key)?;
-                if maker_view.ledger_remaining_share < 1 {
-                    return Err(BridgeError::Ordstate(OrdstateError::Storage(
-                        StorageError::LedgerCapacityExceeded {
-                            resource: "maker_execution_ledger",
-                        },
-                    )));
-                }
-            }
-            needed_fills = needed_fills.saturating_add(1);
-            if remaining > 0 {
-                remaining = remaining.saturating_sub(maker_qty);
-                if remaining == 0 {
-                    boundary_px = Some(px);
-                }
-            }
-        }
-
         let taker_view = self.registry.get_order(taker_key)?;
-        if taker_view.ledger_remaining_share < needed_fills {
+        if taker_view.ledger_remaining_share < taker_fills {
             return Err(BridgeError::Ordstate(OrdstateError::Storage(
                 StorageError::LedgerCapacityExceeded {
                     resource: "taker_execution_ledger",
+                },
+            )));
+        }
+
+        for (maker_key, fills) in maker_fills {
+            let maker_view = self.registry.get_order(maker_key)?;
+            if maker_view.ledger_remaining_share < fills {
+                return Err(BridgeError::Ordstate(OrdstateError::Storage(
+                    StorageError::LedgerCapacityExceeded {
+                        resource: "maker_execution_ledger",
+                    },
+                )));
+            }
+        }
+
+        let total_ledger_needed = taker_fills.saturating_add(total_tracked_maker_fills);
+        let free_ledger_pool = self
+            .max_ledger_entries
+            .saturating_sub(self.total_ledger_used);
+        if free_ledger_pool < total_ledger_needed {
+            return Err(BridgeError::Ordstate(OrdstateError::Storage(
+                StorageError::LedgerCapacityExceeded {
+                    resource: "ledger_entries",
+                },
+            )));
+        }
+
+        if taker_view.seen_reports_remaining < total_ledger_needed {
+            return Err(BridgeError::Ordstate(OrdstateError::Storage(
+                StorageError::LedgerCapacityExceeded {
+                    resource: "seen_reports",
                 },
             )));
         }
@@ -1241,6 +1609,16 @@ impl OrderBookVenue {
             },
             &mut buf,
         )?;
+        // Immediately purge rejected submissions that never entered the book so callers
+        // receiving `Err(...)` do not leak order slab slots.
+        let _ = self.registry.apply(
+            VenueInput::VenuePurge {
+                key,
+                confirm_discard_history: true,
+                ts,
+            },
+            &mut buf,
+        )?;
         self.remove_book_mapping(key);
         Ok(())
     }
@@ -1251,9 +1629,11 @@ impl OrderBookVenue {
         req_cl_ord_id: ClOrdId,
         ts: Timestamp,
     ) -> Result<(Vec<ContingentEvent>, Vec<MultiLegEvent>), BridgeError> {
-        let orig_cl = *self
-            .key_to_cl
-            .get(&key)
+        let orig_cl = self
+            .registry
+            .get_cl_ord_id(key)
+            .ok()
+            .or_else(|| self.key_to_cl.get(&key).copied())
             .ok_or(BridgeError::UnknownOrder(key))?;
         let ob_id = *self
             .key_to_book
@@ -1310,8 +1690,184 @@ impl OrderBookVenue {
             },
             &mut buf,
         )?;
+        self.untrack_expiry(key);
 
         self.cascade_updates(vec![key], ts)
+    }
+
+    /// Cancels an active order internally via unsolicited `EngineAcceptCancel { req_cl_ord_id: None }`
+    /// so internal contingent sibling cancels never collide with client `ClOrdId`s.
+    fn cancel_order_unsolicited(
+        &mut self,
+        key: OrderKey,
+        ts: Timestamp,
+    ) -> Result<(), BridgeError> {
+        let view = self.registry.get_order(key)?;
+        if is_terminal(view.ord_status) {
+            self.untrack_expiry(key);
+            return Ok(());
+        }
+
+        if self.stop_orders.remove(&key).is_none()
+            && let Some(&ob_id) = self.key_to_book.get(&key)
+        {
+            let _ = self.book.cancel_order(ob_id);
+        }
+
+        let mut buf = [None; MAX_OUTPUTS_PER_CALL];
+        let cxl_exec = self.next_exec_id()?;
+        let _ = self.registry.apply(
+            VenueInput::EngineAcceptCancel {
+                key,
+                exec_id: cxl_exec,
+                req_cl_ord_id: None,
+                ts,
+            },
+            &mut buf,
+        )?;
+        self.untrack_expiry(key);
+        Ok(())
+    }
+
+    /// Resizes an open resting book order or untriggered stop order in both `VenueRegistry` and
+    /// `OrderBook` / `stop_orders`.
+    fn resize_order_inner(
+        &mut self,
+        key: OrderKey,
+        req_cl_ord_id: ClOrdId,
+        new_qty: NonZeroQty,
+        ts: Timestamp,
+    ) -> Result<(), BridgeError> {
+        let view = self.registry.get_order(key)?;
+        if is_terminal(view.ord_status) {
+            return Ok(());
+        }
+        let orig_cl = self.registry.get_cl_ord_id(key)?;
+        let actual_req_cl = if self.registry.resolve_cl_ord_id(&req_cl_ord_id).is_some() {
+            self.next_internal_cl_ord_id("rpl")?
+        } else {
+            req_cl_ord_id
+        };
+
+        let new_qty_val = Qty::try_new(new_qty.mantissa(), new_qty.scale())?;
+        let new_leaves_i64 = new_qty
+            .mantissa()
+            .checked_sub(view.cum_executed.mantissa())
+            .ok_or(BridgeError::Conversion("resize leaves qty underflow"))?;
+        if new_leaves_i64 <= 0 {
+            return Ok(());
+        }
+        let new_leaves = u64::try_from(new_leaves_i64)
+            .map_err(|_| BridgeError::Conversion("negative resize leaves qty"))?;
+
+        let mut buf = [None; MAX_OUTPUTS_PER_CALL];
+        let rep_id = self.next_exec_id()?;
+        let res = self.registry.apply(
+            VenueInput::ClientReplaceRequest {
+                cl_ord_id: actual_req_cl,
+                orig_cl_ord_id: orig_cl,
+                report_exec_id: rep_id,
+                new_qty: new_qty_val,
+                new_limit_px: FieldUpdate::Keep,
+                new_stop_px: FieldUpdate::Keep,
+                new_expire_at: FieldUpdate::Keep,
+                new_display_qty: FieldUpdate::Keep,
+                new_min_qty: FieldUpdate::Keep,
+                new_price_spec: FieldUpdate::Keep,
+                ts,
+            },
+            &mut buf,
+        )?;
+        for out in buf.iter().take(res.outputs_written).flatten() {
+            if let VenueOutput::EmitCancelReject { cxl_rej_reason, .. } = out {
+                return Err(BridgeError::CancelRejected(*cxl_rej_reason));
+            }
+        }
+        if !self.registry.get_order(key)?.has_pending_replace {
+            return Err(BridgeError::CancelRejected(CxlRejReason::Other));
+        }
+
+        if let Some(stop) = self.stop_orders.get_mut(&key) {
+            stop.qty = new_leaves;
+        } else {
+            let ob_id = *self
+                .key_to_book
+                .get(&key)
+                .ok_or(BridgeError::UnknownOrder(key))?;
+            self.clock.set_ts(ts);
+            let book_res = if let Some(disp) = view.display_qty {
+                let disp_u64 = u64::try_from(disp.mantissa()).unwrap_or(new_leaves);
+                let price = view
+                    .limit_px
+                    .and_then(|p| u128::try_from(p.mantissa()).ok())
+                    .ok_or(BridgeError::Conversion(
+                        "missing limit_px on iceberg resize",
+                    ))?;
+                let vis = disp_u64.min(new_leaves);
+                let hid = new_leaves.saturating_sub(vis);
+                self.book.cancel_order(ob_id).and_then(|_| {
+                    if hid > 0 {
+                        let order = ObOrderType::IcebergOrder {
+                            id: ob_id,
+                            price: ObPrice::new(price),
+                            visible_quantity: ObQty::new(vis),
+                            hidden_quantity: ObQty::new(hid),
+                            side: to_ob_side(view.side),
+                            user_id: ObHash32::zero(),
+                            timestamp: ObTimestampMs::new(ts.0 / 1_000_000),
+                            time_in_force: ObTif::Gtc,
+                            extra_fields: (),
+                        };
+                        self.book.add_order_with_result(order).map(|_| ())
+                    } else {
+                        self.book
+                            .add_limit_order_with_result(
+                                ob_id,
+                                price,
+                                new_leaves,
+                                to_ob_side(view.side),
+                                ObTif::Gtc,
+                                None,
+                            )
+                            .map(|_| ())
+                    }
+                })
+            } else {
+                self.book
+                    .update_order(ObOrderUpdate::UpdateQuantity {
+                        order_id: ob_id,
+                        new_quantity: ObQty::new(new_leaves),
+                    })
+                    .map(|_| ())
+            };
+            if let Err(err) = book_res {
+                let _ = self.registry.apply(
+                    VenueInput::EngineRejectReplace {
+                        key,
+                        req_cl_ord_id: actual_req_cl,
+                        reason: CxlRejReason::Other,
+                        venue_code: 0,
+                        ts,
+                    },
+                    &mut buf,
+                );
+                return Err(BridgeError::OrderBook(err));
+            }
+        }
+
+        let rpl_exec = self.next_exec_id()?;
+        let _ = self.registry.apply(
+            VenueInput::EngineAcceptReplace {
+                key,
+                exec_id: rpl_exec,
+                req_cl_ord_id: actual_req_cl,
+                new_venue_order_id: None,
+                ts,
+            },
+            &mut buf,
+        )?;
+        self.key_to_cl.insert(key, actual_req_cl);
+        Ok(())
     }
 
     fn apply_match_result(
@@ -1345,6 +1901,7 @@ impl OrderBookVenue {
                 },
                 &mut buf,
             )?;
+            self.record_ledger_fill(taker_key);
 
             // Maker fill (if tracked by this venue)
             if let Some(&maker_key) = self.book_to_key.get(&tx.maker_order_id()) {
@@ -1359,14 +1916,26 @@ impl OrderBookVenue {
                     },
                     &mut buf,
                 )?;
+                self.record_ledger_fill(maker_key);
+                if let Ok(mv) = self.registry.get_order(maker_key)
+                    && is_terminal(mv.ord_status)
+                {
+                    self.untrack_expiry(maker_key);
+                }
                 touched_keys.push(maker_key);
             }
+        }
+        if let Ok(tv) = self.registry.get_order(taker_key)
+            && is_terminal(tv.ord_status)
+        {
+            self.untrack_expiry(taker_key);
         }
         Ok(trade_prices)
     }
 
     /// Feeds all updated `OrderKey`s into `ContingentOrchestrator` and `MultiLegTracker`,
-    /// executing any emitted `SubmitOrder` / `CancelOrder` actions deterministically until quiescent.
+    /// executing any emitted `SubmitOrder` / `CancelOrder` / `ResizeOrder` actions
+    /// deterministically until quiescent.
     fn cascade_updates(
         &mut self,
         initial_keys: Vec<OrderKey>,
@@ -1398,84 +1967,184 @@ impl OrderBookVenue {
                         spec,
                         ts: action_ts,
                     } => {
-                        let child_outcome = match spec.ord_type {
-                            OrdType::Limit => {
-                                let limit_px = spec.limit_px.ok_or(BridgeError::Unsupported(
-                                    "triggered Limit child order without limit_px",
-                                ))?;
-                                let price_u128 =
-                                    u128::try_from(limit_px.mantissa()).map_err(|_| {
-                                        BridgeError::Conversion("negative child limit price")
-                                    })?;
-                                let qty_u64 = u64::try_from(spec.qty.mantissa())
-                                    .map_err(|_| BridgeError::Conversion("negative child qty"))?;
-                                let disp_u64 = match spec.display_qty {
-                                    Some(d) => Some(u64::try_from(d.mantissa()).map_err(|_| {
-                                        BridgeError::Conversion("negative child display_qty")
-                                    })?),
-                                    None => None,
-                                };
-                                self.submit_limit_inner(
-                                    spec.cl_ord_id,
-                                    spec.side,
-                                    qty_u64,
-                                    price_u128,
-                                    spec.tif,
-                                    spec.expire_at,
-                                    disp_u64,
-                                    spec.user_data,
-                                    action_ts,
-                                )?
+                        // Skip submitting further legs if an earlier leg failure already
+                        // transitioned this group to a terminal state.
+                        if self
+                            .contingent
+                            .get_group(group_id)
+                            .is_none_or(|g| g.status.is_terminal())
+                        {
+                            continue;
+                        }
+                        let submit_res = self.submit_contingent_child(&spec, action_ts);
+                        match submit_res {
+                            Ok(child_outcome) => {
+                                self.contingent.bind_triggered_leg(
+                                    group_id,
+                                    role,
+                                    child_outcome.order_key,
+                                )?;
+                                all_c_events.extend(child_outcome.contingent_events);
+                                all_m_events.extend(child_outcome.multileg_events);
+                                queue.push_back(child_outcome.order_key);
                             }
-                            OrdType::Market => {
-                                let qty_u64 = u64::try_from(spec.qty.mantissa())
-                                    .map_err(|_| BridgeError::Conversion("negative child qty"))?;
-                                self.submit_market_inner(
-                                    spec.cl_ord_id,
-                                    spec.side,
-                                    qty_u64,
-                                    spec.user_data,
-                                    action_ts,
-                                )?
+                            Err(_) => {
+                                // Isolate child submission failure: cancel the group (and any
+                                // already-submitted sibling legs) so the group reaches a terminal
+                                // purgeable state, and emit UnprotectedPosition if the entry filled.
+                                let entry_info =
+                                    self.contingent.get_group(group_id).and_then(|g| {
+                                        g.legs
+                                            .iter()
+                                            .find(|l| l.role == LegRole::Entry)
+                                            .and_then(|l| l.order_key.map(|k| (k, l.cum_executed)))
+                                    });
+                                if let Ok(cancel_step) =
+                                    self.contingent.cancel_group(group_id, action_ts)
+                                {
+                                    all_c_events.extend(cancel_step.events);
+                                    for cxl_action in cancel_step.actions {
+                                        if let ContingentAction::CancelOrder {
+                                            order_key,
+                                            ts: cxl_ts,
+                                            ..
+                                        } = cxl_action
+                                            && self
+                                                .cancel_order_unsolicited(order_key, cxl_ts)
+                                                .is_ok()
+                                        {
+                                            queue.push_back(order_key);
+                                        }
+                                    }
+                                }
+                                if let Some((entry_key, executed_qty)) = entry_info
+                                    && executed_qty.mantissa() > 0
+                                {
+                                    all_c_events.push(ContingentEvent::UnprotectedPosition {
+                                        group_id,
+                                        entry_key,
+                                        executed_qty,
+                                    });
+                                }
                             }
-                            OrdType::Stop | OrdType::StopLimit => {
-                                self.submit_stop_inner(&spec, action_ts)?
-                            }
-                            _ => {
-                                return Err(BridgeError::Unsupported(
-                                    "unsupported child order type in cascade",
-                                ));
-                            }
-                        };
-                        self.contingent.bind_triggered_leg(
-                            group_id,
-                            role,
-                            child_outcome.order_key,
-                        )?;
-                        all_c_events.extend(child_outcome.contingent_events);
-                        all_m_events.extend(child_outcome.multileg_events);
-                        queue.push_back(child_outcome.order_key);
+                        }
                     }
                     ContingentAction::CancelOrder {
                         order_key,
-                        req_cl_ord_id,
                         ts: action_ts,
                         ..
                     } => {
                         let target_view = self.registry.get_order(order_key)?;
                         if !is_terminal(target_view.ord_status) {
-                            let (c_ev, m_ev) =
-                                self.cancel_order_inner(order_key, req_cl_ord_id, action_ts)?;
-                            all_c_events.extend(c_ev);
-                            all_m_events.extend(m_ev);
+                            self.cancel_order_unsolicited(order_key, action_ts)?;
+                            queue.push_back(order_key);
                         }
                     }
-                    _ => {}
+                    ContingentAction::ResizeOrder {
+                        order_key,
+                        req_cl_ord_id,
+                        new_qty,
+                        ts: action_ts,
+                        ..
+                    } => {
+                        if self
+                            .resize_order_inner(order_key, req_cl_ord_id, new_qty, action_ts)
+                            .is_ok()
+                        {
+                            queue.push_back(order_key);
+                        }
+                    }
+                    _ => {
+                        return Err(BridgeError::Unsupported(
+                            "unsupported contingent action in cascade",
+                        ));
+                    }
                 }
             }
         }
 
         Ok((all_c_events, all_m_events))
+    }
+
+    fn submit_contingent_child(
+        &mut self,
+        spec: &ChildOrderSpec,
+        action_ts: Timestamp,
+    ) -> Result<SubmitOutcome, BridgeError> {
+        match spec.ord_type {
+            OrdType::Limit => {
+                let limit_px = spec.limit_px.ok_or(BridgeError::Unsupported(
+                    "triggered Limit child order without limit_px",
+                ))?;
+                let price_u128 = u128::try_from(limit_px.mantissa())
+                    .map_err(|_| BridgeError::Conversion("negative child limit price"))?;
+                let qty_u64 = u64::try_from(spec.qty.mantissa())
+                    .map_err(|_| BridgeError::Conversion("negative child qty"))?;
+                let disp_u64 = match spec.display_qty {
+                    Some(d) => Some(
+                        u64::try_from(d.mantissa())
+                            .map_err(|_| BridgeError::Conversion("negative child display_qty"))?,
+                    ),
+                    None => None,
+                };
+                self.submit_limit_inner(
+                    spec.cl_ord_id,
+                    spec.side,
+                    qty_u64,
+                    price_u128,
+                    spec.tif,
+                    spec.expire_at,
+                    disp_u64,
+                    spec.user_data,
+                    action_ts,
+                )
+            }
+            OrdType::Market => {
+                let qty_u64 = u64::try_from(spec.qty.mantissa())
+                    .map_err(|_| BridgeError::Conversion("negative child qty"))?;
+                self.submit_market_inner(
+                    spec.cl_ord_id,
+                    spec.side,
+                    qty_u64,
+                    spec.user_data,
+                    action_ts,
+                )
+            }
+            OrdType::Stop | OrdType::StopLimit => self.submit_stop_inner(spec, action_ts),
+            _ => Err(BridgeError::Unsupported(
+                "unsupported child order type in cascade",
+            )),
+        }
+    }
+
+    fn record_ledger_fill(&mut self, key: OrderKey) {
+        let count = self.ledger_used_by_order.entry(key).or_insert(0);
+        *count = count.saturating_add(1);
+        self.total_ledger_used = self.total_ledger_used.saturating_add(1);
+    }
+
+    fn track_expiry(&mut self, key: OrderKey, expire_at: Timestamp) {
+        if let Some(prev) = self.order_expiry.insert(key, expire_at) {
+            self.expiring_orders.remove(&(prev, key));
+        }
+        self.expiring_orders.insert((expire_at, key));
+    }
+
+    fn untrack_expiry(&mut self, key: OrderKey) {
+        if let Some(exp) = self.order_expiry.remove(&key) {
+            self.expiring_orders.remove(&(exp, key));
+        }
+    }
+
+    fn next_internal_cl_ord_id(&mut self, tag: &str) -> Result<ClOrdId, BridgeError> {
+        loop {
+            self.next_internal_cl_seq = self.next_internal_cl_seq.wrapping_add(1).max(1);
+            let s = format!("__{tag}-{}", self.next_internal_cl_seq);
+            let cl = ClOrdId::try_new(s.as_bytes())?;
+            if self.registry.resolve_cl_ord_id(&cl).is_none() {
+                return Ok(cl);
+            }
+        }
     }
 
     fn alloc_book_id(&mut self, key: OrderKey, cl: ClOrdId) -> ObId {
@@ -1493,6 +2162,7 @@ impl OrderBookVenue {
         }
         self.key_to_cl.remove(&key);
         self.stop_orders.remove(&key);
+        self.untrack_expiry(key);
     }
 
     fn next_exec_id(&mut self) -> Result<ExecId, BridgeError> {
@@ -1519,12 +2189,16 @@ fn to_ob_tif(tif: TimeInForce, expire_at: Option<Timestamp>) -> Result<ObTif, Br
         TimeInForce::Gtc => Ok(ObTif::Gtc),
         TimeInForce::Ioc => Ok(ObTif::Ioc),
         TimeInForce::Fok => Ok(ObTif::Fok),
-        TimeInForce::Day => Ok(ObTif::Day),
-        TimeInForce::Gtd => {
-            let exp = expire_at.ok_or(BridgeError::Unsupported(
-                "GTD orders require explicit expire_at",
-            ))?;
-            Ok(ObTif::Gtd(exp.0 / 1_000_000))
+        // DAY and GTD expiry is enforced deterministically in nanosecond resolution by
+        // `OrderBookVenue::expire_due` using caller-supplied `Timestamp` values rather than
+        // `orderbook-rs`'s wall-clock / millisecond GTD check.
+        TimeInForce::Day | TimeInForce::Gtd => {
+            if expire_at.is_none() {
+                return Err(BridgeError::Unsupported(
+                    "DAY and GTD orders require explicit expire_at",
+                ));
+            }
+            Ok(ObTif::Gtc)
         }
         _ => Err(BridgeError::Unsupported(
             "time-in-force not supported by OrderBook limit path",
