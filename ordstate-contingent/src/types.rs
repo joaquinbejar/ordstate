@@ -27,6 +27,9 @@ pub enum GroupStatus {
     Armed,
     /// OCO pair (or OTO child) is active and being monitored.
     Active,
+    /// One protective exit leg of a Bracket group terminated without executing (`Canceled`,
+    /// `Rejected`, or `Expired`) while the sibling exit leg remains open.
+    Degraded,
     /// One OCO leg filled; sibling cancellation has been requested and awaits confirmation.
     CancelingSibling,
     /// Explicit group cancellation was requested; open legs are being canceled.
@@ -145,6 +148,13 @@ pub struct LegState {
     pub is_closed: bool,
     /// Whether a cancel request has already been emitted for this leg by the orchestrator.
     pub cancel_requested: bool,
+    /// Whether `OrderView::has_pending_cancel == true` has been observed for the current
+    /// in-flight cancel request on this leg.
+    pub cancel_pending_observed: bool,
+    /// Number of cancel retries already performed for this leg after cancel rejections.
+    pub cancel_retry_count: u32,
+    /// Whether cancel retries for this leg have been exhausted and `CancelFailed` was emitted.
+    pub cancel_failed: bool,
     /// Latest observed cumulative executed quantity for this leg.
     pub cum_executed: Qty,
     /// Cumulative executed quantity at the time a cancel request was emitted for this leg.
@@ -167,6 +177,9 @@ impl LegState {
             is_filled: false,
             is_closed: false,
             cancel_requested: false,
+            cancel_pending_observed: false,
+            cancel_retry_count: 0,
+            cancel_failed: false,
             cum_executed: Qty::ZERO,
             cum_at_cancel_request: None,
             blueprint_qty: None,
@@ -186,6 +199,9 @@ impl LegState {
             is_filled: false,
             is_closed: false,
             cancel_requested: false,
+            cancel_pending_observed: false,
+            cancel_retry_count: 0,
+            cancel_failed: false,
             cum_executed: Qty::ZERO,
             cum_at_cancel_request: None,
             blueprint_qty,
@@ -318,17 +334,52 @@ pub enum ContingentEvent {
         /// Order key of the leg whose cancel was rejected.
         order_key: OrderKey,
     },
+    /// Cancel retries for an open leg reached the configured maximum (`max_cancel_retries`)
+    /// without terminating the leg. No further automatic cancel requests will be emitted;
+    /// the host/risk engine must intervene.
+    CancelFailed {
+        /// Affected group.
+        group_id: GroupId,
+        /// Role of the leg whose cancel failed.
+        role: LegRole,
+        /// Order key of the leg whose cancel failed.
+        order_key: OrderKey,
+        /// Total cancel attempts emitted (initial attempt plus retries).
+        attempts: u32,
+    },
+    /// A protective exit leg of a Bracket group terminated without executing while the
+    /// sibling exit leg remains open (group transitioned to [`GroupStatus::Degraded`]).
+    ProtectiveLegClosed {
+        /// Affected group.
+        group_id: GroupId,
+        /// Role of the protective leg that closed unfilled.
+        role: LegRole,
+        /// Order key of the closed protective leg.
+        order_key: OrderKey,
+    },
 }
+
+/// Default maximum number of automatic cancel retries per leg after cancel rejections.
+pub const DEFAULT_MAX_CANCEL_RETRIES: u32 = 3;
+
+/// Maximum byte length allowed for [`OrchestratorConfig::id_prefix`].
+///
+/// Guarantees that `{prefix}-rpl-g{u64}-{u64}` (at most `prefix.len() + 47` bytes) always
+/// fits within `ordstate_core`'s 64-byte `ClOrdId` limit.
+pub const MAX_ORCHESTRATOR_PREFIX_LEN: usize = 17;
 
 /// Configuration and persistable counter state for [`crate::ContingentOrchestrator`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OrchestratorConfig {
     /// Prefix used when formatting deterministic cancel/replace `ClOrdId`s (default: `"cxl"`).
+    /// Must be non-empty and at most [`MAX_ORCHESTRATOR_PREFIX_LEN`] bytes.
     pub id_prefix: String,
     /// Next `GroupId` sequence number to allocate (clamped to `>= 1`, default: `1`).
     pub next_group_id: u64,
     /// Next cancel/replace request sequence number to allocate (clamped to `>= 1`, default: `1`).
     pub next_cancel_seq: u64,
+    /// Maximum number of automatic cancel retries per leg after cancel rejections (default: `3`).
+    pub max_cancel_retries: u32,
 }
 
 impl Default for OrchestratorConfig {
@@ -337,6 +388,7 @@ impl Default for OrchestratorConfig {
             id_prefix: String::from("cxl"),
             next_group_id: 1,
             next_cancel_seq: 1,
+            max_cancel_retries: DEFAULT_MAX_CANCEL_RETRIES,
         }
     }
 }

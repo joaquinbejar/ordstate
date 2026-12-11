@@ -14,6 +14,14 @@ use ordstate_core::prelude::{
 };
 use thiserror::Error;
 
+use crate::types::DEFAULT_MAX_CANCEL_RETRIES;
+
+/// Maximum byte length allowed for [`MultiLegConfig::id_prefix`].
+///
+/// Guarantees that `{prefix}-{u64}-{u64}` (at most `prefix.len() + 42` bytes) always
+/// fits within `ordstate_core`'s 64-byte `ClOrdId` limit.
+pub const MAX_MULTILEG_PREFIX_LEN: usize = 22;
+
 /// Monotonic identifier for a registered multi-leg strategy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct MultiLegId(pub u64);
@@ -94,6 +102,13 @@ pub struct MultiLegLegState {
     pub is_terminal: bool,
     /// Whether a cancel request has already been emitted via `cancel_remaining_legs`.
     pub cancel_requested: bool,
+    /// Whether `OrderView::has_pending_cancel == true` has been observed for the current
+    /// in-flight cancel request on this leg.
+    pub cancel_pending_observed: bool,
+    /// Number of cancel retries already performed for this leg after cancel rejections.
+    pub cancel_retry_count: u32,
+    /// Whether cancel retries for this leg have been exhausted and `CancelFailed` was emitted.
+    pub cancel_failed: bool,
 }
 
 impl MultiLegLegState {
@@ -224,6 +239,19 @@ pub enum MultiLegEvent {
         /// Canceled multi-leg strategy.
         multi_leg_id: MultiLegId,
     },
+    /// Cancel retries for an open leg reached the configured maximum (`max_cancel_retries`)
+    /// without terminating the leg. No further automatic cancel retries will be permitted;
+    /// the host/risk engine must intervene.
+    CancelFailed {
+        /// Affected multi-leg strategy.
+        multi_leg_id: MultiLegId,
+        /// Zero-based leg index within the strategy.
+        leg_id: LegId,
+        /// Registry handle of the leg whose cancel failed.
+        order_key: OrderKey,
+        /// Total cancel attempts emitted (initial attempt plus retries).
+        attempts: u32,
+    },
 }
 
 /// Deterministic action emitted by [`MultiLegTracker`] for the host to execute against
@@ -250,11 +278,14 @@ pub enum MultiLegAction {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MultiLegConfig {
     /// Prefix used when formatting deterministic cancel `ClOrdId`s (default: `"MLCXL"`).
+    /// Must be non-empty and at most [`MAX_MULTILEG_PREFIX_LEN`] bytes.
     pub id_prefix: String,
     /// Next `MultiLegId` sequence number to allocate (clamped to `>= 1`, default: `1`).
     pub next_id: u64,
     /// Next cancel request sequence number to allocate (clamped to `>= 1`, default: `1`).
     pub next_cancel_seq: u64,
+    /// Maximum number of automatic cancel retries per leg after cancel rejections (default: `3`).
+    pub max_cancel_retries: u32,
 }
 
 impl Default for MultiLegConfig {
@@ -263,6 +294,7 @@ impl Default for MultiLegConfig {
             id_prefix: String::from("MLCXL"),
             next_id: 1,
             next_cancel_seq: 1,
+            max_cancel_retries: DEFAULT_MAX_CANCEL_RETRIES,
         }
     }
 }
@@ -318,6 +350,7 @@ pub struct MultiLegTracker {
     id_prefix: Option<String>,
     next_id: u64,
     next_cancel_seq: u64,
+    max_cancel_retries: u32,
     orders: BTreeMap<MultiLegId, MultiLegOrder>,
     order_index: BTreeMap<OrderKey, (MultiLegId, LegId)>,
 }
@@ -337,6 +370,7 @@ impl MultiLegTracker {
             id_prefix: None,
             next_id: 1,
             next_cancel_seq: 1,
+            max_cancel_retries: DEFAULT_MAX_CANCEL_RETRIES,
             orders: BTreeMap::new(),
             order_index: BTreeMap::new(),
         }
@@ -344,28 +378,39 @@ impl MultiLegTracker {
 
     /// Creates an empty [`MultiLegTracker`] with a custom `ClOrdId` prefix to prevent cancel
     /// ID collisions across multiple tracker instances on the same registry or session.
-    #[must_use]
-    pub fn with_id_prefix(prefix: impl Into<String>) -> Self {
-        Self {
-            id_prefix: Some(prefix.into()),
+    ///
+    /// # Errors
+    /// Returns [`MultiLegError::Id`] if `prefix` is empty or exceeds
+    /// [`MAX_MULTILEG_PREFIX_LEN`] bytes (leaving room for `-{u64}-{u64}`).
+    pub fn with_id_prefix(prefix: impl Into<String>) -> Result<Self, MultiLegError> {
+        let prefix = prefix.into();
+        validate_multileg_prefix(&prefix)?;
+        Ok(Self {
+            id_prefix: Some(prefix),
             next_id: 1,
             next_cancel_seq: 1,
+            max_cancel_retries: DEFAULT_MAX_CANCEL_RETRIES,
             orders: BTreeMap::new(),
             order_index: BTreeMap::new(),
-        }
+        })
     }
 
     /// Creates an empty [`MultiLegTracker`] from a persisted [`MultiLegConfig`], restoring its
     /// prefix and monotonic sequence counters after a restart.
-    #[must_use]
-    pub fn with_config(config: MultiLegConfig) -> Self {
-        Self {
+    ///
+    /// # Errors
+    /// Returns [`MultiLegError::Id`] if `config.id_prefix` is empty or exceeds
+    /// [`MAX_MULTILEG_PREFIX_LEN`] bytes (leaving room for `-{u64}-{u64}`).
+    pub fn with_config(config: MultiLegConfig) -> Result<Self, MultiLegError> {
+        validate_multileg_prefix(&config.id_prefix)?;
+        Ok(Self {
             id_prefix: Some(config.id_prefix),
             next_id: config.next_id.max(1),
             next_cancel_seq: config.next_cancel_seq.max(1),
+            max_cancel_retries: config.max_cancel_retries,
             orders: BTreeMap::new(),
             order_index: BTreeMap::new(),
-        }
+        })
     }
 
     /// Exports the current prefix and sequence counters for persistence across restarts.
@@ -378,6 +423,7 @@ impl MultiLegTracker {
                 .unwrap_or_else(|| String::from("MLCXL")),
             next_id: self.next_id,
             next_cancel_seq: self.next_cancel_seq,
+            max_cancel_retries: self.max_cancel_retries,
         }
     }
 
@@ -430,6 +476,9 @@ impl MultiLegTracker {
                 last_status: OrdStatus::PendingNew,
                 is_terminal: false,
                 cancel_requested: false,
+                cancel_pending_observed: false,
+                cancel_retry_count: 0,
+                cancel_failed: false,
             });
         }
 
@@ -507,17 +556,11 @@ impl MultiLegTracker {
         let Some(&(id, leg_id)) = self.order_index.get(&order_key) else {
             return Ok(events);
         };
+        let max_cancel_retries = self.max_cancel_retries;
         let Some(order) = self.orders.get_mut(&id) else {
             return Ok(events);
         };
-        if matches!(
-            order.status,
-            MultiLegStatus::Filled
-                | MultiLegStatus::PartiallyFilledClosed
-                | MultiLegStatus::Canceled
-        ) {
-            return Ok(events);
-        }
+        let prev_status = order.status;
 
         let leg = &mut order.legs[usize::from(leg_id.0)];
         let expected_scale = leg.target_qty.scale();
@@ -592,11 +635,27 @@ impl MultiLegTracker {
         leg.last_status = view.ord_status;
         leg.is_terminal = new_terminal;
 
-        // If a cancel was requested on this leg, it is still open, and the venue no longer
-        // reports a pending cancel (e.g. CancelReject or SendFailed), clear the latch so
-        // `cancel_remaining_legs` can re-emit a fresh cancel request.
-        if leg.cancel_requested && !new_terminal && !view.has_pending_cancel {
-            leg.cancel_requested = false;
+        // Clear the cancel latch only after a pending cancel has actually been observed in
+        // flight for this request and has then disappeared (e.g. CancelReject or SendFailed),
+        // and respect the configured retry cap.
+        if leg.cancel_requested && !new_terminal {
+            if view.has_pending_cancel {
+                leg.cancel_pending_observed = true;
+            } else if leg.cancel_pending_observed {
+                leg.cancel_pending_observed = false;
+                if leg.cancel_retry_count < max_cancel_retries {
+                    leg.cancel_retry_count = leg.cancel_retry_count.saturating_add(1);
+                    leg.cancel_requested = false;
+                } else if !leg.cancel_failed {
+                    leg.cancel_failed = true;
+                    events.push(MultiLegEvent::CancelFailed {
+                        multi_leg_id: id,
+                        leg_id,
+                        order_key,
+                        attempts: leg.cancel_retry_count.saturating_add(1),
+                    });
+                }
+            }
         }
 
         // O(1) fast path: if neither cumulative execution quantity nor terminal state changed,
@@ -652,13 +711,17 @@ impl MultiLegTracker {
 
         if all_filled {
             order.status = MultiLegStatus::Filled;
-            events.push(MultiLegEvent::MultiLegFilled { multi_leg_id: id });
+            if prev_status != MultiLegStatus::Filled {
+                events.push(MultiLegEvent::MultiLegFilled { multi_leg_id: id });
+            }
             return Ok(events);
         }
 
         if all_terminal && !any_fill {
             order.status = MultiLegStatus::Canceled;
-            events.push(MultiLegEvent::MultiLegCanceled { multi_leg_id: id });
+            if prev_status != MultiLegStatus::Canceled {
+                events.push(MultiLegEvent::MultiLegCanceled { multi_leg_id: id });
+            }
             return Ok(events);
         }
 
@@ -672,7 +735,7 @@ impl MultiLegTracker {
                 .filter(|l| l.is_terminal && compare_leg_progress(l, &max_leg) == Ordering::Less)
                 .count() as u16;
             if short_legs > 0 {
-                let was_legged_out = order.status == MultiLegStatus::LeggedOut;
+                let was_legged_out = prev_status == MultiLegStatus::LeggedOut;
                 order.status = MultiLegStatus::LeggedOut;
                 if !was_legged_out {
                     events.push(MultiLegEvent::LeggedOut {
@@ -688,7 +751,9 @@ impl MultiLegTracker {
         // All legs terminal, partially filled, and ratio-balanced -> terminal PartiallyFilledClosed.
         if all_terminal && any_fill {
             order.status = MultiLegStatus::PartiallyFilledClosed;
-            events.push(MultiLegEvent::MultiLegPartiallyFilledClosed { multi_leg_id: id });
+            if prev_status != MultiLegStatus::PartiallyFilledClosed {
+                events.push(MultiLegEvent::MultiLegPartiallyFilledClosed { multi_leg_id: id });
+            }
             return Ok(events);
         }
 
@@ -710,10 +775,13 @@ impl MultiLegTracker {
 
     /// Explicitly notifies the tracker that a previously requested cancel for `order_key`
     /// was rejected or failed to send, clearing its `cancel_requested` latch so a subsequent
-    /// [`Self::cancel_remaining_legs`] call emits a fresh cancel action with a new `ClOrdId`.
+    /// [`Self::cancel_remaining_legs`] call emits a fresh cancel action with a new `ClOrdId`,
+    /// provided the leg has not exceeded `max_cancel_retries`.
     ///
-    /// Returns `true` if `order_key` was an open tracked leg with `cancel_requested == true`.
+    /// Returns `true` if `order_key` was an open tracked leg with `cancel_requested == true`
+    /// and remaining retry budget.
     pub fn on_cancel_rejected(&mut self, order_key: OrderKey) -> bool {
+        let max_cancel_retries = self.max_cancel_retries;
         let Some(&(id, leg_id)) = self.order_index.get(&order_key) else {
             return false;
         };
@@ -722,8 +790,13 @@ impl MultiLegTracker {
         };
         let leg = &mut order.legs[usize::from(leg_id.0)];
         if leg.cancel_requested && !leg.is_terminal {
-            leg.cancel_requested = false;
-            return true;
+            leg.cancel_pending_observed = false;
+            if leg.cancel_retry_count < max_cancel_retries {
+                leg.cancel_retry_count = leg.cancel_retry_count.saturating_add(1);
+                leg.cancel_requested = false;
+                return true;
+            }
+            leg.cancel_failed = true;
         }
         false
     }
@@ -739,27 +812,45 @@ impl MultiLegTracker {
         id: MultiLegId,
         ts: Timestamp,
     ) -> Result<Vec<MultiLegAction>, MultiLegError> {
-        let mut to_cancel = Vec::new();
-        {
+        let to_cancel: Vec<(usize, LegId, OrderKey)> = {
             let order = self
                 .orders
-                .get_mut(&id)
+                .get(&id)
                 .ok_or(MultiLegError::UnknownMultiLeg(id))?;
-            for leg in &mut order.legs {
-                if !leg.is_terminal && !leg.cancel_requested {
-                    leg.cancel_requested = true;
-                    to_cancel.push((leg.leg_id, leg.order_key));
-                }
+            order
+                .legs
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, leg)| {
+                    if !leg.is_terminal && !leg.cancel_requested {
+                        Some((idx, leg.leg_id, leg.order_key))
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        };
+
+        // Build all deterministic cancel ClOrdIds BEFORE mutating any leg state or sequence.
+        let prefix = self.id_prefix.as_deref().unwrap_or("MLCXL");
+        let mut seq = self.next_cancel_seq;
+        let mut req_ids = Vec::with_capacity(to_cancel.len());
+        for _ in 0..to_cancel.len() {
+            let raw = format!("{prefix}-{}-{seq}", id.0);
+            req_ids.push(ClOrdId::try_new(raw.as_bytes())?);
+            seq = seq.saturating_add(1);
+        }
+
+        self.next_cancel_seq = seq;
+        if let Some(order) = self.orders.get_mut(&id) {
+            for &(idx, _, _) in &to_cancel {
+                order.legs[idx].cancel_requested = true;
+                order.legs[idx].cancel_pending_observed = false;
             }
         }
 
         let mut actions = Vec::with_capacity(to_cancel.len());
-        let prefix = self.id_prefix.as_deref().unwrap_or("MLCXL").to_string();
-        for (leg_id, order_key) in to_cancel {
-            let seq = self.next_cancel_seq;
-            self.next_cancel_seq = self.next_cancel_seq.saturating_add(1);
-            let raw = format!("{prefix}-{}-{seq}", id.0);
-            let req_cl_ord_id = ClOrdId::try_new(raw.as_bytes())?;
+        for ((_, leg_id, order_key), req_cl_ord_id) in to_cancel.into_iter().zip(req_ids) {
             actions.push(MultiLegAction::CancelLeg {
                 multi_leg_id: id,
                 leg_id,
@@ -790,6 +881,19 @@ impl MultiLegTracker {
         }
         Ok(())
     }
+}
+
+fn validate_multileg_prefix(prefix: &str) -> Result<(), MultiLegError> {
+    if prefix.is_empty() {
+        return Err(MultiLegError::Id(IdError::EmptyId { field: "id_prefix" }));
+    }
+    if prefix.len() > MAX_MULTILEG_PREFIX_LEN {
+        return Err(MultiLegError::Id(IdError::IdTooLong {
+            len: prefix.len(),
+            max: MAX_MULTILEG_PREFIX_LEN,
+        }));
+    }
+    Ok(())
 }
 
 /// Compares exact executed ratio progress `a.cum_qty / a.ratio` vs `b.cum_qty / b.ratio`
