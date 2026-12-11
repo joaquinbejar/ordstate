@@ -858,6 +858,7 @@ impl OrderBookVenue {
         for spec in specs {
             let view = self.registry.get_order(spec.order_key)?;
             if view.cum_executed.mantissa() > 0 || is_terminal(view.ord_status) {
+                validate_multileg_seed_scale(spec.target_qty, view.cum_executed)?;
                 initial.push(spec.order_key);
             }
         }
@@ -2865,6 +2866,39 @@ fn to_ob_tif(tif: TimeInForce, expire_at: Option<Timestamp>) -> Result<ObTif, Br
         _ => Err(BridgeError::Unsupported(
             "time-in-force not supported by OrderBook limit path",
         )),
+    }
+}
+
+fn validate_multileg_seed_scale(
+    target_qty: NonZeroQty,
+    cum_executed: Qty,
+) -> Result<(), MultiLegError> {
+    let expected = target_qty.scale();
+    let found = cum_executed.scale();
+    match found.cmp(&expected) {
+        std::cmp::Ordering::Equal => Ok(()),
+        std::cmp::Ordering::Greater => {
+            let factor = 10_i64
+                .checked_pow(u32::from(found - expected))
+                .ok_or(MultiLegError::ScaleMismatch { expected, found })?;
+            let widened = target_qty
+                .mantissa()
+                .checked_mul(factor)
+                .ok_or(MultiLegError::ScaleMismatch { expected, found })?;
+            NonZeroQty::try_new(widened, found)
+                .map(|_| ())
+                .map_err(|_| MultiLegError::ScaleMismatch { expected, found })
+        }
+        std::cmp::Ordering::Less => {
+            let factor = 10_i64
+                .checked_pow(u32::from(expected - found))
+                .ok_or(MultiLegError::ScaleMismatch { expected, found })?;
+            cum_executed
+                .mantissa()
+                .checked_mul(factor)
+                .map(|_| ())
+                .ok_or(MultiLegError::ScaleMismatch { expected, found })
+        }
     }
 }
 
