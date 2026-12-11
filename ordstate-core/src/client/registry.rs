@@ -329,13 +329,27 @@ impl ClientRegistry {
     /// The exported `obs_boundary` is `Some(b)` **only** when the snapshot certifies that every
     /// execution in `b.epoch()` up through `b.seq()` is already reflected in `cum_qty` (either
     /// from an authoritative bounded cutover or from contiguous `seq == prev + 1` executions
-    /// applied on top of that cutover). Whenever an order has a boundaryless anchor, a sequence
-    /// gap, an incomparable-epoch execution, an unbounded execution, or non-authoritative
-    /// cumulative progress since the last bounded anchor, `obs_boundary` is exported as `None`.
-    /// Adopting a snapshot with `obs_boundary: None` installs an unbounded anchor, requiring
-    /// either `freshness_proven: true` on subsequent fills or a fresh authoritative bounded
-    /// broker snapshot to re-establish causal ordering without double-counting or hiding missing
-    /// facts.
+    /// applied on top of that cutover). Whenever an order has no cutover, a boundaryless anchor,
+    /// a sequence gap, an incomparable-epoch execution, an unbounded execution, or
+    /// non-authoritative cumulative progress since the last bounded anchor, `obs_boundary` is
+    /// exported as `None`. Adopting a snapshot with `obs_boundary: None` installs an unbounded
+    /// anchor, requiring either `freshness_proven: true` on subsequent fills or a fresh
+    /// authoritative bounded broker snapshot to re-establish causal ordering without
+    /// double-counting or hiding missing facts.
+    ///
+    /// # Cumulative Baseline Handover (`resets_cum_baseline`)
+    /// Under C ABI `1.0` and Replay Schema `v4`, [`OrderSnapshot`] carries lifetime total
+    /// `cum_qty` and does not include a separate `cum_baseline` field. `export_order` writes
+    /// total cumulative executed quantity into `snapshot.cum_qty`, and [`ClientInput::AdoptOrder`]
+    /// initializes the adopting registry with `cum_baseline = 0`. If the venue previously reset
+    /// its per-order `CumQty` counter on a replace (`OnReplaced { resets_cum_baseline: true }`)
+    /// after pre-reset cumulative quantity `B`, the venue will continue reporting post-replace
+    /// quantities `C_venue` while the adopting registry expects lifetime totals `B + C_venue`.
+    /// When handing over such an order, the host must either:
+    /// 1. normalize subsequent broker-reported `reported_cum` / `OrderSnapshot.cum_qty` values
+    ///    by adding `B` before feeding them to the adopting registry, or
+    /// 2. adopt the post-replace segment as a fresh order with the venue's post-replace
+    ///    `order_qty` and `cum_qty` (excluding pre-reset `B`).
     ///
     /// # Errors
     /// Returns [`OrdstateError::Storage`] (`StaleOrderKey`) if `key` is not live.
@@ -350,8 +364,6 @@ impl ClientRegistry {
                 Some(le) if le.is_comparable(c) && le.seq() > c.seq() => Some(le),
                 _ => Some(c),
             }
-        } else if o.cum_accounted.get() == 0 && o.cum_reported.get() == 0 {
-            o.last_exec_boundary.or(o.last_lifecycle_boundary)
         } else {
             None
         };
@@ -1891,7 +1903,7 @@ impl ClientRegistry {
             );
         }
 
-        let mut next = *self.slab.get(key)?;
+        let next = *self.slab.get(key)?;
 
         // 2. Pre-cutover check (zero mutation).
         if is_pre_cutover(next.cutover, obs_boundary) {
@@ -1914,43 +1926,99 @@ impl ClientRegistry {
 
         // 4. All-or-nothing checked accounting scale widening (mutates local `next` in place;
         //    discarded without writing back to slab if any step overflows).
-        let target_q_scale = target_acct_qty_scale(next.acct_qty_scale, last_qty.as_qty());
+        let wm = compare_watermark(next.last_lifecycle_boundary, obs_boundary);
+        let terms_wm = compare_watermark(next.last_terms_boundary, obs_boundary);
+        let rc_eligible = reported_cum.filter(|&rc| {
+            wm == WatermarkOrder::ApplyFull
+                || (wm == WatermarkOrder::ForwardOnly
+                    && cmp_with_baseline(
+                        next.cum_baseline,
+                        rc,
+                        next.cum_reported,
+                        next.acct_qty_scale,
+                    ) == Ordering::Greater)
+        });
+        let rl_eligible = reported_leaves
+            .filter(|_| wm == WatermarkOrder::ApplyFull && terms_wm == WatermarkOrder::ApplyFull);
+
+        let mut preferred_q_scale =
+            preferred_acct_qty_scale(next.acct_qty_scale, last_qty.as_qty());
+        let mut minimal_q_scale = minimal_acct_qty_scale(next.acct_qty_scale, last_qty.as_qty());
+        if let Some(rc) = rc_eligible {
+            preferred_q_scale = preferred_acct_qty_scale(preferred_q_scale, rc);
+            minimal_q_scale = minimal_acct_qty_scale(minimal_q_scale, rc);
+        }
+        if let Some(rl) = rl_eligible {
+            preferred_q_scale = preferred_acct_qty_scale(preferred_q_scale, rl);
+            minimal_q_scale = minimal_acct_qty_scale(minimal_q_scale, rl);
+        }
         let target_p_scale = next.acct_price_scale.max(last_px.scale());
-        let q_delta = target_q_scale - next.acct_qty_scale;
         let p_delta = target_p_scale - next.acct_price_scale;
 
-        let widened_res = (|| -> Result<(RawQty, RawPrice), MathError> {
+        #[allow(clippy::type_complexity)]
+        let try_widen = |target_q_scale: u8| -> Result<
+            (
+                OrderState,
+                u8,
+                RawQty,
+                RawPrice,
+                Option<RawQty>,
+                Option<RawQty>,
+            ),
+            MathError,
+        > {
+            let mut cand = next;
+            let q_delta = target_q_scale - cand.acct_qty_scale;
             if q_delta > 0 || p_delta > 0 {
                 self.ledger
                     .preflight_widen_order_execs(key.slot_index(), q_delta)?;
-                if q_delta > 0 && target_q_scale > next.accepted_qty_scale {
-                    let _ = next
+                if q_delta > 0 && target_q_scale > cand.accepted_qty_scale {
+                    let _ = cand
                         .order_qty
-                        .checked_widen(target_q_scale - next.accepted_qty_scale)?;
+                        .checked_widen(target_q_scale - cand.accepted_qty_scale)?;
                 }
-                next.cum_executed = next.cum_executed.checked_widen(q_delta)?;
-                next.cum_adjustments = RawQty(next.cum_adjustments).checked_widen(q_delta)?.get();
-                next.cum_accounted = next.cum_accounted.checked_widen(q_delta)?;
-                next.cum_reported = next.cum_reported.checked_widen(q_delta)?;
-                next.cum_baseline = next.cum_baseline.checked_widen(q_delta)?;
-                if let Some(rl) = next.reported_leaves {
-                    next.reported_leaves = Some(rl.checked_widen(q_delta)?);
+                cand.cum_executed = cand.cum_executed.checked_widen(q_delta)?;
+                cand.cum_adjustments = RawQty(cand.cum_adjustments).checked_widen(q_delta)?.get();
+                cand.cum_accounted = cand.cum_accounted.checked_widen(q_delta)?;
+                cand.cum_reported = cand.cum_reported.checked_widen(q_delta)?;
+                cand.cum_baseline = cand.cum_baseline.checked_widen(q_delta)?;
+                if let Some(rl) = cand.reported_leaves {
+                    cand.reported_leaves = Some(rl.checked_widen(q_delta)?);
                 }
-                next.notional = next.notional.checked_widen(q_delta + p_delta)?;
-                next.acct_qty_scale = target_q_scale;
-                next.acct_price_scale = target_p_scale;
+                cand.notional = cand.notional.checked_widen(q_delta + p_delta)?;
+                cand.acct_qty_scale = target_q_scale;
+                cand.acct_price_scale = target_p_scale;
             }
-            let rq = last_qty.as_qty().rescale_exact(next.acct_qty_scale)?;
+            let rq = last_qty.as_qty().rescale_exact(cand.acct_qty_scale)?;
             let rp = RawPrice(last_px.mantissa());
-            let px_delta = next.acct_price_scale.saturating_sub(last_px.scale());
-            next.cum_executed = next.cum_executed.checked_add(rq)?;
-            next.cum_accounted = next.cum_accounted.checked_add(rq)?;
+            let px_delta = cand.acct_price_scale.saturating_sub(last_px.scale());
+            cand.cum_executed = cand.cum_executed.checked_add(rq)?;
+            cand.cum_accounted = cand.cum_accounted.checked_add(rq)?;
             let term = rq.checked_mul_price(rp)?.checked_widen(px_delta)?;
-            next.notional = next.notional.checked_add(term)?;
-            Ok((rq, rp))
-        })();
+            cand.notional = cand.notional.checked_add(term)?;
+            let rescaled_rc = match rc_eligible {
+                Some(rc) => {
+                    let rc_raw = rc.rescale_exact(cand.acct_qty_scale)?;
+                    Some(cand.cum_baseline.checked_add(rc_raw)?)
+                }
+                None => None,
+            };
+            let rescaled_rl = match rl_eligible {
+                Some(rl) => Some(rl.rescale_exact(cand.acct_qty_scale)?),
+                None => None,
+            };
+            Ok((cand, q_delta, rq, rp, rescaled_rc, rescaled_rl))
+        };
 
-        let (raw_qty, raw_px) = match widened_res {
+        let widened_res = try_widen(preferred_q_scale).or_else(|e| {
+            if minimal_q_scale < preferred_q_scale {
+                try_widen(minimal_q_scale)
+            } else {
+                Err(e)
+            }
+        });
+
+        let (mut next, q_delta, raw_qty, raw_px, rescaled_rc, rescaled_rl) = match widened_res {
             Ok(v) => v,
             Err(_) => {
                 let mut staged = StagedOutputs::new();
@@ -1997,28 +2065,19 @@ impl ClientRegistry {
         advance_exec_boundary(&mut next, obs_boundary, true);
 
         // Gated lifecycle observation updates.
-        let wm = compare_watermark(next.last_lifecycle_boundary, obs_boundary);
         if wm == WatermarkOrder::ApplyFull {
-            if let Some(rc) = reported_cum
-                && let Ok(rc_raw) = rc.rescale_exact(next.acct_qty_scale)
-                && let Ok(total_rc) = next.cum_baseline.checked_add(rc_raw)
-            {
+            if let Some(total_rc) = rescaled_rc {
                 next.cum_reported = total_rc;
             }
-            if compare_watermark(next.last_terms_boundary, obs_boundary)
-                == WatermarkOrder::ApplyFull
-            {
-                next.reported_leaves =
-                    reported_leaves.and_then(|rl| rl.rescale_exact(next.acct_qty_scale).ok());
+            if terms_wm == WatermarkOrder::ApplyFull {
+                next.reported_leaves = rescaled_rl;
             }
             if next.cum_adjustments != 0 {
                 next.reported_avg_px = reported_avg_px;
             }
             advance_watermark(&mut next.last_lifecycle_boundary, obs_boundary);
         } else if wm == WatermarkOrder::ForwardOnly {
-            if let Some(rc) = reported_cum
-                && let Ok(rc_raw) = rc.rescale_exact(next.acct_qty_scale)
-                && let Ok(total_rc) = next.cum_baseline.checked_add(rc_raw)
+            if let Some(total_rc) = rescaled_rc
                 && total_rc > next.cum_reported
             {
                 next.cum_reported = total_rc;
@@ -2056,8 +2115,12 @@ impl ClientRegistry {
             })?;
         }
 
-        if let Some(oq_at_acct) = next.order_qty_at_acct_scale()
-            && next.cum_accounted > oq_at_acct
+        if scaled_cmp_i64(
+            next.cum_accounted.get(),
+            next.acct_qty_scale,
+            next.order_qty.get(),
+            next.accepted_qty_scale,
+        ) == Ordering::Greater
         {
             staged.push(ClientOutput::Overfill {
                 order_key: key,
@@ -2071,27 +2134,7 @@ impl ClientRegistry {
                 order_key: key,
                 exec_id,
             })?;
-            if next.exec_inst.is_all_or_none() {
-                let (eff_cum, _) = next.client_effective_quantities();
-                if eff_cum.get() > 0
-                    && scaled_cmp_i64(
-                        eff_cum.get(),
-                        next.acct_qty_scale,
-                        next.order_qty.get(),
-                        next.accepted_qty_scale,
-                    ) == Ordering::Less
-                {
-                    let oq = match next.order_qty_at_acct_scale() {
-                        Some(oq) => Qty::try_new(oq.get(), next.acct_qty_scale)?,
-                        None => Qty::try_new(next.order_qty.get(), next.accepted_qty_scale)?,
-                    };
-                    staged.push(ClientOutput::AllOrNonePartialClosure {
-                        order_key: key,
-                        cum_qty: Qty::try_new(eff_cum.get(), next.acct_qty_scale)?,
-                        order_qty: oq,
-                    })?;
-                }
-            }
+            maybe_push_aon_partial_closure(key, &next, &mut staged)?;
         }
 
         let preflight_hit =
@@ -2191,7 +2234,7 @@ impl ClientRegistry {
         if let Some(res) = self.check_staged_collision(key, cl_ord_id, venue_order_id, out_buf)? {
             return Ok(res);
         }
-        let mut next = *self.slab.get(key)?;
+        let next = *self.slab.get(key)?;
         if is_pre_cutover(next.cutover, obs_boundary) {
             return Ok(ApplyResult {
                 key: Some(key),
@@ -2208,24 +2251,103 @@ impl ClientRegistry {
             });
         }
 
-        let prev_cum_rep = next.cum_reported;
-        if let Some(rc) = reported_cum
-            && let Ok(rc_raw) = rc.rescale_exact(next.acct_qty_scale)
-            && let Ok(total_rc) = next.cum_baseline.checked_add(rc_raw)
-            && total_rc > next.cum_reported
-        {
-            next.cum_reported = total_rc;
-        }
+        let rc_eligible = reported_cum.filter(|&rc| {
+            cmp_with_baseline(
+                next.cum_baseline,
+                rc,
+                next.cum_reported,
+                next.acct_qty_scale,
+            ) == Ordering::Greater
+        });
 
         if next.closure == ClosureState::Canceled
             && next.closure_source == Some(ClosureSource::VenueFact)
-            && next.cum_reported == prev_cum_rep
+            && rc_eligible.is_none()
         {
             return Ok(ApplyResult {
                 key: Some(key),
                 outcome: Outcome::Ignored(IgnoreReason::Duplicate),
                 outputs_written: 0,
             });
+        }
+
+        let rl_eligible = reported_leaves.filter(|_| wm == WatermarkOrder::ApplyFull);
+        let mut preferred_q_scale = next.acct_qty_scale;
+        let mut minimal_q_scale = next.acct_qty_scale;
+        if let Some(rc) = rc_eligible {
+            preferred_q_scale = preferred_acct_qty_scale(preferred_q_scale, rc);
+            minimal_q_scale = minimal_acct_qty_scale(minimal_q_scale, rc);
+        }
+        if let Some(rl) = rl_eligible {
+            preferred_q_scale = preferred_acct_qty_scale(preferred_q_scale, rl);
+            minimal_q_scale = minimal_acct_qty_scale(minimal_q_scale, rl);
+        }
+        let try_widen = |target_q_scale: u8| -> Result<(OrderState, u8, Option<RawQty>, Option<RawQty>), MathError> {
+            let mut cand = next;
+            let q_delta = target_q_scale - cand.acct_qty_scale;
+            if q_delta > 0 {
+                self.ledger
+                    .preflight_widen_order_execs(key.slot_index(), q_delta)?;
+                if target_q_scale > cand.accepted_qty_scale {
+                    let _ = cand
+                        .order_qty
+                        .checked_widen(target_q_scale - cand.accepted_qty_scale)?;
+                }
+                cand.cum_executed = cand.cum_executed.checked_widen(q_delta)?;
+                cand.cum_adjustments = RawQty(cand.cum_adjustments).checked_widen(q_delta)?.get();
+                cand.cum_accounted = cand.cum_accounted.checked_widen(q_delta)?;
+                cand.cum_reported = cand.cum_reported.checked_widen(q_delta)?;
+                cand.cum_baseline = cand.cum_baseline.checked_widen(q_delta)?;
+                if let Some(rl) = cand.reported_leaves {
+                    cand.reported_leaves = Some(rl.checked_widen(q_delta)?);
+                }
+                cand.notional = cand.notional.checked_widen(q_delta)?;
+                cand.acct_qty_scale = target_q_scale;
+            }
+            let rescaled_rc = match rc_eligible {
+                Some(rc) => {
+                    let rc_raw = rc.rescale_exact(cand.acct_qty_scale)?;
+                    Some(cand.cum_baseline.checked_add(rc_raw)?)
+                }
+                None => None,
+            };
+            let rescaled_rl = match rl_eligible {
+                Some(rl) => Some(rl.rescale_exact(cand.acct_qty_scale)?),
+                None => None,
+            };
+            Ok((cand, q_delta, rescaled_rc, rescaled_rl))
+        };
+        let widened_res = try_widen(preferred_q_scale).or_else(|e| {
+            if minimal_q_scale < preferred_q_scale {
+                try_widen(minimal_q_scale)
+            } else {
+                Err(e)
+            }
+        });
+        let (mut next, q_delta, rescaled_rc, rescaled_rl) = match widened_res {
+            Ok(v) => v,
+            Err(_) => {
+                let mut staged = StagedOutputs::new();
+                staged.push(ClientOutput::NumericOverflow { order_key: key })?;
+                staged.push(ClientOutput::ReconciliationRequired {
+                    order_key: key,
+                    reason: ReconcileReason::NumericOverflow,
+                })?;
+                staged.push(ClientOutput::QueryOrder {
+                    order_key: key,
+                    reason: QueryReason::ReconciliationRequired,
+                })?;
+                let written = self.flush_outputs(&staged, out_buf)?;
+                self.slab.get_mut(key)?.needs_reconciliation = true;
+                return Ok(ApplyResult {
+                    key: Some(key),
+                    outcome: Outcome::Applied,
+                    outputs_written: written,
+                });
+            }
+        };
+        if let Some(total_rc) = rescaled_rc {
+            next.cum_reported = total_rc;
         }
 
         let mut staged = StagedOutputs::new();
@@ -2256,9 +2378,7 @@ impl ClientRegistry {
         }
 
         if wm == WatermarkOrder::ApplyFull {
-            if let Some(rl) = reported_leaves
-                && let Ok(rl_raw) = rl.rescale_exact(next.acct_qty_scale)
-            {
+            if let Some(rl_raw) = rescaled_rl {
                 next.reported_leaves = Some(rl_raw);
             }
             if reported_avg_px.is_some() {
@@ -2274,25 +2394,18 @@ impl ClientRegistry {
                 missing_qty: Qty::try_new(missing.get(), next.acct_qty_scale)?,
             })?;
         }
-        if next.exec_inst.is_all_or_none() && next.closure.is_closed() {
-            let (eff_cum, _) = next.client_effective_quantities();
-            if let Some(oq) = next.order_qty_at_acct_scale()
-                && eff_cum.get() > 0
-                && eff_cum < oq
-            {
-                staged.push(ClientOutput::AllOrNonePartialClosure {
-                    order_key: key,
-                    cum_qty: Qty::try_new(eff_cum.get(), next.acct_qty_scale)?,
-                    order_qty: Qty::try_new(oq.get(), next.acct_qty_scale)?,
-                })?;
-            }
-        }
+        maybe_push_aon_partial_closure(key, &next, &mut staged)?;
 
         let preflight_hit =
             self.preflight_fact_aliases(key, &mut next, cl_ord_id, venue_order_id, &mut staged)?;
         let written = self.flush_outputs(&staged, out_buf)?;
         let commit_hit = self.commit_fact_aliases(key, &mut next, cl_ord_id, venue_order_id);
         debug_assert_eq!(preflight_hit, commit_hit);
+
+        if q_delta > 0 {
+            self.ledger
+                .commit_widen_order_execs(key.slot_index(), q_delta);
+        }
 
         if had_pc {
             self.aliases.retire_pending_cancel(key);
@@ -2677,7 +2790,7 @@ impl ClientRegistry {
         if let Some(res) = self.check_staged_collision(key, cl_ord_id, venue_order_id, out_buf)? {
             return Ok(res);
         }
-        let mut next = *self.slab.get(key)?;
+        let next = *self.slab.get(key)?;
         if is_pre_cutover(next.cutover, obs_boundary) {
             return Ok(ApplyResult {
                 key: Some(key),
@@ -2694,24 +2807,98 @@ impl ClientRegistry {
             });
         }
 
-        let prev_cum_rep = next.cum_reported;
-        if let Some(rc) = reported_cum
-            && let Ok(rc_raw) = rc.rescale_exact(next.acct_qty_scale)
-            && let Ok(total_rc) = next.cum_baseline.checked_add(rc_raw)
-            && total_rc > next.cum_reported
-        {
-            next.cum_reported = total_rc;
-        }
+        let rc_eligible = reported_cum.filter(|&rc| {
+            cmp_with_baseline(
+                next.cum_baseline,
+                rc,
+                next.cum_reported,
+                next.acct_qty_scale,
+            ) == Ordering::Greater
+        });
 
         if next.closure == ClosureState::Expired
             && next.closure_source == Some(ClosureSource::VenueFact)
-            && next.cum_reported == prev_cum_rep
+            && rc_eligible.is_none()
         {
             return Ok(ApplyResult {
                 key: Some(key),
                 outcome: Outcome::Ignored(IgnoreReason::Duplicate),
                 outputs_written: 0,
             });
+        }
+
+        let preferred_q_scale = match rc_eligible {
+            Some(rc) => preferred_acct_qty_scale(next.acct_qty_scale, rc),
+            None => next.acct_qty_scale,
+        };
+        let minimal_q_scale = match rc_eligible {
+            Some(rc) => minimal_acct_qty_scale(next.acct_qty_scale, rc),
+            None => next.acct_qty_scale,
+        };
+        let try_widen =
+            |target_q_scale: u8| -> Result<(OrderState, u8, Option<RawQty>), MathError> {
+                let mut cand = next;
+                let q_delta = target_q_scale - cand.acct_qty_scale;
+                if q_delta > 0 {
+                    self.ledger
+                        .preflight_widen_order_execs(key.slot_index(), q_delta)?;
+                    if target_q_scale > cand.accepted_qty_scale {
+                        let _ = cand
+                            .order_qty
+                            .checked_widen(target_q_scale - cand.accepted_qty_scale)?;
+                    }
+                    cand.cum_executed = cand.cum_executed.checked_widen(q_delta)?;
+                    cand.cum_adjustments =
+                        RawQty(cand.cum_adjustments).checked_widen(q_delta)?.get();
+                    cand.cum_accounted = cand.cum_accounted.checked_widen(q_delta)?;
+                    cand.cum_reported = cand.cum_reported.checked_widen(q_delta)?;
+                    cand.cum_baseline = cand.cum_baseline.checked_widen(q_delta)?;
+                    if let Some(rl) = cand.reported_leaves {
+                        cand.reported_leaves = Some(rl.checked_widen(q_delta)?);
+                    }
+                    cand.notional = cand.notional.checked_widen(q_delta)?;
+                    cand.acct_qty_scale = target_q_scale;
+                }
+                let rescaled_rc = match rc_eligible {
+                    Some(rc) => {
+                        let rc_raw = rc.rescale_exact(cand.acct_qty_scale)?;
+                        Some(cand.cum_baseline.checked_add(rc_raw)?)
+                    }
+                    None => None,
+                };
+                Ok((cand, q_delta, rescaled_rc))
+            };
+        let widened_res = try_widen(preferred_q_scale).or_else(|e| {
+            if minimal_q_scale < preferred_q_scale {
+                try_widen(minimal_q_scale)
+            } else {
+                Err(e)
+            }
+        });
+        let (mut next, q_delta, rescaled_rc) = match widened_res {
+            Ok(v) => v,
+            Err(_) => {
+                let mut staged = StagedOutputs::new();
+                staged.push(ClientOutput::NumericOverflow { order_key: key })?;
+                staged.push(ClientOutput::ReconciliationRequired {
+                    order_key: key,
+                    reason: ReconcileReason::NumericOverflow,
+                })?;
+                staged.push(ClientOutput::QueryOrder {
+                    order_key: key,
+                    reason: QueryReason::ReconciliationRequired,
+                })?;
+                let written = self.flush_outputs(&staged, out_buf)?;
+                self.slab.get_mut(key)?.needs_reconciliation = true;
+                return Ok(ApplyResult {
+                    key: Some(key),
+                    outcome: Outcome::Applied,
+                    outputs_written: written,
+                });
+            }
+        };
+        if let Some(total_rc) = rescaled_rc {
+            next.cum_reported = total_rc;
         }
 
         let mut staged = StagedOutputs::new();
@@ -2751,24 +2938,17 @@ impl ClientRegistry {
                 missing_qty: Qty::try_new(missing.get(), next.acct_qty_scale)?,
             })?;
         }
-        if next.exec_inst.is_all_or_none() && next.closure.is_closed() {
-            let (eff_cum, _) = next.client_effective_quantities();
-            if let Some(oq) = next.order_qty_at_acct_scale()
-                && eff_cum.get() > 0
-                && eff_cum < oq
-            {
-                staged.push(ClientOutput::AllOrNonePartialClosure {
-                    order_key: key,
-                    cum_qty: Qty::try_new(eff_cum.get(), next.acct_qty_scale)?,
-                    order_qty: Qty::try_new(oq.get(), next.acct_qty_scale)?,
-                })?;
-            }
-        }
+        maybe_push_aon_partial_closure(key, &next, &mut staged)?;
         let preflight_hit =
             self.preflight_fact_aliases(key, &mut next, cl_ord_id, venue_order_id, &mut staged)?;
         let written = self.flush_outputs(&staged, out_buf)?;
         let commit_hit = self.commit_fact_aliases(key, &mut next, cl_ord_id, venue_order_id);
         debug_assert_eq!(preflight_hit, commit_hit);
+
+        if q_delta > 0 {
+            self.ledger
+                .commit_widen_order_execs(key.slot_index(), q_delta);
+        }
 
         if had_pc {
             self.aliases.retire_pending_cancel(key);
@@ -3142,7 +3322,7 @@ impl ClientRegistry {
             );
         }
 
-        let mut next = *self.slab.get(key)?;
+        let next = *self.slab.get(key)?;
         if is_pre_cutover(next.cutover, obs_boundary) {
             return Ok(ApplyResult {
                 key: Some(key),
@@ -3206,16 +3386,108 @@ impl ClientRegistry {
             }
         }
 
-        let prev_missing = missing_qty_raw(next.cum_reported, next.cum_accounted);
+        let orig_acct_scale = next.acct_qty_scale;
+        let (prev_eff_cum, _) = next.client_effective_quantities();
+        let was_closed = next.closure.is_closed();
+        let prev_missing_orig = missing_qty_raw(next.cum_reported, next.cum_accounted);
         let in_baseline = self.ledger.is_exec_in_baseline(exec_slot);
 
-        let px_delta = next.acct_price_scale.saturating_sub(entry.px_scale);
-        let old_term = entry
-            .qty
-            .checked_mul_price(entry.px)?
-            .checked_widen(px_delta)?;
-        next.cum_executed = next.cum_executed.checked_sub(entry.qty)?;
-        next.cum_accounted = next.cum_accounted.checked_sub(entry.qty)?;
+        let wm = compare_watermark(next.last_lifecycle_boundary, obs_boundary);
+        let terms_wm = compare_watermark(next.last_terms_boundary, obs_boundary);
+        let rc_eligible = reported_cum.filter(|_| wm == WatermarkOrder::ApplyFull);
+        let rl_eligible = reported_leaves
+            .filter(|_| wm == WatermarkOrder::ApplyFull && terms_wm == WatermarkOrder::ApplyFull);
+
+        let mut preferred_q_scale = next.acct_qty_scale;
+        let mut minimal_q_scale = next.acct_qty_scale;
+        if let Some(rc) = rc_eligible {
+            preferred_q_scale = preferred_acct_qty_scale(preferred_q_scale, rc);
+            minimal_q_scale = minimal_acct_qty_scale(minimal_q_scale, rc);
+        }
+        if let Some(rl) = rl_eligible {
+            preferred_q_scale = preferred_acct_qty_scale(preferred_q_scale, rl);
+            minimal_q_scale = minimal_acct_qty_scale(minimal_q_scale, rl);
+        }
+
+        #[allow(clippy::type_complexity)]
+        let try_widen = |target_q_scale: u8| -> Result<
+            (OrderState, u8, RawQty, Option<RawQty>, Option<RawQty>),
+            MathError,
+        > {
+            let mut cand = next;
+            let q_delta = target_q_scale - cand.acct_qty_scale;
+            if q_delta > 0 {
+                self.ledger
+                    .preflight_widen_order_execs(key.slot_index(), q_delta)?;
+                if target_q_scale > cand.accepted_qty_scale {
+                    let _ = cand
+                        .order_qty
+                        .checked_widen(target_q_scale - cand.accepted_qty_scale)?;
+                }
+                cand.cum_executed = cand.cum_executed.checked_widen(q_delta)?;
+                cand.cum_adjustments = RawQty(cand.cum_adjustments).checked_widen(q_delta)?.get();
+                cand.cum_accounted = cand.cum_accounted.checked_widen(q_delta)?;
+                cand.cum_reported = cand.cum_reported.checked_widen(q_delta)?;
+                cand.cum_baseline = cand.cum_baseline.checked_widen(q_delta)?;
+                if let Some(rl) = cand.reported_leaves {
+                    cand.reported_leaves = Some(rl.checked_widen(q_delta)?);
+                }
+                cand.notional = cand.notional.checked_widen(q_delta)?;
+                cand.acct_qty_scale = target_q_scale;
+            }
+            let old_q = entry.qty.checked_widen(q_delta)?;
+            let px_delta = cand.acct_price_scale.saturating_sub(entry.px_scale);
+            let old_term = old_q.checked_mul_price(entry.px)?.checked_widen(px_delta)?;
+            cand.cum_executed = cand.cum_executed.checked_sub(old_q)?;
+            cand.cum_accounted = cand.cum_accounted.checked_sub(old_q)?;
+            if in_baseline {
+                cand.cum_baseline = RawQty((cand.cum_baseline.get() - old_q.get()).max(0));
+            }
+            cand.notional = cand.notional.checked_sub(old_term)?;
+            let rescaled_rc = match rc_eligible {
+                Some(rc) => {
+                    let rc_raw = rc.rescale_exact(cand.acct_qty_scale)?;
+                    Some(cand.cum_baseline.checked_add(rc_raw)?)
+                }
+                None => None,
+            };
+            let rescaled_rl = match rl_eligible {
+                Some(rl) => Some(rl.rescale_exact(cand.acct_qty_scale)?),
+                None => None,
+            };
+            Ok((cand, q_delta, old_q, rescaled_rc, rescaled_rl))
+        };
+
+        let widen_res = try_widen(preferred_q_scale).or_else(|e| {
+            if minimal_q_scale < preferred_q_scale {
+                try_widen(minimal_q_scale)
+            } else {
+                Err(e)
+            }
+        });
+
+        let (mut next, q_delta, old_q, rescaled_rc, rescaled_rl) = match widen_res {
+            Ok(v) => v,
+            Err(_) => {
+                let mut staged = StagedOutputs::new();
+                staged.push(ClientOutput::NumericOverflow { order_key: key })?;
+                staged.push(ClientOutput::ReconciliationRequired {
+                    order_key: key,
+                    reason: ReconcileReason::NumericOverflow,
+                })?;
+                staged.push(ClientOutput::QueryOrder {
+                    order_key: key,
+                    reason: QueryReason::ReconciliationRequired,
+                })?;
+                let written = self.flush_outputs(&staged, out_buf)?;
+                self.slab.get_mut(key)?.needs_reconciliation = true;
+                return Ok(ApplyResult {
+                    key: Some(key),
+                    outcome: Outcome::Applied,
+                    outputs_written: written,
+                });
+            }
+        };
         if next.cum_executed.get() < 0 || next.cum_accounted.get() < 0 {
             return self.emit_uncertain(
                 key,
@@ -3224,16 +3496,11 @@ impl ClientRegistry {
                 out_buf,
             );
         }
-        if in_baseline {
-            next.cum_baseline = RawQty((next.cum_baseline.get() - entry.qty.get()).max(0));
-        }
-        next.notional = next.notional.checked_sub(old_term)?;
         update_export_boundary_on_exec(&mut next, obs_boundary);
         advance_exec_boundary(&mut next, obs_boundary, true);
 
         let mut staged = StagedOutputs::new();
-        let wm = compare_watermark(next.last_lifecycle_boundary, obs_boundary);
-        let adj_bust = (i128::from(next.cum_reported.get()) - i128::from(entry.qty.get())).max(0);
+        let adj_bust = (i128::from(next.cum_reported.get()) - i128::from(old_q.get())).max(0);
         let adj_bust_raw =
             RawQty(
                 i64::try_from(adj_bust).map_err(|_| MathError::ArithmeticOverflow {
@@ -3241,16 +3508,11 @@ impl ClientRegistry {
                 })?,
             );
         if wm == WatermarkOrder::ApplyFull {
-            if compare_watermark(next.last_terms_boundary, obs_boundary)
-                == WatermarkOrder::ApplyFull
-            {
-                next.reported_leaves =
-                    reported_leaves.and_then(|rl| rl.rescale_exact(next.acct_qty_scale).ok());
+            if terms_wm == WatermarkOrder::ApplyFull {
+                next.reported_leaves = rescaled_rl;
             }
-            if let Some(rc) = reported_cum {
-                if let Ok(rc_raw) = rc.rescale_exact(next.acct_qty_scale) {
-                    next.cum_reported = next.cum_baseline.checked_add(rc_raw).unwrap_or(rc_raw);
-                }
+            if let Some(total_rc) = rescaled_rc {
+                next.cum_reported = total_rc;
             } else {
                 // When reported_cum is absent, adjust cum_reported by the net bust delta (floored at 0).
                 next.cum_reported = adj_bust_raw;
@@ -3267,6 +3529,7 @@ impl ClientRegistry {
             exec_id,
             exec_ref_id,
         })?;
+        let prev_missing = prev_missing_orig.checked_widen(q_delta)?;
         let new_missing = missing_qty_raw(next.cum_reported, next.cum_accounted);
         if new_missing > prev_missing {
             staged.push(ClientOutput::Gap {
@@ -3282,6 +3545,17 @@ impl ClientRegistry {
             reported_leaves,
             &mut staged,
         )?;
+        let (new_eff_cum, _) = next.client_effective_quantities();
+        let eff_cum_changed = scaled_cmp_i64(
+            prev_eff_cum.get(),
+            orig_acct_scale,
+            new_eff_cum.get(),
+            next.acct_qty_scale,
+        ) != Ordering::Equal;
+        let closed_now = !was_closed && next.closure.is_closed();
+        if closed_now || (next.closure.is_closed() && eff_cum_changed) {
+            maybe_push_aon_partial_closure(key, &next, &mut staged)?;
+        }
         let preflight_hit =
             self.preflight_fact_aliases(key, &mut next, cl_ord_id, venue_order_id, &mut staged)?;
         let written = self.flush_outputs(&staged, out_buf)?;
@@ -3292,6 +3566,11 @@ impl ClientRegistry {
         }
         if had_pr {
             self.aliases.retire_pending_replace(key);
+        }
+
+        if q_delta > 0 {
+            self.ledger
+                .commit_widen_order_execs(key.slot_index(), q_delta);
         }
 
         if let Ok(sr) = self.ledger.alloc_seen_report(
@@ -3455,60 +3734,91 @@ impl ClientRegistry {
             }
         }
 
-        let target_q_scale = target_acct_qty_scale(next_orig.acct_qty_scale, new_qty.as_qty());
+        let orig_acct_scale = next_orig.acct_qty_scale;
+        let (prev_eff_cum, _) = next_orig.client_effective_quantities();
+        let was_closed = next_orig.closure.is_closed();
+
+        let wm = compare_watermark(next_orig.last_lifecycle_boundary, obs_boundary);
+        let terms_wm = compare_watermark(next_orig.last_terms_boundary, obs_boundary);
+        let rc_eligible = reported_cum.filter(|_| wm == WatermarkOrder::ApplyFull);
+        let rl_eligible = reported_leaves
+            .filter(|_| wm == WatermarkOrder::ApplyFull && terms_wm == WatermarkOrder::ApplyFull);
+
+        let mut preferred_q_scale =
+            preferred_acct_qty_scale(next_orig.acct_qty_scale, new_qty.as_qty());
+        let mut minimal_q_scale =
+            minimal_acct_qty_scale(next_orig.acct_qty_scale, new_qty.as_qty());
+        if let Some(rc) = rc_eligible {
+            preferred_q_scale = preferred_acct_qty_scale(preferred_q_scale, rc);
+            minimal_q_scale = minimal_acct_qty_scale(minimal_q_scale, rc);
+        }
+        if let Some(rl) = rl_eligible {
+            preferred_q_scale = preferred_acct_qty_scale(preferred_q_scale, rl);
+            minimal_q_scale = minimal_acct_qty_scale(minimal_q_scale, rl);
+        }
         let target_p_scale = next_orig.acct_price_scale.max(new_px.scale());
-        let q_delta = target_q_scale - next_orig.acct_qty_scale;
         let p_delta = target_p_scale - next_orig.acct_price_scale;
 
         let prev_missing_orig = missing_qty_raw(next_orig.cum_reported, next_orig.cum_accounted);
         let in_baseline = self.ledger.is_exec_in_baseline(exec_slot);
 
-        let wm = compare_watermark(next_orig.last_lifecycle_boundary, obs_boundary);
         let apply_delta_to_cum_reported = (wm == WatermarkOrder::ApplyFull
             && reported_cum.is_none())
             || wm == WatermarkOrder::ForwardOnly;
 
-        let mut next = next_orig;
-        let widen_res = (|| -> Result<(RawQty, RawPrice), MathError> {
+        #[allow(clippy::type_complexity)]
+        let try_widen = |target_q_scale: u8| -> Result<
+            (
+                OrderState,
+                u8,
+                RawQty,
+                RawPrice,
+                Option<RawQty>,
+                Option<RawQty>,
+            ),
+            MathError,
+        > {
+            let mut cand = next_orig;
+            let q_delta = target_q_scale - cand.acct_qty_scale;
             if q_delta > 0 || p_delta > 0 {
                 self.ledger
                     .preflight_widen_order_execs(key.slot_index(), q_delta)?;
-                if q_delta > 0 && target_q_scale > next.accepted_qty_scale {
-                    let _ = next
+                if q_delta > 0 && target_q_scale > cand.accepted_qty_scale {
+                    let _ = cand
                         .order_qty
-                        .checked_widen(target_q_scale - next.accepted_qty_scale)?;
+                        .checked_widen(target_q_scale - cand.accepted_qty_scale)?;
                 }
-                next.cum_executed = next.cum_executed.checked_widen(q_delta)?;
-                next.cum_adjustments = RawQty(next.cum_adjustments).checked_widen(q_delta)?.get();
-                next.cum_accounted = next.cum_accounted.checked_widen(q_delta)?;
-                next.cum_reported = next.cum_reported.checked_widen(q_delta)?;
-                next.cum_baseline = next.cum_baseline.checked_widen(q_delta)?;
-                if let Some(rl) = next.reported_leaves {
-                    next.reported_leaves = Some(rl.checked_widen(q_delta)?);
+                cand.cum_executed = cand.cum_executed.checked_widen(q_delta)?;
+                cand.cum_adjustments = RawQty(cand.cum_adjustments).checked_widen(q_delta)?.get();
+                cand.cum_accounted = cand.cum_accounted.checked_widen(q_delta)?;
+                cand.cum_reported = cand.cum_reported.checked_widen(q_delta)?;
+                cand.cum_baseline = cand.cum_baseline.checked_widen(q_delta)?;
+                if let Some(rl) = cand.reported_leaves {
+                    cand.reported_leaves = Some(rl.checked_widen(q_delta)?);
                 }
-                next.notional = next.notional.checked_widen(q_delta + p_delta)?;
-                next.acct_qty_scale = target_q_scale;
-                next.acct_price_scale = target_p_scale;
+                cand.notional = cand.notional.checked_widen(q_delta + p_delta)?;
+                cand.acct_qty_scale = target_q_scale;
+                cand.acct_price_scale = target_p_scale;
             }
             let old_q = entry.qty.checked_widen(q_delta)?;
-            let px_delta = next.acct_price_scale.saturating_sub(entry.px_scale);
+            let px_delta = cand.acct_price_scale.saturating_sub(entry.px_scale);
             let old_term = old_q.checked_mul_price(entry.px)?.checked_widen(px_delta)?;
-            let rq = new_qty.as_qty().rescale_exact(next.acct_qty_scale)?;
+            let rq = new_qty.as_qty().rescale_exact(cand.acct_qty_scale)?;
             let rp = RawPrice(new_px.mantissa());
-            let new_px_delta = next.acct_price_scale.saturating_sub(new_px.scale());
+            let new_px_delta = cand.acct_price_scale.saturating_sub(new_px.scale());
             let new_term = rq.checked_mul_price(rp)?.checked_widen(new_px_delta)?;
 
-            let new_exec = i128::from(next.cum_executed.get()) - i128::from(old_q.get())
+            let new_exec = i128::from(cand.cum_executed.get()) - i128::from(old_q.get())
                 + i128::from(rq.get());
-            let new_acct = i128::from(next.cum_accounted.get()) - i128::from(old_q.get())
+            let new_acct = i128::from(cand.cum_accounted.get()) - i128::from(old_q.get())
                 + i128::from(rq.get());
-            next.cum_executed =
+            cand.cum_executed =
                 RawQty(
                     i64::try_from(new_exec).map_err(|_| MathError::ArithmeticOverflow {
                         op: "cum_executed correct",
                     })?,
                 );
-            next.cum_accounted =
+            cand.cum_accounted =
                 RawQty(
                     i64::try_from(new_acct).map_err(|_| MathError::ArithmeticOverflow {
                         op: "cum_accounted correct",
@@ -3516,26 +3826,45 @@ impl ClientRegistry {
                 );
             if in_baseline {
                 let delta = i128::from(rq.get()) - i128::from(old_q.get());
-                let next_base = (i128::from(next.cum_baseline.get()) + delta).max(0);
-                next.cum_baseline = RawQty(i64::try_from(next_base).map_err(|_| {
+                let next_base = (i128::from(cand.cum_baseline.get()) + delta).max(0);
+                cand.cum_baseline = RawQty(i64::try_from(next_base).map_err(|_| {
                     MathError::ArithmeticOverflow {
                         op: "cum_baseline correct",
                     }
                 })?);
             }
-            next.notional = next.notional.checked_sub(old_term)?.checked_add(new_term)?;
+            cand.notional = cand.notional.checked_sub(old_term)?.checked_add(new_term)?;
             if apply_delta_to_cum_reported {
                 let delta = i128::from(rq.get()) - i128::from(old_q.get());
-                let next_val = (i128::from(next.cum_reported.get()) + delta).max(0);
+                let next_val = (i128::from(cand.cum_reported.get()) + delta).max(0);
                 let adj = i64::try_from(next_val).map_err(|_| MathError::ArithmeticOverflow {
                     op: "cum_reported delta",
                 })?;
-                next.cum_reported = RawQty(adj);
+                cand.cum_reported = RawQty(adj);
             }
-            Ok((rq, rp))
-        })();
+            let rescaled_rc = match rc_eligible {
+                Some(rc) => {
+                    let rc_raw = rc.rescale_exact(cand.acct_qty_scale)?;
+                    Some(cand.cum_baseline.checked_add(rc_raw)?)
+                }
+                None => None,
+            };
+            let rescaled_rl = match rl_eligible {
+                Some(rl) => Some(rl.rescale_exact(cand.acct_qty_scale)?),
+                None => None,
+            };
+            Ok((cand, q_delta, rq, rp, rescaled_rc, rescaled_rl))
+        };
 
-        let (raw_qty, raw_px) = match widen_res {
+        let widen_res = try_widen(preferred_q_scale).or_else(|e| {
+            if minimal_q_scale < preferred_q_scale {
+                try_widen(minimal_q_scale)
+            } else {
+                Err(e)
+            }
+        });
+
+        let (mut next, q_delta, raw_qty, raw_px, rescaled_rc, rescaled_rl) = match widen_res {
             Ok(v) => v,
             Err(_) => {
                 let mut staged = StagedOutputs::new();
@@ -3571,16 +3900,11 @@ impl ClientRegistry {
 
         let mut staged = StagedOutputs::new();
         if wm == WatermarkOrder::ApplyFull {
-            if compare_watermark(next.last_terms_boundary, obs_boundary)
-                == WatermarkOrder::ApplyFull
-            {
-                next.reported_leaves =
-                    reported_leaves.and_then(|rl| rl.rescale_exact(next.acct_qty_scale).ok());
+            if terms_wm == WatermarkOrder::ApplyFull {
+                next.reported_leaves = rescaled_rl;
             }
-            if let Some(rc) = reported_cum
-                && let Ok(rc_raw) = rc.rescale_exact(next.acct_qty_scale)
-            {
-                next.cum_reported = next.cum_baseline.checked_add(rc_raw).unwrap_or(rc_raw);
+            if let Some(total_rc) = rescaled_rc {
+                next.cum_reported = total_rc;
             }
             advance_watermark(&mut next.last_lifecycle_boundary, obs_boundary);
         } else if wm == WatermarkOrder::ForwardOnly {
@@ -3609,6 +3933,17 @@ impl ClientRegistry {
             reported_leaves,
             &mut staged,
         )?;
+        let (new_eff_cum, _) = next.client_effective_quantities();
+        let eff_cum_changed = scaled_cmp_i64(
+            prev_eff_cum.get(),
+            orig_acct_scale,
+            new_eff_cum.get(),
+            next.acct_qty_scale,
+        ) != Ordering::Equal;
+        let closed_now = !was_closed && next.closure.is_closed();
+        if closed_now || (next.closure.is_closed() && eff_cum_changed) {
+            maybe_push_aon_partial_closure(key, &next, &mut staged)?;
+        }
         let preflight_hit =
             self.preflight_fact_aliases(key, &mut next, cl_ord_id, venue_order_id, &mut staged)?;
         let written = self.flush_outputs(&staged, out_buf)?;
@@ -3692,7 +4027,7 @@ impl ClientRegistry {
         if let Some(res) = self.check_staged_collision(key, cl_ord_id, venue_order_id, out_buf)? {
             return Ok(res);
         }
-        let mut next = *self.slab.get(key)?;
+        let next = *self.slab.get(key)?;
 
         // 1. Ordering check against ALL 5 watermarks (authoritative NEVER bypasses ordering!).
         if let Some(b) = snapshot.obs_boundary {
@@ -3737,33 +4072,43 @@ impl ClientRegistry {
                 });
             }
 
-            let target_q_scale = target_acct_qty_scale(next.acct_qty_scale, snapshot.cum_qty);
-            let q_delta = target_q_scale - next.acct_qty_scale;
-            let snap_cum_res = (|| -> Result<RawQty, MathError> {
+            let preferred_q_scale = preferred_acct_qty_scale(next.acct_qty_scale, snapshot.cum_qty);
+            let minimal_q_scale = minimal_acct_qty_scale(next.acct_qty_scale, snapshot.cum_qty);
+            let try_widen = |target_q_scale: u8| -> Result<(OrderState, u8, RawQty), MathError> {
+                let mut cand = next;
+                let q_delta = target_q_scale - cand.acct_qty_scale;
                 if q_delta > 0 {
                     self.ledger
                         .preflight_widen_order_execs(key.slot_index(), q_delta)?;
-                    if target_q_scale > next.accepted_qty_scale {
-                        let _ = next
+                    if target_q_scale > cand.accepted_qty_scale {
+                        let _ = cand
                             .order_qty
-                            .checked_widen(target_q_scale - next.accepted_qty_scale)?;
+                            .checked_widen(target_q_scale - cand.accepted_qty_scale)?;
                     }
-                    next.cum_executed = next.cum_executed.checked_widen(q_delta)?;
-                    next.cum_adjustments =
-                        RawQty(next.cum_adjustments).checked_widen(q_delta)?.get();
-                    next.cum_accounted = next.cum_accounted.checked_widen(q_delta)?;
-                    next.cum_reported = next.cum_reported.checked_widen(q_delta)?;
-                    next.cum_baseline = next.cum_baseline.checked_widen(q_delta)?;
-                    if let Some(rl) = next.reported_leaves {
-                        next.reported_leaves = Some(rl.checked_widen(q_delta)?);
+                    cand.cum_executed = cand.cum_executed.checked_widen(q_delta)?;
+                    cand.cum_adjustments =
+                        RawQty(cand.cum_adjustments).checked_widen(q_delta)?.get();
+                    cand.cum_accounted = cand.cum_accounted.checked_widen(q_delta)?;
+                    cand.cum_reported = cand.cum_reported.checked_widen(q_delta)?;
+                    cand.cum_baseline = cand.cum_baseline.checked_widen(q_delta)?;
+                    if let Some(rl) = cand.reported_leaves {
+                        cand.reported_leaves = Some(rl.checked_widen(q_delta)?);
                     }
-                    next.notional = next.notional.checked_widen(q_delta)?;
-                    next.acct_qty_scale = target_q_scale;
+                    cand.notional = cand.notional.checked_widen(q_delta)?;
+                    cand.acct_qty_scale = target_q_scale;
                 }
-                let raw_snap_cum = snapshot.cum_qty.rescale_exact(next.acct_qty_scale)?;
-                next.cum_baseline.checked_add(raw_snap_cum)
-            })();
-            let snap_cum = match snap_cum_res {
+                let raw_snap_cum = snapshot.cum_qty.rescale_exact(cand.acct_qty_scale)?;
+                let total_snap_cum = cand.cum_baseline.checked_add(raw_snap_cum)?;
+                Ok((cand, q_delta, total_snap_cum))
+            };
+            let snap_cum_res = try_widen(preferred_q_scale).or_else(|e| {
+                if minimal_q_scale < preferred_q_scale {
+                    try_widen(minimal_q_scale)
+                } else {
+                    Err(e)
+                }
+            });
+            let (mut next, q_delta, snap_cum) = match snap_cum_res {
                 Ok(v) => v,
                 Err(_) => {
                     let mut staged = StagedOutputs::new();
@@ -3819,21 +4164,8 @@ impl ClientRegistry {
                     missing_qty: Qty::try_new(missing.get(), next.acct_qty_scale)?,
                 })?;
             }
-            if (closed_now || cum_increased)
-                && next.exec_inst.is_all_or_none()
-                && next.closure.is_closed()
-            {
-                let (eff_cum, _) = next.client_effective_quantities();
-                if let Some(oq) = next.order_qty_at_acct_scale()
-                    && eff_cum.get() > 0
-                    && eff_cum < oq
-                {
-                    staged.push(ClientOutput::AllOrNonePartialClosure {
-                        order_key: key,
-                        cum_qty: Qty::try_new(eff_cum.get(), next.acct_qty_scale)?,
-                        order_qty: Qty::try_new(oq.get(), next.acct_qty_scale)?,
-                    })?;
-                }
+            if closed_now || cum_increased {
+                maybe_push_aon_partial_closure(key, &next, &mut staged)?;
             }
             advance_watermark(&mut next.last_snapshot_boundary, snapshot.obs_boundary);
             let written = self.flush_outputs(&staged, out_buf)?;
@@ -3906,33 +4238,60 @@ impl ClientRegistry {
             }
         }
 
-        // Accounting scale widening for snapshot.cum_qty (only when genuinely required).
-        let target_q_scale = target_acct_qty_scale(next.acct_qty_scale, snapshot.cum_qty);
-        let q_delta = target_q_scale - next.acct_qty_scale;
-        let snap_cum_res = (|| -> Result<RawQty, MathError> {
-            if q_delta > 0 {
-                self.ledger
-                    .preflight_widen_order_execs(key.slot_index(), q_delta)?;
-                if target_q_scale > snapshot.order_qty.scale() {
-                    let _ = snapshot.order_qty.widen_to(target_q_scale)?;
+        let orig_acct_scale = next.acct_qty_scale;
+        let (prev_eff_cum, _) = next.client_effective_quantities();
+        let orig_acc_scale = next.accepted_qty_scale;
+        let prev_order_qty = next.order_qty;
+        let was_closed_venue =
+            next.closure.is_closed() && next.closure_source == Some(ClosureSource::VenueFact);
+
+        // Accounting scale widening for snapshot.cum_qty / snapshot.leaves_qty (only when genuinely required).
+        let mut preferred_q_scale = preferred_acct_qty_scale(next.acct_qty_scale, snapshot.cum_qty);
+        let mut minimal_q_scale = minimal_acct_qty_scale(next.acct_qty_scale, snapshot.cum_qty);
+        if let Some(rl) = snapshot.leaves_qty {
+            preferred_q_scale = preferred_acct_qty_scale(preferred_q_scale, rl);
+            minimal_q_scale = minimal_acct_qty_scale(minimal_q_scale, rl);
+        }
+        let try_widen =
+            |target_q_scale: u8| -> Result<(OrderState, u8, RawQty, Option<RawQty>), MathError> {
+                let mut cand = next;
+                let q_delta = target_q_scale - cand.acct_qty_scale;
+                if q_delta > 0 {
+                    self.ledger
+                        .preflight_widen_order_execs(key.slot_index(), q_delta)?;
+                    if target_q_scale > snapshot.order_qty.scale() {
+                        let _ = snapshot.order_qty.widen_to(target_q_scale)?;
+                    }
+                    if target_q_scale > cand.accepted_qty_scale {
+                        let _ = cand
+                            .order_qty
+                            .checked_widen(target_q_scale - cand.accepted_qty_scale)?;
+                    }
+                    cand.cum_executed = cand.cum_executed.checked_widen(q_delta)?;
+                    cand.cum_adjustments =
+                        RawQty(cand.cum_adjustments).checked_widen(q_delta)?.get();
+                    cand.cum_accounted = cand.cum_accounted.checked_widen(q_delta)?;
+                    cand.cum_reported = cand.cum_reported.checked_widen(q_delta)?;
+                    cand.cum_baseline = cand.cum_baseline.checked_widen(q_delta)?;
+                    cand.notional = cand.notional.checked_widen(q_delta)?;
+                    cand.acct_qty_scale = target_q_scale;
                 }
-                if target_q_scale > next.accepted_qty_scale {
-                    let _ = next
-                        .order_qty
-                        .checked_widen(target_q_scale - next.accepted_qty_scale)?;
-                }
-                next.cum_executed = next.cum_executed.checked_widen(q_delta)?;
-                next.cum_adjustments = RawQty(next.cum_adjustments).checked_widen(q_delta)?.get();
-                next.cum_accounted = next.cum_accounted.checked_widen(q_delta)?;
-                next.cum_reported = next.cum_reported.checked_widen(q_delta)?;
-                next.cum_baseline = next.cum_baseline.checked_widen(q_delta)?;
-                next.notional = next.notional.checked_widen(q_delta)?;
-                next.acct_qty_scale = target_q_scale;
+                let raw_snap_cum = snapshot.cum_qty.rescale_exact(cand.acct_qty_scale)?;
+                let total_snap_cum = cand.cum_baseline.checked_add(raw_snap_cum)?;
+                let raw_snap_leaves = match snapshot.leaves_qty {
+                    Some(rl) => Some(rl.rescale_exact(cand.acct_qty_scale)?),
+                    None => None,
+                };
+                Ok((cand, q_delta, total_snap_cum, raw_snap_leaves))
+            };
+        let snap_cum_res = try_widen(preferred_q_scale).or_else(|e| {
+            if minimal_q_scale < preferred_q_scale {
+                try_widen(minimal_q_scale)
+            } else {
+                Err(e)
             }
-            let raw_snap_cum = snapshot.cum_qty.rescale_exact(next.acct_qty_scale)?;
-            next.cum_baseline.checked_add(raw_snap_cum)
-        })();
-        let snap_cum = match snap_cum_res {
+        });
+        let (mut next, q_delta, snap_cum, snap_leaves) = match snap_cum_res {
             Ok(v) => v,
             Err(_) => {
                 let mut staged = StagedOutputs::new();
@@ -4122,27 +4481,25 @@ impl ClientRegistry {
             })?;
         }
         next.cum_reported = snap_cum;
-        next.reported_leaves = snapshot
-            .leaves_qty
-            .and_then(|rl| rl.rescale_exact(next.acct_qty_scale).ok());
+        next.reported_leaves = snap_leaves;
         next.reported_avg_px = snapshot.avg_px;
 
-        if next.exec_inst.is_all_or_none() && next.closure.is_closed() {
-            let (eff_cum, _) = next.client_effective_quantities();
-            let oq_acct = next.order_qty_at_acct_scale();
-            if eff_cum.get() > 0
-                && oq_acct.is_some_and(|oq| eff_cum < oq)
-                && let (Ok(cq), Ok(oq)) = (
-                    Qty::try_new(eff_cum.get(), next.acct_qty_scale),
-                    Qty::try_new(next.order_qty.get(), next.accepted_qty_scale),
-                )
-            {
-                staged.push(ClientOutput::AllOrNonePartialClosure {
-                    order_key: key,
-                    cum_qty: cq,
-                    order_qty: oq,
-                })?;
-            }
+        let closed_now = snapshot.closure.is_closed() && !was_closed_venue;
+        let (new_eff_cum, _) = next.client_effective_quantities();
+        let eff_cum_changed = scaled_cmp_i64(
+            prev_eff_cum.get(),
+            orig_acct_scale,
+            new_eff_cum.get(),
+            next.acct_qty_scale,
+        ) != Ordering::Equal;
+        let order_qty_changed = scaled_cmp_i64(
+            prev_order_qty.get(),
+            orig_acc_scale,
+            next.order_qty.get(),
+            next.accepted_qty_scale,
+        ) != Ordering::Equal;
+        if closed_now || eff_cum_changed || order_qty_changed {
+            maybe_push_aon_partial_closure(key, &next, &mut staged)?;
         }
 
         // Anchor cutover / unbounded_anchor & latch history_incomplete.
@@ -4566,9 +4923,12 @@ fn apply_correction_reported_status(
             && reported_leaves.is_some_and(|rl| rl.mantissa() == 0)
         {
             let (eff_cum, _) = next.client_effective_quantities();
-            let not_filled = next
-                .order_qty_at_acct_scale()
-                .is_some_and(|oq| eff_cum < oq);
+            let not_filled = scaled_cmp_i64(
+                eff_cum.get(),
+                next.acct_qty_scale,
+                next.order_qty.get(),
+                next.accepted_qty_scale,
+            ) == Ordering::Less;
             if not_filled {
                 next.needs_reconciliation = true;
                 staged.push(ClientOutput::ReconciliationRequired {
@@ -4611,19 +4971,6 @@ fn apply_correction_reported_status(
                 closure: new_closure,
                 closure_source: ClosureSource::VenueFact,
             })?;
-            if next.exec_inst.is_all_or_none() {
-                let (eff_cum, _) = next.client_effective_quantities();
-                if let Some(oq) = next.order_qty_at_acct_scale()
-                    && eff_cum.get() > 0
-                    && eff_cum < oq
-                {
-                    staged.push(ClientOutput::AllOrNonePartialClosure {
-                        order_key: key,
-                        cum_qty: Qty::try_new(eff_cum.get(), next.acct_qty_scale)?,
-                        order_qty: Qty::try_new(oq.get(), next.acct_qty_scale)?,
-                    })?;
-                }
-            }
         }
         Some(OrdStatus::New | OrdStatus::PartiallyFilled)
             if wm == WatermarkOrder::ApplyFull
@@ -4702,16 +5049,65 @@ const fn missing_qty_raw(cum_reported: RawQty, cum_accounted: RawQty) -> RawQty 
     }
 }
 
-/// Computes the target accounting quantity scale for an incoming quantity.
+/// Emits [`ClientOutput::AllOrNonePartialClosure`] if `order` is a closed all-or-none order
+/// whose effective cumulative executed quantity is strictly between `0` and `order_qty`,
+/// comparing across accepted and accounting scales via exact `i128` arithmetic.
+fn maybe_push_aon_partial_closure(
+    key: OrderKey,
+    order: &OrderState,
+    staged: &mut StagedOutputs<ClientOutput>,
+) -> Result<(), OrdstateError> {
+    if !order.exec_inst.is_all_or_none() || !order.closure.is_closed() {
+        return Ok(());
+    }
+    let (eff_cum, _) = order.client_effective_quantities();
+    if eff_cum.get() > 0
+        && scaled_cmp_i64(
+            eff_cum.get(),
+            order.acct_qty_scale,
+            order.order_qty.get(),
+            order.accepted_qty_scale,
+        ) == Ordering::Less
+    {
+        let oq = match order.order_qty_at_acct_scale() {
+            Some(oq) => Qty::try_new(oq.get(), order.acct_qty_scale)?,
+            None => Qty::try_new(order.order_qty.get(), order.accepted_qty_scale)?,
+        };
+        staged.push(ClientOutput::AllOrNonePartialClosure {
+            order_key: key,
+            cum_qty: Qty::try_new(eff_cum.get(), order.acct_qty_scale)?,
+            order_qty: oq,
+        })?;
+    }
+    Ok(())
+}
+
+/// Computes the preferred target accounting quantity scale for an incoming quantity.
 ///
-/// If `qty` is already exactly representable at `acct_scale`, `acct_scale` is preserved
-/// without widening; otherwise widens to `qty.scale()` so the broker's reported precision
-/// (e.g., `0.50` at scale 2) is preserved.
+/// If `qty` fits losslessly at `acct_scale`, `acct_scale` is preserved without widening;
+/// otherwise widens to `qty.scale()` so the broker's reported wire precision (e.g., `0.50`
+/// at scale 2) is preserved when representable.
 #[inline]
-fn target_acct_qty_scale(acct_scale: u8, qty: Qty) -> u8 {
-    if qty.rescale_exact(acct_scale).is_ok() {
+const fn preferred_acct_qty_scale(acct_scale: u8, qty: Qty) -> u8 {
+    if qty.minimal_scale() <= acct_scale {
         acct_scale
+    } else if qty.scale() > acct_scale {
+        qty.scale()
     } else {
-        acct_scale.max(qty.scale())
+        acct_scale
+    }
+}
+
+/// Computes the minimal lossless target accounting quantity scale for an incoming quantity.
+///
+/// Used as a fallback when widening to `qty.scale()` would overflow `i64` (e.g. a large order
+/// receiving `0.5` encoded with 12 wire decimals).
+#[inline]
+const fn minimal_acct_qty_scale(acct_scale: u8, qty: Qty) -> u8 {
+    let min_s = qty.minimal_scale();
+    if min_s > acct_scale {
+        min_s
+    } else {
+        acct_scale
     }
 }
