@@ -88,6 +88,8 @@ class OrderView:
     has_pending_cancel: bool
     has_pending_replace: bool
     user_data: int
+    term_price_scale: int
+    term_qty_scale: int
 
 class ObsBoundary:
     epoch: int

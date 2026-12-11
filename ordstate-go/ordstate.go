@@ -11,6 +11,7 @@ import "C"
 
 import (
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"unsafe"
@@ -366,6 +367,11 @@ type AliasCollisionInfo struct {
 // Arena-backed EventTerms on EffectEmitExecReport and EffectSendNewOrder are
 // retained as raw arena bytes and decoded on demand via Output.EventTerms so
 // hot-path transitions do not allocate term structs unless inspected.
+// Output.OrdType and Output.TIF are populated on EffectSendNewOrder and on
+// EffectEmitExecReport whenever EventTerms is present; Output.Side is populated
+// on EffectSendNewOrder only (exec reports do not carry Side in C ABI 1.0).
+// Output implements json.Marshaler so json.Marshal includes decoded EventTerms
+// and omits Side/OrdType/TIF when not carried by the output kind.
 // SendReplaceRequest decodes its arena-backed ReplaceTerms eagerly so callers
 // and reflect.DeepEqual observe distinct Keep/Set/Clear intent directly.
 type Output struct {
@@ -434,6 +440,39 @@ func (o Output) EventTerms() (EventTerms, bool) {
 	return decodeEventTermsBytes(o.rawEventTerms)
 }
 
+// MarshalJSON encodes Output with decoded EventTerms (when present) and omits
+// Side, OrdType, and TIF when they are not carried by this output kind so
+// JSON loggers never emit misleading zero enum values.
+func (o Output) MarshalJSON() ([]byte, error) {
+	type outputAlias Output
+	type outputJSON struct {
+		outputAlias
+		Side       *Side        `json:"Side,omitempty"`
+		OrdType    *OrdType     `json:"OrdType,omitempty"`
+		TIF        *TimeInForce `json:"TIF,omitempty"`
+		EventTerms *EventTerms  `json:"EventTerms,omitempty"`
+	}
+	j := outputJSON{outputAlias: outputAlias(o)}
+	et, hasTerms := o.EventTerms()
+	if hasTerms {
+		j.EventTerms = &et
+	}
+	if o.Kind == OutputKindEffect && o.SubKind == EffectSendNewOrder {
+		s := o.Side
+		ot := o.OrdType
+		tif := o.TIF
+		j.Side = &s
+		j.OrdType = &ot
+		j.TIF = &tif
+	} else if hasTerms {
+		ot := o.OrdType
+		tif := o.TIF
+		j.OrdType = &ot
+		j.TIF = &tif
+	}
+	return json.Marshal(j)
+}
+
 // ApplyOutcome summarizes the result of a transition call.
 type ApplyOutcome struct {
 	Kind           uint8
@@ -466,6 +505,18 @@ func payloadSpanStr(p *[104]byte, off int, arena string) string {
 		return ""
 	}
 	return arena[start:end]
+}
+
+func eventTermsOrdTypeAndTIF(raw string) (OrdType, TimeInForce, bool) {
+	need := int(unsafe.Sizeof(C.ordstate_event_terms_t{}))
+	if len(raw) < need {
+		return 0, 0, false
+	}
+	sz := uint32(raw[0]) | uint32(raw[1])<<8 | uint32(raw[2])<<16 | uint32(raw[3])<<24
+	if sz != uint32(need) {
+		return 0, 0, false
+	}
+	return OrdType(raw[4]), TimeInForce(raw[5]), true
 }
 
 func decodeEventTermsBytes(raw string) (EventTerms, bool) {
@@ -582,6 +633,10 @@ func decodeOutputPayload(out *Output, p *[104]byte, arena string) {
 				out.RestatementReason = ExecRestatementReason(p[84])
 			}
 			out.rawEventTerms = payloadSpanStr(p, 88, arena)
+			if ot, tif, ok := eventTermsOrdTypeAndTIF(out.rawEventTerms); ok {
+				out.OrdType = ot
+				out.TIF = tif
+			}
 		case EffectEmitCancelReject:
 			out.ClOrdID = payloadSpanStr(p, 0, arena)
 			out.OrigClOrdID = payloadSpanStr(p, 8, arena)
