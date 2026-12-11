@@ -57,6 +57,7 @@ class OrderView:
     stop_px: Optional[Price]
     display_qty: Optional[Qty]
     min_qty: Optional[Qty]
+    price_spec: Optional[dict[str, Any]]
     cum_executed: Qty
     cum_accounted: Qty
     cum_reported: Qty
@@ -68,6 +69,60 @@ class OrderView:
     history_incomplete: bool
     has_pending_cancel: bool
     has_pending_replace: bool
+    user_data: int
+
+class OrderSnapshot:
+    side: str
+    ord_type: str
+    tif: str
+    ack: str
+    closure: str
+    is_triggered: bool
+    exec_inst: int
+    order_qty: Qty
+    cum_qty: Qty
+    leaves_qty: Optional[Qty]
+    limit_px: Optional[Price]
+    stop_px: Optional[Price]
+    avg_px: Optional[Price]
+    expire_at: Optional[int]
+    price_spec: Optional[dict[str, Any]]
+    def __init__(
+        self,
+        side: str,
+        ord_type: str,
+        tif: str,
+        order_qty: Qty,
+        cum_qty: Qty,
+        ack: str = "acknowledged",
+        closure: str = "open",
+        is_triggered: bool = False,
+        exec_inst: int = 0,
+        limit_px: Optional[Price] = None,
+        stop_px: Optional[Price] = None,
+        display_qty: Optional[Qty] = None,
+        min_qty: Optional[Qty] = None,
+        price_spec: Optional[dict[str, Any]] = None,
+        expire_at: Optional[int] = None,
+        leaves_qty: Optional[Qty] = None,
+        avg_px: Optional[Price] = None,
+        reported_status: Optional[str] = None,
+    ) -> None: ...
+
+class VenueOrderSnapshot:
+    instrument_id: str
+    active_cl_ord_id: str
+    active_venue_order_id: Optional[str]
+    side: str
+    ord_type: str
+    tif: str
+    ack: str
+    closure: str
+    order_qty: Qty
+    cum_executed: Qty
+    limit_px: Optional[Price]
+    stop_px: Optional[Price]
+    expire_at: Optional[int]
     user_data: int
 
 class VenueRegistry:
@@ -82,6 +137,9 @@ class VenueRegistry:
     def resolve_cl_ord_id(self, cl_ord_id: str) -> Optional[int]: ...
     def resolve_venue_order_id(self, venue_order_id: str) -> Optional[int]: ...
     def get_order(self, order_key: int) -> OrderView: ...
+    def iter_orders(self) -> list[int]: ...
+    def export_order(self, order_key: int) -> VenueOrderSnapshot: ...
+    def import_order(self, snapshot: VenueOrderSnapshot, ts: int) -> dict[str, Any]: ...
     def client_new_order(
         self,
         cl_ord_id: str,
@@ -101,6 +159,7 @@ class VenueRegistry:
         term_price_scale: Optional[int] = None,
         term_qty_scale: Optional[int] = None,
         user_data: int = 0,
+        price_spec: Optional[dict[str, Any]] = None,
     ) -> dict[str, Any]: ...
     def engine_accept_new(
         self, order_key: int, exec_id: str, venue_order_id: str, ts: int
@@ -152,6 +211,35 @@ class VenueRegistry:
         new_venue_order_id: Optional[str] = None,
         ts: int = 0,
     ) -> dict[str, Any]: ...
+    def engine_reject_replace(
+        self,
+        order_key: int,
+        req_cl_ord_id: str,
+        reason: str = "other",
+        venue_code: int = 0,
+        ts: int = 0,
+    ) -> dict[str, Any]: ...
+    def engine_bust(
+        self,
+        order_key: int,
+        exec_id: str,
+        exec_ref_id: str,
+        ts: int,
+        reopen: bool = False,
+    ) -> dict[str, Any]: ...
+    def engine_correct(
+        self,
+        order_key: int,
+        exec_id: str,
+        exec_ref_id: str,
+        new_qty: Qty,
+        new_px: Price,
+        ts: int,
+        reopen: bool = False,
+    ) -> dict[str, Any]: ...
+    def venue_timer(
+        self, order_key: int, deadline_rev: int, now: int
+    ) -> dict[str, Any]: ...
     def engine_trigger_stop(
         self,
         order_key: int,
@@ -190,6 +278,8 @@ class ClientRegistry:
     def resolve_cl_ord_id(self, cl_ord_id: str) -> Optional[int]: ...
     def resolve_venue_order_id(self, venue_order_id: str) -> Optional[int]: ...
     def get_order(self, order_key: int) -> OrderView: ...
+    def iter_orders(self) -> list[int]: ...
+    def export_order(self, order_key: int) -> OrderSnapshot: ...
     def send_new(
         self,
         cl_ord_id: str,
@@ -208,6 +298,7 @@ class ClientRegistry:
         term_price_scale: Optional[int] = None,
         term_qty_scale: Optional[int] = None,
         user_data: int = 0,
+        price_spec: Optional[dict[str, Any]] = None,
     ) -> dict[str, Any]: ...
     def on_ack_new(
         self,
@@ -270,5 +361,105 @@ class ClientRegistry:
         new_stop_px: Optional[Price] = None,
         new_venue_order_id: Optional[str] = None,
         resets_cum_baseline: bool = False,
+    ) -> dict[str, Any]: ...
+    def on_expired(
+        self,
+        order_key: int,
+        ts: int,
+        cl_ord_id: Optional[str] = None,
+        venue_order_id: Optional[str] = None,
+        reported_cum: Optional[Qty] = None,
+    ) -> dict[str, Any]: ...
+    def on_cancel_reject(
+        self,
+        order_key: int,
+        req_cl_ord_id: str,
+        ts: int,
+        response_to: str,
+        reason: str = "other",
+        venue_code: int = 0,
+        cl_ord_id: Optional[str] = None,
+        venue_order_id: Optional[str] = None,
+        reported_status: Optional[str] = None,
+    ) -> dict[str, Any]: ...
+    def on_restated(
+        self,
+        order_key: int,
+        ts: int,
+        restatement_reason: str = "other",
+        triggered: bool = False,
+        new_qty: Optional[Qty] = None,
+        new_limit_px: Optional[Price] = None,
+        new_stop_px: Optional[Price] = None,
+        cl_ord_id: Optional[str] = None,
+        venue_order_id: Optional[str] = None,
+        reported_status: Optional[str] = None,
+    ) -> dict[str, Any]: ...
+    def on_trade_cancel(
+        self,
+        order_key: int,
+        exec_id: str,
+        exec_ref_id: str,
+        ts: int,
+        rev_num: Optional[int] = None,
+        reported_cum: Optional[Qty] = None,
+        reported_leaves: Optional[Qty] = None,
+        reported_status: Optional[str] = None,
+        cl_ord_id: Optional[str] = None,
+        venue_order_id: Optional[str] = None,
+        freshness_proven: bool = False,
+        predecessor_proven: bool = False,
+    ) -> dict[str, Any]: ...
+    def on_trade_correct(
+        self,
+        order_key: int,
+        exec_id: str,
+        exec_ref_id: str,
+        new_qty: Qty,
+        new_px: Price,
+        ts: int,
+        rev_num: Optional[int] = None,
+        reported_cum: Optional[Qty] = None,
+        reported_leaves: Optional[Qty] = None,
+        reported_status: Optional[str] = None,
+        cl_ord_id: Optional[str] = None,
+        venue_order_id: Optional[str] = None,
+        freshness_proven: bool = False,
+        predecessor_proven: bool = False,
+    ) -> dict[str, Any]: ...
+    def on_order_snapshot(
+        self,
+        order_key: int,
+        snapshot: OrderSnapshot,
+        ts: int,
+        authoritative: bool,
+        cutover_proven: bool = False,
+        cl_ord_id: Optional[str] = None,
+        venue_order_id: Optional[str] = None,
+        resolved_cancel_req_id: Optional[str] = None,
+        resolved_replace_req_id: Optional[str] = None,
+    ) -> dict[str, Any]: ...
+    def adopt_order(
+        self,
+        instrument_id: str,
+        snapshot: OrderSnapshot,
+        ts: int,
+        cl_ord_id: Optional[str] = None,
+        venue_order_id: Optional[str] = None,
+        user_data: int = 0,
+    ) -> dict[str, Any]: ...
+    def client_timer(
+        self, order_key: int, deadline_rev: int, now: int
+    ) -> dict[str, Any]: ...
+    def send_failed(
+        self, req_cl_ord_id: str, ts: int, reason: str = "other"
+    ) -> dict[str, Any]: ...
+    def send_ambiguous(self, req_cl_ord_id: str, ts: int) -> dict[str, Any]: ...
+    def order_not_found(
+        self,
+        order_key: int,
+        req_cl_ord_id: str,
+        ts: int,
+        after_completed_send: bool = False,
     ) -> dict[str, Any]: ...
     def purge_order(self, order_key: int, ts: int) -> dict[str, Any]: ...

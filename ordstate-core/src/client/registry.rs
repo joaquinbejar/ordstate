@@ -16,7 +16,7 @@ use crate::state::ledger::{
     check_freshness_barrier,
 };
 use crate::state::order::{OrderState, OrderView, PendingCancel, PendingReplace};
-use crate::storage::alias_index::AliasIndex;
+use crate::storage::alias_index::{AliasIndex, AliasOp};
 use crate::storage::slab::Slab;
 use crate::types::config::RegistryConfig;
 use crate::types::enums::{
@@ -835,6 +835,13 @@ impl ClientRegistry {
     pub fn check_invariants(&self) -> Result<(), OrdstateError> {
         for (key, order) in self.slab.iter() {
             check_client_order_invariants(order)?;
+            if self.aliases.has_active_cl_ord_id(key)
+                && self.aliases.resolve_cl_ord_id(&order.active_cl_ord_id) != Some(key)
+            {
+                return Err(OrdstateError::validation(
+                    "active ClOrdId missing from client alias index",
+                ));
+            }
             if !order.history_incomplete {
                 let expected = self
                     .ledger
@@ -915,40 +922,57 @@ impl ClientRegistry {
         }))
     }
 
+    fn preflight_alias_ops(
+        &self,
+        key: OrderKey,
+        order: &mut OrderState,
+        ops: &[AliasOp],
+        staged: &mut StagedOutputs<ClientOutput>,
+    ) -> Result<bool, OrdstateError> {
+        let cap_hit = self.aliases.would_exceed_capacity(key, ops);
+        if cap_hit {
+            order.needs_reconciliation = true;
+            // Respect the hard `MAX_OUTPUTS_PER_CALL` (8) ABI ceiling: in the worst-case
+            // `OnOrderSnapshot` path (7 or 8 outputs already staged), fold the secondary
+            // `ReconciliationRequired` (and, at 8/8 where `QueryOrder` is already staged,
+            // `AliasCapacityExceeded`) rather than returning an unrecoverable `BufferTooSmall`.
+            if staged.remaining() >= 1 {
+                staged.push(ClientOutput::AliasCapacityExceeded { order_key: key })?;
+            }
+            if staged.remaining() >= 1 {
+                staged.push(ClientOutput::ReconciliationRequired {
+                    order_key: key,
+                    reason: ReconcileReason::AliasCapacityExceeded,
+                })?;
+            }
+        }
+        Ok(cap_hit)
+    }
+
     fn preflight_fact_aliases(
         &self,
         key: OrderKey,
         order: &mut OrderState,
         cl_ord_id: Option<ClOrdId>,
         venue_order_id: Option<VenueOrderId>,
-        extra_venue_needed: usize,
         staged: &mut StagedOutputs<ClientOutput>,
-    ) -> Result<(), OrdstateError> {
-        let mut cap_hit = false;
+    ) -> Result<bool, OrdstateError> {
+        let mut ops = [AliasOp::RetirePendingCancel; 2];
+        let mut len = 0usize;
         if let Some(vid) = venue_order_id
             && (order.active_venue_order_id.is_none() || order.active_venue_order_id != Some(vid))
-            && self.aliases.resolve_venue_order_id(&vid).is_none()
-            && !self
-                .aliases
-                .has_venue_capacity(1usize.saturating_add(extra_venue_needed))
+            && let Some(slot) = ops.get_mut(len)
         {
-            cap_hit = true;
+            *slot = AliasOp::BindVenue(vid);
+            len += 1;
         }
         if let Some(cl) = cl_ord_id
-            && self.aliases.resolve_cl_ord_id(&cl).is_none()
-            && !self.aliases.has_cl_capacity(1)
+            && let Some(slot) = ops.get_mut(len)
         {
-            cap_hit = true;
+            *slot = AliasOp::BindExtraCl(cl);
+            len += 1;
         }
-        if cap_hit {
-            order.needs_reconciliation = true;
-            staged.push(ClientOutput::AliasCapacityExceeded { order_key: key })?;
-            staged.push(ClientOutput::ReconciliationRequired {
-                order_key: key,
-                reason: ReconcileReason::AliasCapacityExceeded,
-            })?;
-        }
-        Ok(())
+        self.preflight_alias_ops(key, order, ops.get(..len).unwrap_or(&[]), staged)
     }
 
     fn commit_fact_aliases(
@@ -957,17 +981,30 @@ impl ClientRegistry {
         order: &mut OrderState,
         cl_ord_id: Option<ClOrdId>,
         venue_order_id: Option<VenueOrderId>,
-    ) {
+    ) -> bool {
+        let mut cap_hit = false;
         if let Some(vid) = venue_order_id
             && (order.active_venue_order_id.is_none() || order.active_venue_order_id != Some(vid))
-            && self.aliases.bind_venue_order_id(key, vid).is_ok()
-            && order.active_venue_order_id.is_none()
         {
-            order.active_venue_order_id = Some(vid);
+            match self.aliases.bind_venue_order_id(key, vid) {
+                Ok(()) => {
+                    if order.active_venue_order_id.is_none() {
+                        order.active_venue_order_id = Some(vid);
+                    }
+                }
+                Err(StorageError::CapacityExceeded { .. }) => cap_hit = true,
+                Err(_) => {}
+            }
         }
-        if let Some(cl) = cl_ord_id {
-            let _ = self.aliases.bind_extra_cl_ord_id(key, cl);
+        if let Some(cl) = cl_ord_id
+            && matches!(
+                self.aliases.bind_extra_cl_ord_id(key, cl),
+                Err(StorageError::CapacityExceeded { .. })
+            )
+        {
+            cap_hit = true;
         }
+        cap_hit
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1650,9 +1687,11 @@ impl ClientRegistry {
         if wm == WatermarkOrder::ApplyFull {
             advance_watermark(&mut next.last_lifecycle_boundary, obs_boundary);
         }
-        self.preflight_fact_aliases(key, &mut next, cl_ord_id, venue_order_id, 0, &mut staged)?;
+        let preflight_hit =
+            self.preflight_fact_aliases(key, &mut next, cl_ord_id, venue_order_id, &mut staged)?;
         let written = self.flush_outputs(&staged, out_buf)?;
-        self.commit_fact_aliases(key, &mut next, cl_ord_id, venue_order_id);
+        let commit_hit = self.commit_fact_aliases(key, &mut next, cl_ord_id, venue_order_id);
+        debug_assert_eq!(preflight_hit, commit_hit);
         *self.slab.get_mut(key)? = next;
 
         Ok(ApplyResult {
@@ -1986,9 +2025,11 @@ impl ClientRegistry {
             })?;
         }
 
-        self.preflight_fact_aliases(key, &mut next, cl_ord_id, venue_order_id, 0, &mut staged)?;
+        let preflight_hit =
+            self.preflight_fact_aliases(key, &mut next, cl_ord_id, venue_order_id, &mut staged)?;
         let written = self.flush_outputs(&staged, out_buf)?;
-        self.commit_fact_aliases(key, &mut next, cl_ord_id, venue_order_id);
+        let commit_hit = self.commit_fact_aliases(key, &mut next, cl_ord_id, venue_order_id);
+        debug_assert_eq!(preflight_hit, commit_hit);
 
         // Commit widening & ledger allocation (non-preflight fallback on client).
         if q_delta > 0 {
@@ -2178,9 +2219,11 @@ impl ClientRegistry {
             }
         }
 
-        self.preflight_fact_aliases(key, &mut next, cl_ord_id, venue_order_id, 0, &mut staged)?;
+        let preflight_hit =
+            self.preflight_fact_aliases(key, &mut next, cl_ord_id, venue_order_id, &mut staged)?;
         let written = self.flush_outputs(&staged, out_buf)?;
-        self.commit_fact_aliases(key, &mut next, cl_ord_id, venue_order_id);
+        let commit_hit = self.commit_fact_aliases(key, &mut next, cl_ord_id, venue_order_id);
+        debug_assert_eq!(preflight_hit, commit_hit);
 
         if had_pc {
             self.aliases.retire_pending_cancel(key);
@@ -2304,13 +2347,6 @@ impl ClientRegistry {
         if matched_pending {
             next.pending_replace = None;
         }
-        let mut extra_venue_needed = 0usize;
-        if let Some(vid) = new_venue_order_id {
-            if self.aliases.resolve_venue_order_id(&vid).is_none() {
-                extra_venue_needed = 1;
-            }
-            next.active_venue_order_id = Some(vid);
-        }
         let mut rotate_req_cl: Option<ClOrdId> = None;
         let mut retire_pr = false;
 
@@ -2405,7 +2441,6 @@ impl ClientRegistry {
                     next.price_spec = res_spec;
                     if let Some(req) = req_cl_ord_id {
                         rotate_req_cl = Some(req);
-                        next.active_cl_ord_id = req;
                     }
                     if resets_cum_baseline {
                         next.cum_baseline = next.cum_reported;
@@ -2468,25 +2503,67 @@ impl ClientRegistry {
             })?;
         }
 
-        self.preflight_fact_aliases(
+        let mut alias_ops = [AliasOp::RetirePendingCancel; 5];
+        let mut alias_ops_len = 0usize;
+        if let Some(vid) = new_venue_order_id
+            && let Some(slot) = alias_ops.get_mut(alias_ops_len)
+        {
+            *slot = AliasOp::BindVenue(vid);
+            alias_ops_len += 1;
+        }
+        if let Some(req) = rotate_req_cl
+            && let Some(slot) = alias_ops.get_mut(alias_ops_len)
+        {
+            *slot = AliasOp::RotateActiveCl(req);
+            alias_ops_len += 1;
+        }
+        if retire_pr && let Some(slot) = alias_ops.get_mut(alias_ops_len) {
+            *slot = AliasOp::RetirePendingReplace;
+            alias_ops_len += 1;
+        }
+        if let Some(vid) = venue_order_id
+            && new_venue_order_id != Some(vid)
+            && (next.active_venue_order_id.is_none() || next.active_venue_order_id != Some(vid))
+            && let Some(slot) = alias_ops.get_mut(alias_ops_len)
+        {
+            *slot = AliasOp::BindVenue(vid);
+            alias_ops_len += 1;
+        }
+        if let Some(cl) = cl_ord_id
+            && let Some(slot) = alias_ops.get_mut(alias_ops_len)
+        {
+            *slot = AliasOp::BindExtraCl(cl);
+            alias_ops_len += 1;
+        }
+        let preflight_hit = self.preflight_alias_ops(
             key,
             &mut next,
-            cl_ord_id,
-            venue_order_id,
-            extra_venue_needed,
+            alias_ops.get(..alias_ops_len).unwrap_or(&[]),
             &mut staged,
         )?;
         let written = self.flush_outputs(&staged, out_buf)?;
+        let mut commit_hit = false;
         if let Some(vid) = new_venue_order_id {
-            let _ = self.aliases.bind_venue_order_id(key, vid);
+            match self.aliases.bind_venue_order_id(key, vid) {
+                Ok(()) => next.active_venue_order_id = Some(vid),
+                Err(StorageError::CapacityExceeded { .. }) => commit_hit = true,
+                Err(_) => {}
+            }
         }
         if let Some(req) = rotate_req_cl {
-            let _ = self.aliases.rotate_active_cl_ord_id(key, req);
+            match self.aliases.rotate_active_cl_ord_id(key, req) {
+                Ok(()) => next.active_cl_ord_id = req,
+                Err(StorageError::CapacityExceeded { .. }) => commit_hit = true,
+                Err(_) => {}
+            }
         }
         if retire_pr {
             self.aliases.retire_pending_replace(key);
         }
-        self.commit_fact_aliases(key, &mut next, cl_ord_id, venue_order_id);
+        if self.commit_fact_aliases(key, &mut next, cl_ord_id, venue_order_id) {
+            commit_hit = true;
+        }
+        debug_assert_eq!(preflight_hit, commit_hit);
         *self.slab.get_mut(key)? = next;
 
         Ok(ApplyResult {
@@ -2604,9 +2681,11 @@ impl ClientRegistry {
                 })?;
             }
         }
-        self.preflight_fact_aliases(key, &mut next, cl_ord_id, venue_order_id, 0, &mut staged)?;
+        let preflight_hit =
+            self.preflight_fact_aliases(key, &mut next, cl_ord_id, venue_order_id, &mut staged)?;
         let written = self.flush_outputs(&staged, out_buf)?;
-        self.commit_fact_aliases(key, &mut next, cl_ord_id, venue_order_id);
+        let commit_hit = self.commit_fact_aliases(key, &mut next, cl_ord_id, venue_order_id);
+        debug_assert_eq!(preflight_hit, commit_hit);
 
         if had_pc {
             self.aliases.retire_pending_cancel(key);
@@ -2914,9 +2993,11 @@ impl ClientRegistry {
         if life_wm == WatermarkOrder::ApplyFull {
             advance_watermark(&mut next.last_lifecycle_boundary, obs_boundary);
         }
-        self.preflight_fact_aliases(key, &mut next, cl_ord_id, venue_order_id, 0, &mut staged)?;
+        let preflight_hit =
+            self.preflight_fact_aliases(key, &mut next, cl_ord_id, venue_order_id, &mut staged)?;
         let written = self.flush_outputs(&staged, out_buf)?;
-        self.commit_fact_aliases(key, &mut next, cl_ord_id, venue_order_id);
+        let commit_hit = self.commit_fact_aliases(key, &mut next, cl_ord_id, venue_order_id);
+        debug_assert_eq!(preflight_hit, commit_hit);
         *self.slab.get_mut(key)? = next;
 
         Ok(ApplyResult {
@@ -3103,9 +3184,11 @@ impl ClientRegistry {
             reported_leaves,
             &mut staged,
         )?;
-        self.preflight_fact_aliases(key, &mut next, cl_ord_id, venue_order_id, 0, &mut staged)?;
+        let preflight_hit =
+            self.preflight_fact_aliases(key, &mut next, cl_ord_id, venue_order_id, &mut staged)?;
         let written = self.flush_outputs(&staged, out_buf)?;
-        self.commit_fact_aliases(key, &mut next, cl_ord_id, venue_order_id);
+        let commit_hit = self.commit_fact_aliases(key, &mut next, cl_ord_id, venue_order_id);
+        debug_assert_eq!(preflight_hit, commit_hit);
         if had_pc {
             self.aliases.retire_pending_cancel(key);
         }
@@ -3403,9 +3486,11 @@ impl ClientRegistry {
             reported_leaves,
             &mut staged,
         )?;
-        self.preflight_fact_aliases(key, &mut next, cl_ord_id, venue_order_id, 0, &mut staged)?;
+        let preflight_hit =
+            self.preflight_fact_aliases(key, &mut next, cl_ord_id, venue_order_id, &mut staged)?;
         let written = self.flush_outputs(&staged, out_buf)?;
-        self.commit_fact_aliases(key, &mut next, cl_ord_id, venue_order_id);
+        let commit_hit = self.commit_fact_aliases(key, &mut next, cl_ord_id, venue_order_id);
+        debug_assert_eq!(preflight_hit, commit_hit);
         if had_pc {
             self.aliases.retire_pending_cancel(key);
         }
@@ -3848,9 +3933,11 @@ impl ClientRegistry {
             })?;
         }
 
-        self.preflight_fact_aliases(key, &mut next, cl_ord_id, venue_order_id, 0, &mut staged)?;
+        let preflight_hit =
+            self.preflight_fact_aliases(key, &mut next, cl_ord_id, venue_order_id, &mut staged)?;
         let written = self.flush_outputs(&staged, out_buf)?;
-        self.commit_fact_aliases(key, &mut next, cl_ord_id, venue_order_id);
+        let commit_hit = self.commit_fact_aliases(key, &mut next, cl_ord_id, venue_order_id);
+        debug_assert_eq!(preflight_hit, commit_hit);
         if has_proven_inclusion {
             if let Some(vid) = venue_order_id
                 && self.aliases.resolve_venue_order_id(&vid) == Some(key)

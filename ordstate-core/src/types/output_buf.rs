@@ -60,6 +60,13 @@ impl<T: Copy> StagedOutputs<T> {
         self.len
     }
 
+    /// Returns the number of remaining free slots in the staging buffer.
+    #[inline]
+    #[must_use]
+    pub const fn remaining(&self) -> usize {
+        MAX_OUTPUTS_PER_CALL.saturating_sub(self.len)
+    }
+
     /// Returns `true` if no outputs are staged.
     #[inline]
     #[must_use]
@@ -173,8 +180,8 @@ impl<T: Copy> StagedOutputs<T> {
         self.items.iter().take(self.len).flatten()
     }
 
-    /// Writes a single output directly into `dst[0]` without constructing an
-    /// 8-slot stack staging array.
+    /// Writes a single output directly into `dst[0]` without constructing a
+    /// full stack staging array.
     ///
     /// # Errors
     /// Returns [`StorageError::BufferTooSmall`] if `dst.is_empty()`.
