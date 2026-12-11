@@ -2324,27 +2324,9 @@ impl ClientRegistry {
                 Err(e)
             }
         });
-        let (mut next, q_delta, rescaled_rc, rescaled_rl) = match widened_res {
-            Ok(v) => v,
-            Err(_) => {
-                let mut staged = StagedOutputs::new();
-                staged.push(ClientOutput::NumericOverflow { order_key: key })?;
-                staged.push(ClientOutput::ReconciliationRequired {
-                    order_key: key,
-                    reason: ReconcileReason::NumericOverflow,
-                })?;
-                staged.push(ClientOutput::QueryOrder {
-                    order_key: key,
-                    reason: QueryReason::ReconciliationRequired,
-                })?;
-                let written = self.flush_outputs(&staged, out_buf)?;
-                self.slab.get_mut(key)?.needs_reconciliation = true;
-                return Ok(ApplyResult {
-                    key: Some(key),
-                    outcome: Outcome::Applied,
-                    outputs_written: written,
-                });
-            }
+        let (mut next, q_delta, rescaled_rc, rescaled_rl, reported_overflow) = match widened_res {
+            Ok((cand, qd, rc, rl)) => (cand, qd, rc, rl, false),
+            Err(_) => (next, 0, None, None, true),
         };
         if let Some(total_rc) = rescaled_rc {
             next.cum_reported = total_rc;
@@ -2374,6 +2356,19 @@ impl ClientRegistry {
             staged.push(ClientOutput::ReconciliationRequired {
                 order_key: key,
                 reason: ReconcileReason::UnexpectedFactOnClosed,
+            })?;
+        }
+
+        if reported_overflow {
+            next.needs_reconciliation = true;
+            staged.push(ClientOutput::NumericOverflow { order_key: key })?;
+            staged.push(ClientOutput::ReconciliationRequired {
+                order_key: key,
+                reason: ReconcileReason::NumericOverflow,
+            })?;
+            staged.push(ClientOutput::QueryOrder {
+                order_key: key,
+                reason: QueryReason::ReconciliationRequired,
             })?;
         }
 
@@ -2875,27 +2870,9 @@ impl ClientRegistry {
                 Err(e)
             }
         });
-        let (mut next, q_delta, rescaled_rc) = match widened_res {
-            Ok(v) => v,
-            Err(_) => {
-                let mut staged = StagedOutputs::new();
-                staged.push(ClientOutput::NumericOverflow { order_key: key })?;
-                staged.push(ClientOutput::ReconciliationRequired {
-                    order_key: key,
-                    reason: ReconcileReason::NumericOverflow,
-                })?;
-                staged.push(ClientOutput::QueryOrder {
-                    order_key: key,
-                    reason: QueryReason::ReconciliationRequired,
-                })?;
-                let written = self.flush_outputs(&staged, out_buf)?;
-                self.slab.get_mut(key)?.needs_reconciliation = true;
-                return Ok(ApplyResult {
-                    key: Some(key),
-                    outcome: Outcome::Applied,
-                    outputs_written: written,
-                });
-            }
+        let (mut next, q_delta, rescaled_rc, reported_overflow) = match widened_res {
+            Ok((cand, qd, rc)) => (cand, qd, rc, false),
+            Err(_) => (next, 0, None, true),
         };
         if let Some(total_rc) = rescaled_rc {
             next.cum_reported = total_rc;
@@ -2925,6 +2902,19 @@ impl ClientRegistry {
             staged.push(ClientOutput::ReconciliationRequired {
                 order_key: key,
                 reason: ReconcileReason::UnexpectedFactOnClosed,
+            })?;
+        }
+
+        if reported_overflow {
+            next.needs_reconciliation = true;
+            staged.push(ClientOutput::NumericOverflow { order_key: key })?;
+            staged.push(ClientOutput::ReconciliationRequired {
+                order_key: key,
+                reason: ReconcileReason::NumericOverflow,
+            })?;
+            staged.push(ClientOutput::QueryOrder {
+                order_key: key,
+                reason: QueryReason::ReconciliationRequired,
             })?;
         }
 
@@ -3923,6 +3913,19 @@ impl ClientRegistry {
             staged.push(ClientOutput::Gap {
                 order_key: key,
                 missing_qty: Qty::try_new(new_missing.get(), next.acct_qty_scale)?,
+            })?;
+        }
+        if scaled_cmp_i64(
+            next.cum_accounted.get(),
+            next.acct_qty_scale,
+            next.order_qty.get(),
+            next.accepted_qty_scale,
+        ) == Ordering::Greater
+        {
+            staged.push(ClientOutput::Overfill {
+                order_key: key,
+                cum_qty: Qty::try_new(next.cum_accounted.get(), next.acct_qty_scale)?,
+                order_qty: Qty::try_new(next.order_qty.get(), next.accepted_qty_scale)?,
             })?;
         }
         let (had_pc, had_pr) = apply_correction_reported_status(
