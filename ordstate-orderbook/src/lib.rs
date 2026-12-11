@@ -2604,7 +2604,33 @@ impl OrderBookVenue {
                                     self.qty_scale,
                                 ) {
                                     Some(rem) => clamp_child_spec_to_qty(&mut spec, rem),
-                                    None => continue,
+                                    None => {
+                                        // Nothing remains for this exit to protect: inform the
+                                        // orchestrator rather than silently dropping SubmitOrder so
+                                        // the group reaches its terminal status and can be purged
+                                        // (#147).
+                                        if let Ok(cancel_step) =
+                                            self.contingent.cancel_group(group_id, action_ts)
+                                        {
+                                            all_c_events.extend(cancel_step.events);
+                                            for cxl_action in cancel_step.actions {
+                                                if let ContingentAction::CancelOrder {
+                                                    order_key,
+                                                    ts: cxl_ts,
+                                                    ..
+                                                } = cxl_action
+                                                    && self
+                                                        .cancel_order_unsolicited(order_key, cxl_ts)
+                                                        .is_ok()
+                                                {
+                                                    work.push_back(CascadeWork::OrderKey(
+                                                        order_key,
+                                                    ));
+                                                }
+                                            }
+                                        }
+                                        continue;
+                                    }
                                 }
                             }
                         }

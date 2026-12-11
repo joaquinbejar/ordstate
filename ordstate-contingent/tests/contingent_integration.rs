@@ -4845,3 +4845,445 @@ fn issue_140_canceling_sibling_resizes_and_busts_per_target_budget_and_oversized
         );
     }
 }
+
+#[test]
+fn issue_147_orchestrator_bracket_events_canceling_sibling_and_no_contradictory_resize() {
+    let mut reg = ClientRegistry::try_new(RegistryConfig::for_orders(128, [0xA7; 16]))
+        .expect("create registry");
+    let mut ts = 1u64;
+
+    // 1. Unbound sibling disarmed when first exit closes covering/exceeding entry (#147 #1).
+    for (fill_qty, expected_status, tag) in [
+        (12i64, GroupStatus::UnprotectedPosition, "1A"),
+        (10i64, GroupStatus::Completed, "1B"),
+    ] {
+        let mut orch = ContingentOrchestrator::new();
+        let e = client_send_and_ack(
+            &mut reg,
+            &limit_spec(&format!("E147-{tag}"), Side::Buy, 10, 10_000),
+            &format!("VE147-{tag}"),
+            ts,
+            ts + 1,
+        );
+        ts += 2;
+        let g = orch
+            .register_bracket(
+                e,
+                limit_spec(&format!("TP147-{tag}"), Side::Sell, 20, 10_500),
+                limit_spec(&format!("SL147-{tag}"), Side::Sell, 20, 9_500),
+                TriggerPolicy::OnFullFill,
+                OcoCancelPolicy::OnFullFill,
+            )
+            .expect("register bracket");
+        client_fill(&mut reg, e, &format!("EX147-{tag}-E"), 10, 10_000, ts);
+        let trig = step_client(&mut orch, &reg, e, ts);
+        ts += 1;
+        let tp_spec = match &trig.actions[0] {
+            ContingentAction::SubmitOrder { spec, .. } => **spec,
+            other => panic!("expected TP SubmitOrder, got {other:?}"),
+        };
+        let tp = client_send_and_ack(&mut reg, &tp_spec, &format!("VTP147-{tag}"), ts, ts + 1);
+        ts += 2;
+        orch.bind_triggered_leg(g, LegRole::TakeProfit, tp)
+            .expect("bind tp");
+
+        // TP fills `fill_qty` (out of 20) and is canceled while SL is still unbound.
+        client_fill(
+            &mut reg,
+            tp,
+            &format!("EX147-{tag}-TP"),
+            fill_qty,
+            9_900,
+            ts,
+        );
+        client_send_and_ack_cancel(
+            &mut reg,
+            tp,
+            ClOrdId::try_new(format!("CXL147-{tag}-TP").as_bytes()).unwrap(),
+            ts + 1,
+            ts + 2,
+        );
+        let step = step_client(&mut orch, &reg, tp, ts + 2);
+        ts += 3;
+
+        let grp = orch.get_group(g).expect("g");
+        assert_eq!(grp.status, expected_status, "case {tag}: {step:?}");
+        assert!(grp.legs[2].is_terminal(), "unbound SL must be disarmed");
+        assert_eq!(grp.legs[2].order_key, None);
+        orch.purge_terminal_group(g)
+            .expect("terminal group must be purgeable");
+    }
+
+    // 2. Oversized OnFullFill exit filling its blueprint emits NO UnprotectedPosition before
+    //    GroupCompleted (#147 #2).
+    {
+        let mut orch = ContingentOrchestrator::with_config(OrchestratorConfig {
+            id_prefix: String::from("c147-2"),
+            next_group_id: 1,
+            next_cancel_seq: 1,
+            max_cancel_retries: 3,
+        })
+        .expect("orch");
+        let e = client_send_and_ack(
+            &mut reg,
+            &limit_spec("E147-2", Side::Buy, 10, 10_000),
+            "VE147-2",
+            ts,
+            ts + 1,
+        );
+        ts += 2;
+        let g = orch
+            .register_bracket(
+                e,
+                limit_spec("TP147-2", Side::Sell, 20, 10_500),
+                limit_spec("SL147-2", Side::Sell, 20, 9_500),
+                TriggerPolicy::OnFullFill,
+                OcoCancelPolicy::OnFullFill,
+            )
+            .expect("register bracket");
+        client_fill(&mut reg, e, "EX147-2-E", 10, 10_000, ts);
+        let trig = step_client(&mut orch, &reg, e, ts);
+        ts += 1;
+        let tp_spec = match &trig.actions[0] {
+            ContingentAction::SubmitOrder { spec, .. } => **spec,
+            other => panic!("expected TP SubmitOrder, got {other:?}"),
+        };
+        let sl_spec = match &trig.actions[1] {
+            ContingentAction::SubmitOrder { spec, .. } => **spec,
+            other => panic!("expected SL SubmitOrder, got {other:?}"),
+        };
+        let tp = client_send_and_ack(&mut reg, &tp_spec, "VTP147-2", ts, ts + 1);
+        ts += 2;
+        let sl = client_send_and_ack(&mut reg, &sl_spec, "VSL147-2", ts, ts + 1);
+        ts += 2;
+        orch.bind_triggered_leg(g, LegRole::TakeProfit, tp)
+            .expect("bind tp");
+        orch.bind_triggered_leg(g, LegRole::StopLoss, sl)
+            .expect("bind sl");
+
+        client_fill(&mut reg, tp, "EX147-2-TP", 20, 10_500, ts);
+        let tp_done = step_client(&mut orch, &reg, tp, ts);
+        ts += 1;
+        assert!(
+            !tp_done
+                .events
+                .iter()
+                .any(|ev| matches!(ev, ContingentEvent::UnprotectedPosition { .. })),
+            "must NOT emit UnprotectedPosition before GroupCompleted: {:?}",
+            tp_done.events
+        );
+        assert_eq!(
+            orch.get_group(g).expect("g").status,
+            GroupStatus::CancelingSibling
+        );
+        let sl_cxl = match tp_done.actions[0] {
+            ContingentAction::CancelOrder {
+                role: LegRole::StopLoss,
+                req_cl_ord_id,
+                ..
+            } => req_cl_ord_id,
+            ref other => panic!("expected CancelOrder(StopLoss), got {other:?}"),
+        };
+        client_send_and_ack_cancel(&mut reg, sl, sl_cxl, ts, ts + 1);
+        let end = step_client(&mut orch, &reg, sl, ts + 1);
+        ts += 2;
+        assert_eq!(orch.get_group(g).expect("g").status, GroupStatus::Completed);
+        assert!(end.events.iter().any(
+            |ev| matches!(ev, ContingentEvent::GroupCompleted { group_id } if *group_id == g)
+        ));
+    }
+
+    // 3. No extra UnprotectedPosition before DualFillAnomaly (#147 #3).
+    {
+        let mut orch = ContingentOrchestrator::with_config(OrchestratorConfig {
+            id_prefix: String::from("c147-3"),
+            next_group_id: 1,
+            next_cancel_seq: 1,
+            max_cancel_retries: 3,
+        })
+        .expect("orch");
+        let e = client_send_and_ack(
+            &mut reg,
+            &limit_spec("E147-3", Side::Buy, 10, 10_000),
+            "VE147-3",
+            ts,
+            ts + 1,
+        );
+        ts += 2;
+        let g = orch
+            .register_bracket(
+                e,
+                limit_spec("TP147-3", Side::Sell, 10, 10_500),
+                limit_spec("SL147-3", Side::Sell, 10, 9_500),
+                TriggerPolicy::OnFullFill,
+                OcoCancelPolicy::OnFullFill,
+            )
+            .expect("register bracket");
+        client_fill(&mut reg, e, "EX147-3-E", 10, 10_000, ts);
+        let trig = step_client(&mut orch, &reg, e, ts);
+        ts += 1;
+        let tp_spec = match &trig.actions[0] {
+            ContingentAction::SubmitOrder { spec, .. } => **spec,
+            other => panic!("expected TP SubmitOrder, got {other:?}"),
+        };
+        let sl_spec = match &trig.actions[1] {
+            ContingentAction::SubmitOrder { spec, .. } => **spec,
+            other => panic!("expected SL SubmitOrder, got {other:?}"),
+        };
+        let tp = client_send_and_ack(&mut reg, &tp_spec, "VTP147-3", ts, ts + 1);
+        ts += 2;
+        let sl = client_send_and_ack(&mut reg, &sl_spec, "VSL147-3", ts, ts + 1);
+        ts += 2;
+        orch.bind_triggered_leg(g, LegRole::TakeProfit, tp)
+            .expect("bind tp");
+        orch.bind_triggered_leg(g, LegRole::StopLoss, sl)
+            .expect("bind sl");
+
+        // SL partially fills 2, then TP fills 10.
+        client_fill(&mut reg, sl, "EX147-3-SL", 2, 9_500, ts);
+        let _ = step_client(&mut orch, &reg, sl, ts);
+        ts += 1;
+        client_fill(&mut reg, tp, "EX147-3-TP", 10, 10_500, ts);
+        let tp_done = step_client(&mut orch, &reg, tp, ts);
+        ts += 1;
+        assert!(
+            !tp_done
+                .events
+                .iter()
+                .any(|ev| matches!(ev, ContingentEvent::UnprotectedPosition { .. })),
+            "must NOT emit UnprotectedPosition before DualFillAnomaly: {:?}",
+            tp_done.events
+        );
+        let sl_cxl = match tp_done.actions[0] {
+            ContingentAction::CancelOrder {
+                role: LegRole::StopLoss,
+                req_cl_ord_id,
+                ..
+            } => req_cl_ord_id,
+            ref other => panic!("expected CancelOrder(StopLoss), got {other:?}"),
+        };
+        client_send_and_ack_cancel(&mut reg, sl, sl_cxl, ts, ts + 1);
+        let end = step_client(&mut orch, &reg, sl, ts + 1);
+        ts += 2;
+        assert_eq!(
+            orch.get_group(g).expect("g").status,
+            GroupStatus::DualFillAnomaly
+        );
+        assert!(end.events.iter().any(
+            |ev| matches!(ev, ContingentEvent::DualFillAnomaly { group_id, .. } if *group_id == g)
+        ));
+    }
+
+    // 4. No ResizeOrder + CancelOrder for the same leg on on_cancel_rejected (#147 #4).
+    {
+        let mut orch = ContingentOrchestrator::with_config(OrchestratorConfig {
+            id_prefix: String::from("c147-4"),
+            next_group_id: 1,
+            next_cancel_seq: 1,
+            max_cancel_retries: 3,
+        })
+        .expect("orch");
+        let e = client_send_and_ack(
+            &mut reg,
+            &limit_spec("E147-4", Side::Buy, 30, 10_000),
+            "VE147-4",
+            ts,
+            ts + 1,
+        );
+        ts += 2;
+        let g = orch
+            .register_bracket(
+                e,
+                limit_spec("TP147-4", Side::Sell, 30, 10_500),
+                limit_spec("SL147-4", Side::Sell, 30, 9_500),
+                TriggerPolicy::OnFirstFill,
+                OcoCancelPolicy::OnFirstFill,
+            )
+            .expect("register bracket");
+
+        client_fill(&mut reg, e, "EX147-4-E1", 10, 10_000, ts);
+        let trig = step_client(&mut orch, &reg, e, ts);
+        ts += 1;
+        let tp_spec = match &trig.actions[0] {
+            ContingentAction::SubmitOrder { spec, .. } => **spec,
+            other => panic!("expected TP SubmitOrder, got {other:?}"),
+        };
+        let sl_spec = match &trig.actions[1] {
+            ContingentAction::SubmitOrder { spec, .. } => **spec,
+            other => panic!("expected SL SubmitOrder, got {other:?}"),
+        };
+        let tp = client_send_and_ack(&mut reg, &tp_spec, "VTP147-4", ts, ts + 1);
+        ts += 2;
+        let sl = client_send_and_ack(&mut reg, &sl_spec, "VSL147-4", ts, ts + 1);
+        ts += 2;
+        orch.bind_triggered_leg(g, LegRole::TakeProfit, tp)
+            .expect("bind tp");
+        orch.bind_triggered_leg(g, LegRole::StopLoss, sl)
+            .expect("bind sl");
+
+        // TP fills 3 -> CancelOrder(StopLoss), status = CancelingSibling.
+        client_fill(&mut reg, tp, "EX147-4-TP", 3, 10_500, ts);
+        let tp_step = step_client(&mut orch, &reg, tp, ts);
+        ts += 1;
+        assert!(tp_step.actions.iter().any(|act| matches!(
+            act,
+            ContingentAction::CancelOrder {
+                role: LegRole::StopLoss,
+                ..
+            }
+        )));
+        assert_eq!(
+            orch.get_group(g).expect("g").status,
+            GroupStatus::CancelingSibling
+        );
+
+        // Entry fills remaining 20 (total 30) -> ResizeOrder(TakeProfit, 30).
+        client_fill(&mut reg, e, "EX147-4-E2", 20, 10_000, ts);
+        let e2 = step_client(&mut orch, &reg, e, ts);
+        ts += 1;
+        assert!(e2.actions.iter().any(|act| matches!(
+            act,
+            ContingentAction::ResizeOrder {
+                role: LegRole::TakeProfit,
+                new_qty,
+                ..
+            } if *new_qty == nz_qty(30)
+        )));
+
+        // StopLoss cancel is rejected -> must ONLY re-emit CancelOrder(StopLoss),
+        // NEVER ResizeOrder(StopLoss, 30).
+        let rej = orch
+            .on_cancel_rejected(sl, Timestamp(ts))
+            .expect("cancel reject");
+        ts += 1;
+        assert!(
+            !rej.actions.iter().any(|act| matches!(
+                act,
+                ContingentAction::ResizeOrder {
+                    role: LegRole::StopLoss,
+                    ..
+                }
+            )),
+            "must NOT emit ResizeOrder for leg whose cancel is being retried: {:?}",
+            rej.actions
+        );
+        assert!(rej.actions.iter().any(|act| matches!(
+            act,
+            ContingentAction::CancelOrder {
+                role: LegRole::StopLoss,
+                ..
+            }
+        )));
+        let sl_leg = orch.get_group(g).expect("g").legs[2];
+        assert!(sl_leg.cancel_requested);
+        assert_eq!(sl_leg.resize_requested_qty, None);
+    }
+
+    // 5. Standard OnFullFill bracket reports GroupStatus::CancelingSibling across cancel
+    //    in-flight, cancel reject, and CancelFailed (#147 #5).
+    for (oco_policy, tag) in [
+        (OcoCancelPolicy::OnFullFill, "5A"),
+        (OcoCancelPolicy::OnFirstFill, "5B"),
+    ] {
+        let mut orch = ContingentOrchestrator::with_config(OrchestratorConfig {
+            id_prefix: format!("c147-{tag}"),
+            next_group_id: 1,
+            next_cancel_seq: 1,
+            max_cancel_retries: 1,
+        })
+        .expect("orch");
+        let e = client_send_and_ack(
+            &mut reg,
+            &limit_spec(&format!("E147-{tag}"), Side::Buy, 10, 10_000),
+            &format!("VE147-{tag}"),
+            ts,
+            ts + 1,
+        );
+        ts += 2;
+        let g = orch
+            .register_bracket(
+                e,
+                limit_spec(&format!("TP147-{tag}"), Side::Sell, 10, 10_500),
+                limit_spec(&format!("SL147-{tag}"), Side::Sell, 10, 9_500),
+                TriggerPolicy::OnFullFill,
+                oco_policy,
+            )
+            .expect("register bracket");
+        client_fill(&mut reg, e, &format!("EX147-{tag}-E"), 10, 10_000, ts);
+        let trig = step_client(&mut orch, &reg, e, ts);
+        ts += 1;
+        let tp_spec = match &trig.actions[0] {
+            ContingentAction::SubmitOrder { spec, .. } => **spec,
+            other => panic!("expected TP SubmitOrder, got {other:?}"),
+        };
+        let sl_spec = match &trig.actions[1] {
+            ContingentAction::SubmitOrder { spec, .. } => **spec,
+            other => panic!("expected SL SubmitOrder, got {other:?}"),
+        };
+        let tp = client_send_and_ack(&mut reg, &tp_spec, &format!("VTP147-{tag}"), ts, ts + 1);
+        ts += 2;
+        let sl = client_send_and_ack(&mut reg, &sl_spec, &format!("VSL147-{tag}"), ts, ts + 1);
+        ts += 2;
+        orch.bind_triggered_leg(g, LegRole::TakeProfit, tp)
+            .expect("bind tp");
+        orch.bind_triggered_leg(g, LegRole::StopLoss, sl)
+            .expect("bind sl");
+
+        client_fill(&mut reg, tp, &format!("EX147-{tag}-TP"), 10, 10_500, ts);
+        let tp_done = step_client(&mut orch, &reg, tp, ts);
+        ts += 1;
+        assert!(tp_done.actions.iter().any(|act| matches!(
+            act,
+            ContingentAction::CancelOrder {
+                role: LegRole::StopLoss,
+                ..
+            }
+        )));
+        assert_eq!(
+            orch.get_group(g).expect("g").status,
+            GroupStatus::CancelingSibling,
+            "case {tag}: must be CancelingSibling while SL cancel is in flight"
+        );
+
+        // First cancel reject -> retry, still CancelingSibling.
+        let r1 = orch
+            .on_cancel_rejected(sl, Timestamp(ts))
+            .expect("reject 1");
+        ts += 1;
+        let sl_cxl = match r1.actions[0] {
+            ContingentAction::CancelOrder {
+                role: LegRole::StopLoss,
+                req_cl_ord_id,
+                ..
+            } => req_cl_ord_id,
+            ref other => panic!("expected retry CancelOrder(StopLoss), got {other:?}"),
+        };
+        assert_eq!(
+            orch.get_group(g).expect("g").status,
+            GroupStatus::CancelingSibling
+        );
+
+        // Second cancel reject -> CancelFailed, still CancelingSibling.
+        let r2 = orch
+            .on_cancel_rejected(sl, Timestamp(ts))
+            .expect("reject 2");
+        ts += 1;
+        assert!(r2.events.iter().any(|ev| matches!(
+            ev,
+            ContingentEvent::CancelFailed {
+                role: LegRole::StopLoss,
+                ..
+            }
+        )));
+        assert_eq!(
+            orch.get_group(g).expect("g").status,
+            GroupStatus::CancelingSibling
+        );
+
+        // Cancel ack -> Completed.
+        client_send_and_ack_cancel(&mut reg, sl, sl_cxl, ts, ts + 1);
+        let _ = step_client(&mut orch, &reg, sl, ts + 1);
+        ts += 2;
+        assert_eq!(orch.get_group(g).expect("g").status, GroupStatus::Completed);
+    }
+}
