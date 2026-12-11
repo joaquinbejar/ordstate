@@ -2,8 +2,8 @@
 //! synchronized with `ordstate-core::VenueRegistry` and `ordstate-contingent`.
 
 use ordstate_contingent::{
-    ChildOrderSpec, ContingentEvent, GroupStatus, MultiLegEvent, MultiLegLegSpec, MultiLegStatus,
-    OcoCancelPolicy, TriggerPolicy,
+    ChildOrderSpec, ContingentEvent, GroupStatus, LegRole, MultiLegEvent, MultiLegLegSpec,
+    MultiLegStatus, OcoCancelPolicy, TriggerPolicy,
 };
 use ordstate_core::prelude::*;
 use ordstate_orderbook::{BridgeError, OrderBookVenue};
@@ -2605,4 +2605,328 @@ fn issue_115_passive_limit_rejected_when_shared_ledger_pool_exhausted() {
         ))
     ));
     assert_eq!(v.book().best_bid(), None);
+}
+
+#[test]
+fn issue_126_register_multileg_prevalidates_seed_scale_atomically() {
+    let mut v = OrderBookVenue::try_new("X", 0, 12, RegistryConfig::for_orders(32, [0xC6; 16]))
+        .expect("venue");
+    let a = v
+        .submit_limit("ML-A", Side::Sell, 2, 100, TimeInForce::Gtc, Timestamp(1))
+        .expect("sell A");
+    let b = v
+        .submit_market("ML-B", Side::Buy, 1, Timestamp(2))
+        .expect("buy B");
+    assert_eq!(b.trade_count, 1);
+
+    let inst = InstrumentId::try_new(b"X").expect("inst");
+    // Unwidenable target_qty (i64::MAX at scale 0 vs cum_executed at scale 12) must fail
+    // BEFORE binding any legs.
+    let err = v
+        .register_multileg(&[
+            MultiLegLegSpec {
+                order_key: a.order_key,
+                instrument_id: inst,
+                side: Side::Sell,
+                ratio: 1,
+                target_qty: NonZeroQty::try_new(i64::MAX, 0).expect("max"),
+            },
+            MultiLegLegSpec {
+                order_key: b.order_key,
+                instrument_id: inst,
+                side: Side::Buy,
+                ratio: 1,
+                target_qty: NonZeroQty::try_new(1, 12).expect("one"),
+            },
+        ])
+        .expect_err("scale overflow must fail");
+    assert!(matches!(
+        err,
+        BridgeError::MultiLeg(ordstate_contingent::MultiLegError::ScaleMismatch {
+            expected: 0,
+            found: 12
+        })
+    ));
+    assert_eq!(v.multileg().multi_leg_for_order(a.order_key), None);
+    assert_eq!(v.multileg().multi_leg_for_order(b.order_key), None);
+
+    // Retrying with corrected target_qty must succeed and seed pre-existing fills cleanly.
+    let ml_id = v
+        .register_multileg(&[
+            MultiLegLegSpec {
+                order_key: a.order_key,
+                instrument_id: inst,
+                side: Side::Sell,
+                ratio: 1,
+                target_qty: NonZeroQty::try_new(2, 12).expect("two"),
+            },
+            MultiLegLegSpec {
+                order_key: b.order_key,
+                instrument_id: inst,
+                side: Side::Buy,
+                ratio: 1,
+                target_qty: NonZeroQty::try_new(1, 12).expect("one"),
+            },
+        ])
+        .expect("corrected retry must succeed");
+    assert_eq!(v.multileg().multi_leg_for_order(a.order_key), Some(ml_id));
+    assert_eq!(v.multileg().multi_leg_for_order(b.order_key), Some(ml_id));
+    let ml = v.multileg().get(ml_id).expect("ml");
+    assert_eq!(ml.legs[0].cum_qty_raw, 1);
+    assert_eq!(ml.legs[1].cum_qty_raw, 1);
+}
+
+#[test]
+fn issue_131_degraded_bracket_places_stop_loss_and_nested_stop_cascade_binds_child() {
+    let make_child = |cl_id: &str,
+                      side: Side,
+                      ord_type: OrdType,
+                      tif: TimeInForce,
+                      price_scale: u8,
+                      qty: i64,
+                      limit_px: Option<i64>,
+                      stop_px: Option<i64>| ChildOrderSpec {
+        cl_ord_id: ClOrdId::try_new(cl_id.as_bytes()).expect("cl"),
+        instrument_id: InstrumentId::try_new(b"X").expect("inst"),
+        side,
+        ord_type,
+        tif,
+        term_price_scale: price_scale,
+        term_qty_scale: 0,
+        qty: NonZeroQty::try_new(qty, 0).expect("qty"),
+        limit_px: limit_px.map(|p| Price::try_new(p, price_scale).expect("px")),
+        stop_px: stop_px.map(|p| Price::try_new(p, price_scale).expect("spx")),
+        expire_at: None,
+        exec_inst: ExecInstFlags::NONE,
+        display_qty: None,
+        min_qty: None,
+        price_spec: PriceSpec::None,
+        user_data: UserData(0),
+    };
+
+    // 1a. First exit (IOC TP) closes unfilled -> Degraded, SL must still be submitted & bound.
+    {
+        let mut v =
+            OrderBookVenue::try_new("X", 2, 0, RegistryConfig::for_orders(64, [7; 16])).unwrap();
+        let e = v
+            .submit_limit("E", Side::Buy, 10, 100, TimeInForce::Gtc, Timestamp(2))
+            .unwrap();
+        let tp = make_child(
+            "TP",
+            Side::Sell,
+            OrdType::Limit,
+            TimeInForce::Ioc,
+            2,
+            10,
+            Some(95),
+            None,
+        );
+        let sl = make_child(
+            "SL",
+            Side::Sell,
+            OrdType::Stop,
+            TimeInForce::Gtc,
+            2,
+            10,
+            None,
+            Some(90),
+        );
+        let g = v
+            .register_bracket(
+                e.order_key,
+                tp,
+                sl,
+                TriggerPolicy::OnFullFill,
+                OcoCancelPolicy::OnFirstFill,
+            )
+            .unwrap();
+        let hit = v
+            .submit_limit("H", Side::Sell, 10, 100, TimeInForce::Ioc, Timestamp(3))
+            .unwrap();
+        assert!(hit.contingent_events.iter().any(|ev| matches!(
+            ev,
+            ContingentEvent::ProtectiveLegClosed {
+                group_id,
+                role: LegRole::TakeProfit,
+                ..
+            } if *group_id == g
+        )));
+        let grp = v.contingent().get_group(g).expect("group");
+        assert_eq!(grp.status, GroupStatus::Degraded);
+        assert!(
+            grp.legs[2].order_key.is_some(),
+            "stop loss must be submitted and bound when TP closes unfilled"
+        );
+        assert_eq!(v.pending_stop_count(), 1);
+    }
+
+    // 1b. First exit (IOC TP) fills 4 of 10 and closes under OnFullFill -> Degraded, SL bound.
+    {
+        let mut v =
+            OrderBookVenue::try_new("X", 2, 0, RegistryConfig::for_orders(64, [8; 16])).unwrap();
+        v.submit_limit("BID4", Side::Buy, 4, 95, TimeInForce::Gtc, Timestamp(1))
+            .unwrap();
+        let e = v
+            .submit_limit("E", Side::Buy, 10, 100, TimeInForce::Gtc, Timestamp(2))
+            .unwrap();
+        let tp = make_child(
+            "TP",
+            Side::Sell,
+            OrdType::Limit,
+            TimeInForce::Ioc,
+            2,
+            10,
+            Some(95),
+            None,
+        );
+        let sl = make_child(
+            "SL",
+            Side::Sell,
+            OrdType::Stop,
+            TimeInForce::Gtc,
+            2,
+            10,
+            None,
+            Some(90),
+        );
+        let g = v
+            .register_bracket(
+                e.order_key,
+                tp,
+                sl,
+                TriggerPolicy::OnFullFill,
+                OcoCancelPolicy::OnFullFill,
+            )
+            .unwrap();
+        let hit = v
+            .submit_limit("H", Side::Sell, 10, 100, TimeInForce::Ioc, Timestamp(3))
+            .unwrap();
+        assert!(hit.contingent_events.iter().any(|ev| matches!(
+            ev,
+            ContingentEvent::ProtectiveLegClosed {
+                group_id,
+                role: LegRole::TakeProfit,
+                ..
+            } if *group_id == g
+        )));
+        let grp = v.contingent().get_group(g).expect("group");
+        assert_eq!(grp.status, GroupStatus::Degraded);
+        assert_eq!(grp.legs[1].cum_executed.mantissa(), 4);
+        assert!(
+            grp.legs[2].order_key.is_some(),
+            "stop loss must be submitted and bound when TP closes partially filled"
+        );
+        assert_eq!(v.pending_stop_count(), 1);
+    }
+
+    // 2. Nested stop cascade during SL2 market submission triggers SL1 which lifts TP2:
+    //    must return Ok(g2), bind SL2, report DualFillAnomaly on g2, and preserve all events.
+    for oco_pol in [OcoCancelPolicy::OnFirstFill, OcoCancelPolicy::OnFullFill] {
+        let mut v =
+            OrderBookVenue::try_new("X", 0, 0, RegistryConfig::for_orders(64, [7; 16])).unwrap();
+        v.submit_limit("A1", Side::Sell, 10, 90, TimeInForce::Gtc, Timestamp(1))
+            .unwrap();
+        let long_entry = v
+            .submit_limit("E2", Side::Buy, 10, 90, TimeInForce::Gtc, Timestamp(2))
+            .unwrap();
+        v.submit_limit("B1", Side::Buy, 10, 90, TimeInForce::Gtc, Timestamp(3))
+            .unwrap();
+        let short_entry = v
+            .submit_limit("E1", Side::Sell, 10, 90, TimeInForce::Gtc, Timestamp(4))
+            .unwrap();
+
+        let tp1 = make_child(
+            "TP1",
+            Side::Buy,
+            OrdType::Limit,
+            TimeInForce::Gtc,
+            0,
+            10,
+            Some(50),
+            None,
+        );
+        let sl1 = make_child(
+            "SL1",
+            Side::Buy,
+            OrdType::Stop,
+            TimeInForce::Gtc,
+            0,
+            10,
+            None,
+            Some(93),
+        );
+        let g1 = v
+            .register_bracket(
+                short_entry.order_key,
+                tp1,
+                sl1,
+                TriggerPolicy::OnFullFill,
+                oco_pol,
+            )
+            .unwrap();
+        let _ = v.drain_pending_events();
+
+        v.submit_limit("BID", Side::Buy, 100, 95, TimeInForce::Gtc, Timestamp(5))
+            .unwrap();
+
+        let tp2 = make_child(
+            "TP2",
+            Side::Sell,
+            OrdType::Limit,
+            TimeInForce::Gtc,
+            0,
+            10,
+            Some(120),
+            None,
+        );
+        let sl2 = make_child(
+            "SL2",
+            Side::Sell,
+            OrdType::Market,
+            TimeInForce::Ioc,
+            0,
+            10,
+            None,
+            None,
+        );
+        let g2 = v
+            .register_bracket(
+                long_entry.order_key,
+                tp2,
+                sl2,
+                TriggerPolicy::OnFullFill,
+                oco_pol,
+            )
+            .expect("register_bracket must succeed after applying matching");
+
+        let grp1 = v.contingent().get_group(g1).expect("g1");
+        assert_eq!(grp1.status, GroupStatus::Completed);
+
+        let grp2 = v.contingent().get_group(g2).expect("g2");
+        assert_eq!(grp2.status, GroupStatus::DualFillAnomaly);
+        for leg in &grp2.legs {
+            assert!(leg.order_key.is_some(), "leg {:?} must be bound", leg.role);
+            assert_eq!(leg.cum_executed.mantissa(), 10);
+        }
+
+        let (c_events, _) = v.drain_pending_events();
+        assert!(
+            c_events
+                .iter()
+                .any(|ev| matches!(ev, ContingentEvent::GroupTriggered { group_id, .. } if *group_id == g2)),
+            "missing GroupTriggered(g2) in {c_events:?}"
+        );
+        assert!(
+            c_events.iter().any(
+                |ev| matches!(ev, ContingentEvent::GroupCompleted { group_id } if *group_id == g1)
+            ),
+            "missing GroupCompleted(g1) in {c_events:?}"
+        );
+        assert!(
+            c_events
+                .iter()
+                .any(|ev| matches!(ev, ContingentEvent::DualFillAnomaly { group_id, .. } if *group_id == g2)),
+            "missing DualFillAnomaly(g2) in {c_events:?}"
+        );
+    }
 }

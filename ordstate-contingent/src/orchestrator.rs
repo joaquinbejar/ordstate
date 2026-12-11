@@ -1504,7 +1504,10 @@ impl ContingentOrchestrator {
                         });
                     }
                 }
-            } else if !group_still_over_executed && let Some(g) = self.groups.get_mut(&group_id) {
+            } else if !group_still_over_executed
+                && !bracket_exits_exceed_entry(&entry, &tp, &sl)
+                && let Some(g) = self.groups.get_mut(&group_id)
+            {
                 g.over_exec_notified_qty = None;
             }
             if !resizes.is_empty() {
@@ -1624,42 +1627,63 @@ fn size_child_spec(spec: &mut ChildOrderSpec, executed: Qty) {
     }
 }
 
-fn leg_entry_exceeds_child(entry: &LegState, child: &LegState) -> bool {
-    let Some(bp) = child.blueprint_qty else {
-        return false;
-    };
-    let expected = sized_child_qty(entry.cum_executed, bp);
-    qty_gt_raw(
-        expected.mantissa(),
-        expected.scale(),
-        child.cum_executed.mantissa(),
-        child.cum_executed.scale(),
-    )
-}
-
-fn bracket_entry_exceeds_exits(entry: &LegState, tp: &LegState, sl: &LegState) -> bool {
-    let Some(bp) = tp.blueprint_qty.or(sl.blueprint_qty) else {
-        return false;
-    };
-    let expected = sized_child_qty(entry.cum_executed, bp);
-    // Align tp and sl cum_executed to the finest scale to sum total exit execution.
+fn bracket_exit_total(tp: &LegState, sl: &LegState) -> (i128, u8) {
     let s = tp.cum_executed.scale().max(sl.cum_executed.scale());
     let tp_m = i128::from(tp.cum_executed.mantissa())
         .saturating_mul(10_i128.pow(u32::from(s - tp.cum_executed.scale())));
     let sl_m = i128::from(sl.cum_executed.mantissa())
         .saturating_mul(10_i128.pow(u32::from(s - sl.cum_executed.scale())));
-    let exit_total = tp_m.saturating_add(sl_m);
-    let exp_m = i128::from(expected.mantissa());
-    let exp_s = expected.scale();
-    match exp_s.cmp(&s) {
-        std::cmp::Ordering::Equal => exp_m > exit_total,
+    (tp_m.saturating_add(sl_m), s)
+}
+
+fn qty_cmp_i128(a_m: i128, a_s: u8, b_m: i128, b_s: u8) -> std::cmp::Ordering {
+    match a_s.cmp(&b_s) {
+        std::cmp::Ordering::Equal => a_m.cmp(&b_m),
         std::cmp::Ordering::Greater => {
-            exp_m > exit_total.saturating_mul(10_i128.pow(u32::from(exp_s - s)))
+            let factor = 10_i128.pow(u32::from(a_s - b_s));
+            a_m.cmp(&b_m.saturating_mul(factor))
         }
         std::cmp::Ordering::Less => {
-            exp_m.saturating_mul(10_i128.pow(u32::from(s - exp_s))) > exit_total
+            let factor = 10_i128.pow(u32::from(b_s - a_s));
+            a_m.saturating_mul(factor).cmp(&b_m)
         }
     }
+}
+
+fn oto_child_covers_entry(
+    trigger_policy: TriggerPolicy,
+    entry: &LegState,
+    child: &LegState,
+) -> bool {
+    if entry.cum_executed.mantissa() <= 0 {
+        return false;
+    }
+    if !qty_ne_raw(
+        child.cum_executed.mantissa(),
+        child.cum_executed.scale(),
+        entry.cum_executed.mantissa(),
+        entry.cum_executed.scale(),
+    ) {
+        return true;
+    }
+    // Under OnFullFill when the entry filled completely, the orchestrator submits the child
+    // at its full blueprint quantity (which may exceed the entry); filling that submitted
+    // blueprint completes the OTO cleanly (#127).
+    trigger_policy == TriggerPolicy::OnFullFill
+        && entry.is_filled
+        && child.blueprint_qty.is_some_and(|bp| {
+            !qty_gt_raw(
+                entry.cum_executed.mantissa(),
+                entry.cum_executed.scale(),
+                bp.mantissa(),
+                bp.scale(),
+            ) && !qty_ne_raw(
+                child.cum_executed.mantissa(),
+                child.cum_executed.scale(),
+                bp.mantissa(),
+                bp.scale(),
+            )
+        })
 }
 
 fn nz_to_qty(nz: NonZeroQty) -> Qty {
@@ -1667,6 +1691,11 @@ fn nz_to_qty(nz: NonZeroQty) -> Qty {
 }
 
 fn should_emit_resize(leg: &LegState, desired: NonZeroQty) -> bool {
+    // Serialize resizes: while a replace is already in flight, wait for it to
+    // resolve (ack or reject) before emitting a newer target quantity (#125).
+    if leg.resize_requested_qty.is_some() {
+        return false;
+    }
     if leg.resize_failed
         && leg.last_failed_resize_qty.is_some_and(|failed| {
             !qty_ne_raw(
@@ -1734,46 +1763,54 @@ fn resize_field_update(
     }
 }
 
-fn leg_child_exceeds_entry(entry: &LegState, child: &LegState) -> bool {
-    if entry.cum_executed.mantissa() <= 0 {
-        return child.cum_executed.mantissa() > 0;
-    }
-    let Some(bp) = child.blueprint_qty else {
-        return false;
-    };
-    let expected = sized_child_qty(entry.cum_executed, bp);
-    qty_gt_raw(
-        child.cum_executed.mantissa(),
-        child.cum_executed.scale(),
-        expected.mantissa(),
-        expected.scale(),
-    )
-}
-
 fn bracket_exits_exceed_entry(entry: &LegState, tp: &LegState, sl: &LegState) -> bool {
-    let s = tp.cum_executed.scale().max(sl.cum_executed.scale());
-    let tp_m = i128::from(tp.cum_executed.mantissa())
-        .saturating_mul(10_i128.pow(u32::from(s - tp.cum_executed.scale())));
-    let sl_m = i128::from(sl.cum_executed.mantissa())
-        .saturating_mul(10_i128.pow(u32::from(s - sl.cum_executed.scale())));
-    let exit_total = tp_m.saturating_add(sl_m);
+    let (exit_total, exit_s) = bracket_exit_total(tp, sl);
     if entry.cum_executed.mantissa() <= 0 {
         return exit_total > 0;
     }
-    let Some(bp) = tp.blueprint_qty.or(sl.blueprint_qty) else {
+    qty_cmp_i128(
+        exit_total,
+        exit_s,
+        i128::from(entry.cum_executed.mantissa()),
+        entry.cum_executed.scale(),
+    ) == std::cmp::Ordering::Greater
+}
+
+fn bracket_exits_match_entry(entry: &LegState, tp: &LegState, sl: &LegState) -> bool {
+    if entry.cum_executed.mantissa() <= 0 {
         return false;
-    };
-    let expected = sized_child_qty(entry.cum_executed, bp);
-    let exp_m = i128::from(expected.mantissa());
-    let exp_s = expected.scale();
-    match exp_s.cmp(&s) {
-        std::cmp::Ordering::Equal => exit_total > exp_m,
-        std::cmp::Ordering::Greater => {
-            exit_total.saturating_mul(10_i128.pow(u32::from(exp_s - s))) > exp_m
-        }
-        std::cmp::Ordering::Less => {
-            exit_total > exp_m.saturating_mul(10_i128.pow(u32::from(s - exp_s)))
-        }
+    }
+    let (exit_total, exit_s) = bracket_exit_total(tp, sl);
+    qty_cmp_i128(
+        exit_total,
+        exit_s,
+        i128::from(entry.cum_executed.mantissa()),
+        entry.cum_executed.scale(),
+    ) == std::cmp::Ordering::Equal
+}
+
+fn emit_unprotected_if_new(
+    group: &mut ContingentGroup,
+    group_id: GroupId,
+    entry_key: OrderKey,
+    executed_qty: Qty,
+    out: &mut StepOutput,
+) {
+    let should_notify = group.over_exec_notified_qty.is_none_or(|prev| {
+        qty_ne_raw(
+            prev.mantissa(),
+            prev.scale(),
+            executed_qty.mantissa(),
+            executed_qty.scale(),
+        )
+    });
+    if should_notify {
+        group.over_exec_notified_qty = Some(executed_qty);
+        out.events.push(ContingentEvent::UnprotectedPosition {
+            group_id,
+            entry_key,
+            executed_qty,
+        });
     }
 }
 
@@ -1786,18 +1823,11 @@ fn finalize_oto_terminal(
     let entry = group.legs[0];
     let child = group.legs[1];
     if child.has_fill {
-        let mismatch = entry.cum_executed.mantissa() <= 0
-            || leg_child_exceeds_entry(&entry, &child)
-            || executed_after_cancel(&entry)
-            || leg_entry_exceeds_child(&entry, &child);
+        let mismatch = !oto_child_covers_entry(group.trigger_policy, &entry, &child);
         if mismatch {
             group.status = GroupStatus::UnprotectedPosition;
             if let Some(entry_key) = entry.order_key {
-                out.events.push(ContingentEvent::UnprotectedPosition {
-                    group_id,
-                    entry_key,
-                    executed_qty: entry.cum_executed,
-                });
+                emit_unprotected_if_new(group, group_id, entry_key, entry.cum_executed, out);
             }
         } else {
             group.status = GroupStatus::Completed;
@@ -1807,11 +1837,7 @@ fn finalize_oto_terminal(
     } else if entry.has_fill && (!from_cancel_group || child.order_key.is_none()) {
         group.status = GroupStatus::UnprotectedPosition;
         if let Some(entry_key) = entry.order_key {
-            out.events.push(ContingentEvent::UnprotectedPosition {
-                group_id,
-                entry_key,
-                executed_qty: entry.cum_executed,
-            });
+            emit_unprotected_if_new(group, group_id, entry_key, entry.cum_executed, out);
         }
     } else {
         group.status = GroupStatus::Canceled;
@@ -1847,18 +1873,11 @@ fn finalize_bracket_terminal(
     }
 
     if tp.has_fill || sl.has_fill {
-        let mismatch = entry.cum_executed.mantissa() <= 0
-            || bracket_exits_exceed_entry(&entry, &tp, &sl)
-            || executed_after_cancel(&entry)
-            || bracket_entry_exceeds_exits(&entry, &tp, &sl);
+        let mismatch = !bracket_exits_match_entry(&entry, &tp, &sl);
         if mismatch {
             group.status = GroupStatus::UnprotectedPosition;
             if let Some(entry_key) = entry.order_key {
-                out.events.push(ContingentEvent::UnprotectedPosition {
-                    group_id,
-                    entry_key,
-                    executed_qty: entry.cum_executed,
-                });
+                emit_unprotected_if_new(group, group_id, entry_key, entry.cum_executed, out);
             }
         } else {
             group.status = GroupStatus::Completed;
@@ -1870,11 +1889,7 @@ fn finalize_bracket_terminal(
     {
         group.status = GroupStatus::UnprotectedPosition;
         if let Some(entry_key) = entry.order_key {
-            out.events.push(ContingentEvent::UnprotectedPosition {
-                group_id,
-                entry_key,
-                executed_qty: entry.cum_executed,
-            });
+            emit_unprotected_if_new(group, group_id, entry_key, entry.cum_executed, out);
         }
     } else {
         group.status = GroupStatus::Canceled;

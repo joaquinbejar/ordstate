@@ -33,7 +33,7 @@ use orderbook_rs::{
 };
 use ordstate_contingent::{
     ChildOrderSpec, ContingentAction, ContingentError, ContingentEvent, ContingentOrchestrator,
-    GroupId, GroupStatus, MultiLegError, MultiLegEvent, MultiLegId, MultiLegLegSpec,
+    GroupId, GroupStatus, LegRole, MultiLegError, MultiLegEvent, MultiLegId, MultiLegLegSpec,
     MultiLegTracker, OcoCancelPolicy, TriggerPolicy,
 };
 use ordstate_core::prelude::{
@@ -373,8 +373,18 @@ impl OrderBookVenue {
     ) -> Result<SubmitOutcome, BridgeError> {
         let cl = ClOrdId::try_new(cl_ord_id.as_bytes())?;
         self.expire_due_internal(ts)?;
-        let mut outcome =
-            self.submit_limit_inner(cl, side, qty, price, tif, expire_at, None, UserData(0), ts)?;
+        let mut outcome = self.submit_limit_inner(
+            cl,
+            side,
+            qty,
+            price,
+            tif,
+            expire_at,
+            None,
+            UserData(0),
+            ts,
+            None,
+        )?;
         self.prepend_pending_expiry(&mut outcome.contingent_events, &mut outcome.multileg_events);
         Ok(outcome)
     }
@@ -415,6 +425,7 @@ impl OrderBookVenue {
             Some(visible_qty),
             UserData(0),
             ts,
+            None,
         )?;
         self.prepend_pending_expiry(&mut outcome.contingent_events, &mut outcome.multileg_events);
         Ok(outcome)
@@ -435,7 +446,7 @@ impl OrderBookVenue {
     ) -> Result<SubmitOutcome, BridgeError> {
         let cl = ClOrdId::try_new(cl_ord_id.as_bytes())?;
         self.expire_due_internal(ts)?;
-        let mut outcome = self.submit_market_inner(cl, side, qty, UserData(0), ts)?;
+        let mut outcome = self.submit_market_inner(cl, side, qty, UserData(0), ts, None)?;
         self.prepend_pending_expiry(&mut outcome.contingent_events, &mut outcome.multileg_events);
         Ok(outcome)
     }
@@ -533,6 +544,7 @@ impl OrderBookVenue {
         qty: u64,
         user_data: UserData,
         ts: Timestamp,
+        bind_contingent: Option<(GroupId, LegRole)>,
     ) -> Result<SubmitOutcome, BridgeError> {
         let qty_i64 = i64::try_from(qty).map_err(|_| BridgeError::Conversion("qty exceeds i64"))?;
         let ord_qty = Qty::try_new(qty_i64, self.qty_scale)?;
@@ -598,6 +610,11 @@ impl OrderBookVenue {
             },
             &mut buf,
         )?;
+        // Bind contingent children immediately on acceptance — before any nested
+        // stop triggers or cascades can observe a sibling fill and disarm this leg (#131).
+        if let Some((group_id, role)) = bind_contingent {
+            self.contingent.bind_triggered_leg(group_id, role, key)?;
+        }
 
         let mut touched_keys = vec![key];
         let mut trade_prices = Vec::new();
@@ -858,6 +875,7 @@ impl OrderBookVenue {
         for spec in specs {
             let view = self.registry.get_order(spec.order_key)?;
             if view.cum_executed.mantissa() > 0 || is_terminal(view.ord_status) {
+                validate_multileg_seed_scale(spec.target_qty, view.cum_executed)?;
                 initial.push(spec.order_key);
             }
         }
@@ -901,6 +919,7 @@ impl OrderBookVenue {
         display_qty: Option<u64>,
         user_data: UserData,
         ts: Timestamp,
+        bind_contingent: Option<(GroupId, LegRole)>,
     ) -> Result<SubmitOutcome, BridgeError> {
         if matches!(tif, TimeInForce::Day | TimeInForce::Gtd) {
             let Some(exp) = expire_at else {
@@ -1048,6 +1067,11 @@ impl OrderBookVenue {
             },
             &mut buf,
         )?;
+        // Bind contingent children immediately on acceptance — before any nested
+        // stop triggers or cascades can observe a sibling fill and disarm this leg (#131).
+        if let Some((group_id, role)) = bind_contingent {
+            self.contingent.bind_triggered_leg(group_id, role, key)?;
+        }
 
         let mut touched_keys = vec![key];
         let mut trade_prices = Vec::new();
@@ -1286,6 +1310,7 @@ impl OrderBookVenue {
         &mut self,
         spec: &ChildOrderSpec,
         ts: Timestamp,
+        bind_contingent: Option<(GroupId, LegRole)>,
     ) -> Result<SubmitOutcome, BridgeError> {
         if matches!(spec.tif, TimeInForce::Day | TimeInForce::Gtd) {
             let Some(exp) = spec.expire_at else {
@@ -1377,6 +1402,9 @@ impl OrderBookVenue {
             },
             &mut buf,
         )?;
+        if let Some((group_id, role)) = bind_contingent {
+            self.contingent.bind_triggered_leg(group_id, role, key)?;
+        }
 
         // Hold stop order OUTSIDE `self.book` until triggered by a crossing trade or
         // `evaluate_stops`.
@@ -2414,40 +2442,28 @@ impl OrderBookVenue {
                         spec,
                         ts: action_ts,
                     } => {
-                        // Submit children only while the group is `Active` and the target leg is
-                        // not already terminal/disarmed, preventing orphaned or dual-filled
-                        // siblings when an earlier exit already filled synchronously (#74, #114).
+                        // Submit children while the group is `Active` or `Degraded` (when one
+                        // protective leg closed without satisfying OCO, the remaining leg is
+                        // still needed, #131) and the target leg is still unbound and non-terminal,
+                        // preventing orphaned or dual-filled siblings when an earlier exit already
+                        // satisfied the OCO policy synchronously (#74, #114).
                         if self.contingent.get_group(group_id).is_none_or(|g| {
-                            g.status != GroupStatus::Active
-                                || g.legs.iter().any(|l| l.role == role && l.is_terminal())
+                            !matches!(g.status, GroupStatus::Active | GroupStatus::Degraded)
+                                || g.legs.iter().any(|l| {
+                                    l.role == role && (l.order_key.is_some() || l.is_terminal())
+                                })
                         }) {
                             continue;
                         }
-                        let submit_res = self.submit_contingent_child(&spec, action_ts);
+                        let submit_res =
+                            self.submit_contingent_child(group_id, role, &spec, action_ts);
                         match submit_res {
                             Ok(child_outcome) => {
-                                self.contingent.bind_triggered_leg(
-                                    group_id,
-                                    role,
-                                    child_outcome.order_key,
-                                )?;
                                 all_c_events.extend(child_outcome.contingent_events);
                                 all_m_events.extend(child_outcome.multileg_events);
-                                let child_view =
-                                    self.registry.get_order(child_outcome.order_key)?;
-                                if child_view.cum_executed.mantissa() > 0
-                                    || is_terminal(child_view.ord_status)
-                                {
-                                    // Immediately evaluate synchronous fills/closures on the new
-                                    // child before submitting any remaining sibling exit (#114).
-                                    let child_step = self.contingent.on_order_update(
-                                        child_outcome.order_key,
-                                        &child_view,
-                                        action_ts,
-                                    )?;
-                                    all_c_events.extend(child_step.events);
-                                    pending_actions.extend(child_step.actions);
-                                } else {
+                                // Limit/Market children already ran their own cascade with the leg
+                                // bound; Stop/StopLimit children rest off-book and need one update.
+                                if matches!(spec.ord_type, OrdType::Stop | OrdType::StopLimit) {
                                     queue.push_back(child_outcome.order_key);
                                 }
                             }
@@ -2532,9 +2548,12 @@ impl OrderBookVenue {
 
     fn submit_contingent_child(
         &mut self,
+        group_id: GroupId,
+        role: LegRole,
         spec: &ChildOrderSpec,
         action_ts: Timestamp,
     ) -> Result<SubmitOutcome, BridgeError> {
+        let bind = Some((group_id, role));
         match spec.ord_type {
             OrdType::Limit => {
                 let limit_px = spec.limit_px.ok_or(BridgeError::Unsupported(
@@ -2561,6 +2580,7 @@ impl OrderBookVenue {
                     disp_u64,
                     spec.user_data,
                     action_ts,
+                    bind,
                 )
             }
             OrdType::Market => {
@@ -2572,9 +2592,10 @@ impl OrderBookVenue {
                     qty_u64,
                     spec.user_data,
                     action_ts,
+                    bind,
                 )
             }
-            OrdType::Stop | OrdType::StopLimit => self.submit_stop_inner(spec, action_ts),
+            OrdType::Stop | OrdType::StopLimit => self.submit_stop_inner(spec, action_ts, bind),
             _ => Err(BridgeError::Unsupported(
                 "unsupported child order type in cascade",
             )),
@@ -2865,6 +2886,39 @@ fn to_ob_tif(tif: TimeInForce, expire_at: Option<Timestamp>) -> Result<ObTif, Br
         _ => Err(BridgeError::Unsupported(
             "time-in-force not supported by OrderBook limit path",
         )),
+    }
+}
+
+fn validate_multileg_seed_scale(
+    target_qty: NonZeroQty,
+    cum_executed: Qty,
+) -> Result<(), MultiLegError> {
+    let expected = target_qty.scale();
+    let found = cum_executed.scale();
+    match found.cmp(&expected) {
+        std::cmp::Ordering::Equal => Ok(()),
+        std::cmp::Ordering::Greater => {
+            let factor = 10_i64
+                .checked_pow(u32::from(found - expected))
+                .ok_or(MultiLegError::ScaleMismatch { expected, found })?;
+            let widened = target_qty
+                .mantissa()
+                .checked_mul(factor)
+                .ok_or(MultiLegError::ScaleMismatch { expected, found })?;
+            NonZeroQty::try_new(widened, found)
+                .map(|_| ())
+                .map_err(|_| MultiLegError::ScaleMismatch { expected, found })
+        }
+        std::cmp::Ordering::Less => {
+            let factor = 10_i64
+                .checked_pow(u32::from(expected - found))
+                .ok_or(MultiLegError::ScaleMismatch { expected, found })?;
+            cum_executed
+                .mantissa()
+                .checked_mul(factor)
+                .map(|_| ())
+                .ok_or(MultiLegError::ScaleMismatch { expected, found })
+        }
     }
 }
 
