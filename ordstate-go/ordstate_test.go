@@ -989,3 +989,210 @@ func TestIssue90ClientCompleteLifecycleAndPayloadDecoding(t *testing.T) {
 		t.Fatalf("expected 5 client orders, got %v err=%v", keys, err)
 	}
 }
+
+func TestIssue99ClientObsBoundarySnapshotsAndEvents(t *testing.T) {
+	cli, err := NewClientRegistry(DefaultConfig(16))
+	if err != nil {
+		t.Fatalf("NewClientRegistry: %v", err)
+	}
+	defer cli.Close()
+
+	sendRes, err := cli.SendNew(ClientNewOrder{
+		ClOrdID:        "C-OBS-1",
+		InstrumentID:   "AAPL",
+		Side:           SideBuy,
+		OrdType:        OrdTypeLimit,
+		TIF:            TIFGtc,
+		TermPriceScale: 2,
+		TermQtyScale:   0,
+		Qty:            Qty{Mantissa: 100, Scale: 0},
+		LimitPx:        &Price{Mantissa: 10000, Scale: 2},
+		TS:             100,
+	})
+	if err != nil {
+		t.Fatalf("SendNew: %v", err)
+	}
+	k := sendRes.OrderKey
+
+	// 1. Bounded OnAckNewWithObs advances watermark to (1, 10).
+	ackOut, err := cli.OnAckNewWithObs(k, "C-OBS-1", "V-OBS-1", &ObsBoundary{Epoch: 1, Seq: 10}, 110)
+	if err != nil {
+		t.Fatalf("OnAckNewWithObs: %v", err)
+	}
+	if ackOut.Kind != OutcomeApplied {
+		t.Fatalf("expected OutcomeApplied on OnAckNewWithObs, got %+v", ackOut)
+	}
+
+	// 2. Authoritative bounded snapshot at (1, 100) establishes snapshot watermark.
+	snap1, err := cli.OnOrderSnapshot(ClientOrderSnapshot{
+		OrderKey: k,
+		Snapshot: OrderSnapshot{
+			Side:        SideBuy,
+			OrdType:     OrdTypeLimit,
+			TIF:         TIFGtc,
+			Ack:         AckAcknowledged,
+			Closure:     ClosureOpen,
+			OrderQty:    Qty{Mantissa: 100, Scale: 0},
+			CumQty:      Qty{Mantissa: 10, Scale: 0},
+			LimitPx:     &Price{Mantissa: 10000, Scale: 2},
+			ObsBoundary: &ObsBoundary{Epoch: 1, Seq: 100},
+		},
+		Authoritative: true,
+		CutoverProven: true,
+		TS:            120,
+	})
+	if err != nil {
+		t.Fatalf("OnOrderSnapshot (1,100): %v", err)
+	}
+	if snap1.Kind != OutcomeApplied {
+		t.Fatalf("expected OutcomeApplied on snapshot (1,100), got %+v", snap1)
+	}
+
+	// 3. Newer bounded snapshot at (1, 101) with CutoverProven=false applies.
+	snap2, err := cli.OnOrderSnapshot(ClientOrderSnapshot{
+		OrderKey: k,
+		Snapshot: OrderSnapshot{
+			Side:        SideBuy,
+			OrdType:     OrdTypeLimit,
+			TIF:         TIFGtc,
+			Ack:         AckAcknowledged,
+			Closure:     ClosureOpen,
+			OrderQty:    Qty{Mantissa: 100, Scale: 0},
+			CumQty:      Qty{Mantissa: 25, Scale: 0},
+			LimitPx:     &Price{Mantissa: 10000, Scale: 2},
+			ObsBoundary: &ObsBoundary{Epoch: 1, Seq: 101},
+		},
+		Authoritative: true,
+		CutoverProven: false,
+		TS:            130,
+	})
+	if err != nil {
+		t.Fatalf("OnOrderSnapshot (1,101): %v", err)
+	}
+	if snap2.Kind != OutcomeApplied {
+		t.Fatalf("expected OutcomeApplied on newer snapshot (1,101), got %+v", snap2)
+	}
+
+	// 4. Stale bounded snapshot at (1, 99) is ignored.
+	staleSnap, err := cli.OnOrderSnapshot(ClientOrderSnapshot{
+		OrderKey: k,
+		Snapshot: OrderSnapshot{
+			Side:        SideBuy,
+			OrdType:     OrdTypeLimit,
+			TIF:         TIFGtc,
+			Ack:         AckAcknowledged,
+			Closure:     ClosureOpen,
+			OrderQty:    Qty{Mantissa: 100, Scale: 0},
+			CumQty:      Qty{Mantissa: 5, Scale: 0},
+			LimitPx:     &Price{Mantissa: 10000, Scale: 2},
+			ObsBoundary: &ObsBoundary{Epoch: 1, Seq: 99},
+		},
+		Authoritative: true,
+		CutoverProven: false,
+		TS:            140,
+	})
+	if err != nil {
+		t.Fatalf("OnOrderSnapshot stale (1,99): %v", err)
+	}
+	if staleSnap.Kind != OutcomeIgnored {
+		t.Fatalf("expected OutcomeIgnored on stale snapshot (1,99), got %+v", staleSnap)
+	}
+
+	// 5. ExportOrder preserves ObsBoundary (1, 101) and CumQty 25.
+	exported, err := cli.ExportOrder(k)
+	if err != nil {
+		t.Fatalf("ExportOrder: %v", err)
+	}
+	if exported.ObsBoundary == nil || exported.ObsBoundary.Epoch != 1 || exported.ObsBoundary.Seq != 101 {
+		t.Fatalf("expected exported ObsBoundary={1 101}, got %+v", exported.ObsBoundary)
+	}
+	if exported.CumQty.Mantissa != 25 {
+		t.Fatalf("expected CumQty=25 after stale snapshot ignored, got %+v", exported.CumQty)
+	}
+
+	// 6. Pre-cutover execution at (1, 95) is suppressed; post-cutover execution at (1, 102) applies.
+	staleExecOut, err := cli.OnExecutionWithObs(
+		k,
+		"EX-OBS-STALE",
+		Qty{Mantissa: 5, Scale: 0},
+		Price{Mantissa: 10000, Scale: 2},
+		&ObsBoundary{Epoch: 1, Seq: 95},
+		145,
+	)
+	if err != nil {
+		t.Fatalf("OnExecutionWithObs stale: %v", err)
+	}
+	if staleExecOut.Kind != OutcomeIgnored {
+		t.Fatalf("expected OutcomeIgnored on pre-cutover OnExecutionWithObs (1,95), got %+v", staleExecOut)
+	}
+
+	execOut, err := cli.OnExecutionWithObs(
+		k,
+		"EX-OBS-1",
+		Qty{Mantissa: 10, Scale: 0},
+		Price{Mantissa: 10000, Scale: 2},
+		&ObsBoundary{Epoch: 1, Seq: 102},
+		150,
+	)
+	if err != nil {
+		t.Fatalf("OnExecutionWithObs: %v", err)
+	}
+	if execOut.Kind != OutcomeApplied {
+		t.Fatalf("expected OutcomeApplied on OnExecutionWithObs (1,102), got %+v", execOut)
+	}
+	vAfterExec, err := cli.GetOrder(k)
+	if err != nil {
+		t.Fatalf("GetOrder after exec: %v", err)
+	}
+	if vAfterExec.CumAccounted.Mantissa != 35 || vAfterExec.CumExecuted.Mantissa != 10 {
+		t.Fatalf("expected CumAccounted=35 CumExecuted=10 after post-cutover exec, got %+v", vAfterExec)
+	}
+
+	// 7. Bounded OnCanceledWithObs (1, 103) closes order cleanly.
+	cxlOut, err := cli.OnCanceledWithObs(k, "C-OBS-1", "V-OBS-1", &ObsBoundary{Epoch: 1, Seq: 103}, 160)
+	if err != nil {
+		t.Fatalf("OnCanceledWithObs: %v", err)
+	}
+	if cxlOut.Kind != OutcomeApplied {
+		t.Fatalf("expected OutcomeApplied on OnCanceledWithObs (1,103), got %+v", cxlOut)
+	}
+	exported, err = cli.ExportOrder(k)
+	if err != nil {
+		t.Fatalf("ExportOrder after cancel: %v", err)
+	}
+	if exported.Closure != ClosureCanceled {
+		t.Fatalf("expected ClosureCanceled after OnCanceledWithObs, got %+v", exported)
+	}
+	if exported.ObsBoundary == nil || exported.ObsBoundary.Epoch != 1 || exported.ObsBoundary.Seq != 101 {
+		t.Fatalf("expected exported snapshot ObsBoundary={1 101}, got %+v", exported.ObsBoundary)
+	}
+
+	// 8. AdoptOrder preserves ObsBoundary round-trip.
+	ad, err := cli.AdoptOrder(ClientAdoptOrder{
+		ClOrdID:      "C-OBS-ADOPT",
+		VenueOrderID: "V-OBS-ADOPT",
+		InstrumentID: "MSFT",
+		Snapshot: OrderSnapshot{
+			Side:        SideSell,
+			OrdType:     OrdTypeLimit,
+			TIF:         TIFGtc,
+			Ack:         AckAcknowledged,
+			Closure:     ClosureOpen,
+			OrderQty:    Qty{Mantissa: 50, Scale: 0},
+			CumQty:      Qty{Mantissa: 0, Scale: 0},
+			LimitPx:     &Price{Mantissa: 20000, Scale: 2},
+			ObsBoundary: &ObsBoundary{Epoch: 2, Seq: 50},
+		},
+		TS: 170,
+	})
+	if err != nil {
+		t.Fatalf("AdoptOrder: %v", err)
+	}
+	adSnap, err := cli.ExportOrder(ad.OrderKey)
+	if err != nil {
+		t.Fatalf("ExportOrder adopted: %v", err)
+	}
+	if adSnap.ObsBoundary == nil || adSnap.ObsBoundary.Epoch != 2 || adSnap.ObsBoundary.Seq != 50 {
+		t.Fatalf("expected adopted ObsBoundary={2 50}, got %+v", adSnap.ObsBoundary)
+	}
+}
