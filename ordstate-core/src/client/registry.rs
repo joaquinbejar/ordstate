@@ -1914,7 +1914,7 @@ impl ClientRegistry {
 
         // 4. All-or-nothing checked accounting scale widening (mutates local `next` in place;
         //    discarded without writing back to slab if any step overflows).
-        let target_q_scale = next.acct_qty_scale.max(last_qty.as_qty().minimal_scale());
+        let target_q_scale = target_acct_qty_scale(next.acct_qty_scale, last_qty.as_qty());
         let target_p_scale = next.acct_price_scale.max(last_px.scale());
         let q_delta = target_q_scale - next.acct_qty_scale;
         let p_delta = target_p_scale - next.acct_price_scale;
@@ -3455,9 +3455,7 @@ impl ClientRegistry {
             }
         }
 
-        let target_q_scale = next_orig
-            .acct_qty_scale
-            .max(new_qty.as_qty().minimal_scale());
+        let target_q_scale = target_acct_qty_scale(next_orig.acct_qty_scale, new_qty.as_qty());
         let target_p_scale = next_orig.acct_price_scale.max(new_px.scale());
         let q_delta = target_q_scale - next_orig.acct_qty_scale;
         let p_delta = target_p_scale - next_orig.acct_price_scale;
@@ -3739,7 +3737,7 @@ impl ClientRegistry {
                 });
             }
 
-            let target_q_scale = next.acct_qty_scale.max(snapshot.cum_qty.minimal_scale());
+            let target_q_scale = target_acct_qty_scale(next.acct_qty_scale, snapshot.cum_qty);
             let q_delta = target_q_scale - next.acct_qty_scale;
             let snap_cum_res = (|| -> Result<RawQty, MathError> {
                 if q_delta > 0 {
@@ -3909,7 +3907,7 @@ impl ClientRegistry {
         }
 
         // Accounting scale widening for snapshot.cum_qty (only when genuinely required).
-        let target_q_scale = next.acct_qty_scale.max(snapshot.cum_qty.minimal_scale());
+        let target_q_scale = target_acct_qty_scale(next.acct_qty_scale, snapshot.cum_qty);
         let q_delta = target_q_scale - next.acct_qty_scale;
         let snap_cum_res = (|| -> Result<RawQty, MathError> {
             if q_delta > 0 {
@@ -4701,5 +4699,19 @@ const fn missing_qty_raw(cum_reported: RawQty, cum_accounted: RawQty) -> RawQty 
         RawQty(cum_reported.get() - cum_accounted.get())
     } else {
         RawQty::ZERO
+    }
+}
+
+/// Computes the target accounting quantity scale for an incoming quantity.
+///
+/// If `qty` is already exactly representable at `acct_scale`, `acct_scale` is preserved
+/// without widening; otherwise widens to `qty.scale()` so the broker's reported precision
+/// (e.g., `0.50` at scale 2) is preserved.
+#[inline]
+fn target_acct_qty_scale(acct_scale: u8, qty: Qty) -> u8 {
+    if qty.rescale_exact(acct_scale).is_ok() {
+        acct_scale
+    } else {
+        acct_scale.max(qty.scale())
     }
 }
