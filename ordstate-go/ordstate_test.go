@@ -409,3 +409,100 @@ func TestVenueWireRejectReturnsErrorAndOutputs(t *testing.T) {
 		t.Fatalf("unexpected duplicate reject outcome: %+v", out)
 	}
 }
+
+func TestPeggedAndTrailingOrdersWithPriceSpec(t *testing.T) {
+	vreg, err := NewVenueRegistry(DefaultConfig(16))
+	if err != nil {
+		t.Fatalf("NewVenueRegistry: %v", err)
+	}
+	defer vreg.Close()
+
+	creg, err := NewClientRegistry(DefaultConfig(16))
+	if err != nil {
+		t.Fatalf("NewClientRegistry: %v", err)
+	}
+	defer creg.Close()
+
+	pegSpec := PriceSpec{
+		Kind:        PriceSpecPeg,
+		PegRefPrice: PegRefMidpoint,
+		OffsetPx:    &Price{Mantissa: -5, Scale: 2},
+	}
+	trailAbsSpec := PriceSpec{
+		Kind:            PriceSpecTrail,
+		TrailOffsetKind: TrailOffsetAbsolute,
+		OffsetPx:        &Price{Mantissa: 50, Scale: 2},
+	}
+	trailLimitBpsSpec := PriceSpec{
+		Kind:            PriceSpecTrail,
+		TrailOffsetKind: TrailOffsetBps,
+		TrailBps:        250,
+		LimitOffsetPx:   &Price{Mantissa: -10, Scale: 2},
+	}
+
+	// VenueRegistry: Pegged, TrailingStop, TrailingStopLimit.
+	for _, tc := range []struct {
+		id      string
+		rep     string
+		ordType OrdType
+		limitPx *Price
+		spec    PriceSpec
+	}{
+		{"V-PEG", "VR-1", OrdTypePegged, &Price{Mantissa: 10050, Scale: 2}, pegSpec},
+		{"V-TS", "VR-2", OrdTypeTrailingStop, nil, trailAbsSpec},
+		{"V-TSL", "VR-3", OrdTypeTrailingStopLimit, nil, trailLimitBpsSpec},
+	} {
+		out, err := vreg.ClientNewOrder(VenueNewOrder{
+			ClOrdID:        tc.id,
+			ReportExecID:   tc.rep,
+			InstrumentID:   "AAPL",
+			Side:           SideBuy,
+			OrdType:        tc.ordType,
+			TIF:            TIFGtc,
+			TermPriceScale: 2,
+			TermQtyScale:   0,
+			Qty:            Qty{Mantissa: 100, Scale: 0},
+			LimitPx:        tc.limitPx,
+			PriceSpec:      tc.spec,
+			TS:             1000,
+		})
+		if err != nil {
+			t.Fatalf("VenueRegistry %s failed: %v", tc.id, err)
+		}
+		if out.OrderKey == 0 {
+			t.Fatalf("VenueRegistry %s returned OrderKey=0", tc.id)
+		}
+	}
+
+	// ClientRegistry: Pegged, TrailingStop, TrailingStopLimit.
+	for _, tc := range []struct {
+		id      string
+		ordType OrdType
+		limitPx *Price
+		spec    PriceSpec
+	}{
+		{"C-PEG", OrdTypePegged, &Price{Mantissa: 10050, Scale: 2}, pegSpec},
+		{"C-TS", OrdTypeTrailingStop, nil, trailAbsSpec},
+		{"C-TSL", OrdTypeTrailingStopLimit, nil, trailLimitBpsSpec},
+	} {
+		out, err := creg.SendNew(ClientNewOrder{
+			ClOrdID:        tc.id,
+			InstrumentID:   "AAPL",
+			Side:           SideBuy,
+			OrdType:        tc.ordType,
+			TIF:            TIFGtc,
+			TermPriceScale: 2,
+			TermQtyScale:   0,
+			Qty:            Qty{Mantissa: 100, Scale: 0},
+			LimitPx:        tc.limitPx,
+			PriceSpec:      tc.spec,
+			TS:             1000,
+		})
+		if err != nil {
+			t.Fatalf("ClientRegistry %s failed: %v", tc.id, err)
+		}
+		if out.OrderKey == 0 {
+			t.Fatalf("ClientRegistry %s returned OrderKey=0", tc.id)
+		}
+	}
+}
