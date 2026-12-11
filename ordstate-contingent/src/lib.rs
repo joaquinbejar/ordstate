@@ -21,8 +21,9 @@ pub mod types;
 
 pub use error::ContingentError;
 pub use multileg::{
-    LegId, MAX_MULTILEG_PREFIX_LEN, MultiLegAction, MultiLegConfig, MultiLegError, MultiLegEvent,
-    MultiLegId, MultiLegLegSpec, MultiLegLegState, MultiLegOrder, MultiLegStatus, MultiLegTracker,
+    LegId, MAX_MULTILEG_LEGS, MAX_MULTILEG_PREFIX_LEN, MultiLegAction, MultiLegConfig,
+    MultiLegError, MultiLegEvent, MultiLegId, MultiLegLegSpec, MultiLegLegState, MultiLegOrder,
+    MultiLegStatus, MultiLegTracker,
 };
 pub use orchestrator::ContingentOrchestrator;
 pub use types::{

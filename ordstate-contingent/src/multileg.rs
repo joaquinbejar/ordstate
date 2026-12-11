@@ -299,6 +299,12 @@ impl Default for MultiLegConfig {
     }
 }
 
+/// Maximum number of legs supported in a single [`MultiLegOrder`] (`u16::MAX = 65_535`).
+///
+/// Bounding at `u16::MAX` ensures zero-based [`LegId`] indices and `u16` leg counters in
+/// [`MultiLegEvent::LeggedOut`] can never wrap or overflow.
+pub const MAX_MULTILEG_LEGS: usize = u16::MAX as usize;
+
 /// Errors returned by [`MultiLegTracker`].
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum MultiLegError {
@@ -307,6 +313,14 @@ pub enum MultiLegError {
     TooFewLegs {
         /// Number of legs supplied.
         count: usize,
+    },
+    /// Multi-leg strategies support at most [`MAX_MULTILEG_LEGS`] legs.
+    #[error("multi-leg strategy exceeds maximum of {max} legs, got {count}")]
+    TooManyLegs {
+        /// Number of legs supplied.
+        count: usize,
+        /// Maximum supported leg count (`MAX_MULTILEG_LEGS`).
+        max: usize,
     },
     /// A leg was registered with `ratio == 0`.
     #[error("leg at index {leg_index} has ratio 0")]
@@ -427,17 +441,24 @@ impl MultiLegTracker {
         }
     }
 
-    /// Registers a multi-leg strategy consisting of `N >= 2` already-submitted leg orders.
+    /// Registers a multi-leg strategy consisting of `2..=MAX_MULTILEG_LEGS` already-submitted leg orders.
     ///
     /// # Errors
-    /// Returns [`MultiLegError::TooFewLegs`], [`MultiLegError::ZeroRatio`],
-    /// [`MultiLegError::DuplicateOrderKey`], or [`MultiLegError::OrderAlreadyBound`].
+    /// Returns [`MultiLegError::TooFewLegs`], [`MultiLegError::TooManyLegs`],
+    /// [`MultiLegError::ZeroRatio`], [`MultiLegError::DuplicateOrderKey`], or
+    /// [`MultiLegError::OrderAlreadyBound`].
     pub fn register_multileg(
         &mut self,
         specs: &[MultiLegLegSpec],
     ) -> Result<MultiLegId, MultiLegError> {
         if specs.len() < 2 {
             return Err(MultiLegError::TooFewLegs { count: specs.len() });
+        }
+        if specs.len() > MAX_MULTILEG_LEGS {
+            return Err(MultiLegError::TooManyLegs {
+                count: specs.len(),
+                max: MAX_MULTILEG_LEGS,
+            });
         }
 
         let mut seen = BTreeSet::new();
@@ -461,7 +482,11 @@ impl MultiLegTracker {
 
         let mut legs = Vec::with_capacity(specs.len());
         for (idx, spec) in specs.iter().enumerate() {
-            let leg_id = LegId(idx as u16);
+            let leg_idx = u16::try_from(idx).map_err(|_| MultiLegError::TooManyLegs {
+                count: specs.len(),
+                max: MAX_MULTILEG_LEGS,
+            })?;
+            let leg_id = LegId(leg_idx);
             self.order_index.insert(spec.order_key, (id, leg_id));
             legs.push(MultiLegLegState {
                 leg_id,

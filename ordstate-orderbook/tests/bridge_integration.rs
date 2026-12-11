@@ -1505,3 +1505,33 @@ fn issue_56_non_crossing_preflight_fast_path_and_level_walking() {
     assert_eq!(take.trade_count, 2);
     assert_eq!(v.book().best_ask(), Some(20_002));
 }
+
+#[test]
+fn eviction_enabled_allows_crossing_matches_beyond_max_execs_per_order() {
+    let mut cfg = RegistryConfig::for_orders(16, [0xE1; 16]);
+    cfg.max_execs_per_order = 1;
+    cfg.allow_venue_ledger_eviction = true;
+    let mut venue = OrderBookVenue::try_new("AAPL", 0, 0, cfg).expect("venue");
+
+    // Rest a GTC sell of 2 at tick 100.
+    let maker = venue
+        .submit_limit("EV-M", Side::Sell, 2, 100, TimeInForce::Gtc, Timestamp(10))
+        .expect("maker");
+
+    // Two market buys of 1 each: both succeed under allow_venue_ledger_eviction = true.
+    let b1 = venue
+        .submit_market("EV-B1", Side::Buy, 1, Timestamp(20))
+        .expect("b1");
+    assert_eq!(b1.trade_count, 1);
+
+    let b2 = venue
+        .submit_market("EV-B2", Side::Buy, 1, Timestamp(30))
+        .expect("b2");
+    assert_eq!(b2.trade_count, 1);
+
+    let mv = venue.view(maker.order_key).expect("maker view");
+    assert_eq!(mv.ord_status, OrdStatus::Filled);
+    assert_eq!(mv.cum_executed.mantissa(), 2);
+    assert!(mv.history_incomplete);
+    assert_eq!(venue.book().best_ask(), None);
+}
