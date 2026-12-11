@@ -1165,8 +1165,8 @@ func TestIssue99ClientObsBoundarySnapshotsAndEvents(t *testing.T) {
 	if exported.Closure != ClosureCanceled {
 		t.Fatalf("expected ClosureCanceled after OnCanceledWithObs, got %+v", exported)
 	}
-	if exported.ObsBoundary == nil || exported.ObsBoundary.Epoch != 1 || exported.ObsBoundary.Seq != 101 {
-		t.Fatalf("expected exported snapshot ObsBoundary={1 101}, got %+v", exported.ObsBoundary)
+	if exported.ObsBoundary == nil || exported.ObsBoundary.Epoch != 1 || exported.ObsBoundary.Seq != 102 {
+		t.Fatalf("expected exported snapshot ObsBoundary={1 102} certifying contiguous exec, got %+v", exported.ObsBoundary)
 	}
 
 	// 8. AdoptOrder preserves ObsBoundary round-trip.

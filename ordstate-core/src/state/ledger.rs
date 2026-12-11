@@ -1333,6 +1333,39 @@ pub fn check_freshness_barrier(
     }
 }
 
+/// Updates `order.export_boundary_uncertified` when an execution, bust, or
+/// correction is applied. Must be called BEFORE [`advance_exec_boundary`].
+///
+/// The exported `obs_boundary` may advance past `order.cutover` only when every
+/// applied execution-ledger mutation since the last bounded authoritative anchor
+/// arrives contiguously (`seq == prev + 1`) in the same epoch. Any boundaryless
+/// execution, cross-epoch execution, sequence gap, or execution without a prior
+/// bounded cutover marks the export boundary uncertified so `export_order` emits
+/// `obs_boundary: None` rather than risking double-counting or hiding missing
+/// facts across adoption.
+#[inline]
+pub fn update_export_boundary_on_exec(order: &mut OrderState, obs_boundary: Option<ObsBoundary>) {
+    if order.unbounded_anchor || order.export_boundary_uncertified {
+        order.export_boundary_uncertified = true;
+        return;
+    }
+    let Some(c) = order.cutover else {
+        order.export_boundary_uncertified = true;
+        return;
+    };
+    let current_floor = match order.last_exec_boundary {
+        Some(le) if le.is_comparable(c) && le.seq() > c.seq() => le,
+        _ => c,
+    };
+    let is_contiguous = obs_boundary.is_some_and(|b| {
+        b.is_comparable(current_floor)
+            && b.seq().get() == current_floor.seq().get().saturating_add(1)
+    });
+    if !is_contiguous {
+        order.export_boundary_uncertified = true;
+    }
+}
+
 /// Shared execution watermark advance called identically on `OnExecution`,
 /// `OnTradeCancel`, and `OnTradeCorrect`.
 ///
@@ -1411,6 +1444,7 @@ mod tests {
             unbounded_anchor: false,
             adopted: false,
             exec_inst_conflict_reported: false,
+            export_boundary_uncertified: false,
             cutover: None,
             last_exec_boundary: None,
             last_lifecycle_boundary: None,
