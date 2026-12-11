@@ -1911,10 +1911,11 @@ impl ClientRegistry {
                 next.acct_price_scale = target_p_scale;
             }
             let rq = last_qty.widen_to(next.acct_qty_scale)?;
-            let rp = last_px.widen_to(next.acct_price_scale)?;
+            let rp = RawPrice(last_px.mantissa());
+            let px_delta = next.acct_price_scale.saturating_sub(last_px.scale());
             next.cum_executed = next.cum_executed.checked_add(rq)?;
             next.cum_accounted = next.cum_accounted.checked_add(rq)?;
-            let term = rq.checked_mul_price(rp)?;
+            let term = rq.checked_mul_price(rp)?.checked_widen(px_delta)?;
             next.notional = next.notional.checked_add(term)?;
             Ok((rq, rp))
         })();
@@ -2082,7 +2083,7 @@ impl ClientRegistry {
                         curr_report_slot: sr.slot,
                         qty: raw_qty,
                         px: raw_px,
-                        px_scale: next.acct_price_scale,
+                        px_scale: last_px.scale(),
                         rev_count: 0,
                         last_rev_num: None,
                         pre_anchor_untrusted: false,
@@ -3414,8 +3415,9 @@ impl ClientRegistry {
             let px_delta = next.acct_price_scale.saturating_sub(entry.px_scale);
             let old_term = old_q.checked_mul_price(entry.px)?.checked_widen(px_delta)?;
             let rq = new_qty.widen_to(next.acct_qty_scale)?;
-            let rp = new_px.widen_to(next.acct_price_scale)?;
-            let new_term = rq.checked_mul_price(rp)?;
+            let rp = RawPrice(new_px.mantissa());
+            let new_px_delta = next.acct_price_scale.saturating_sub(new_px.scale());
+            let new_term = rq.checked_mul_price(rp)?.checked_widen(new_px_delta)?;
 
             let new_exec = i128::from(next.cum_executed.get()) - i128::from(old_q.get())
                 + i128::from(rq.get());
@@ -3554,7 +3556,7 @@ impl ClientRegistry {
         if let Some(e) = self.ledger.get_exec_mut(exec_slot) {
             e.qty = raw_qty;
             e.px = raw_px;
-            e.px_scale = next.acct_price_scale;
+            e.px_scale = new_px.scale();
             e.rev_count = e.rev_count.saturating_add(1);
             if let Some(rn) = rev_num {
                 e.last_rev_num = Some(e.last_rev_num.map_or(rn, |old| old.max(rn)));
@@ -3659,6 +3661,26 @@ impl ClientRegistry {
             }
             if snapshot.ack == AckState::Acknowledged {
                 next.ack = AckState::Acknowledged;
+            }
+            if next.cum_reported > next.cum_accounted {
+                let missing = next.cum_reported.checked_sub(next.cum_accounted)?;
+                staged.push(ClientOutput::Gap {
+                    order_key: key,
+                    missing_qty: Qty::try_new(missing.get(), next.acct_qty_scale)?,
+                })?;
+            }
+            if next.exec_inst.is_all_or_none() && next.closure.is_closed() {
+                let (eff_cum, _) = next.client_effective_quantities();
+                if let Some(oq) = next.order_qty_at_acct_scale()
+                    && eff_cum.get() > 0
+                    && eff_cum < oq
+                {
+                    staged.push(ClientOutput::AllOrNonePartialClosure {
+                        order_key: key,
+                        cum_qty: Qty::try_new(eff_cum.get(), next.acct_qty_scale)?,
+                        order_qty: Qty::try_new(oq.get(), next.acct_qty_scale)?,
+                    })?;
+                }
             }
             advance_watermark(&mut next.last_snapshot_boundary, snapshot.obs_boundary);
             let written = self.flush_outputs(&staged, out_buf)?;
@@ -4063,8 +4085,8 @@ impl ClientRegistry {
             .limit_px
             .map_or(0, Price::scale)
             .max(snapshot.stop_px.map_or(0, Price::scale))
-            .max(spec_scale)
-            .max(snapshot.avg_px.map_or(0, Price::scale));
+            .max(spec_scale);
+        let acct_p_scale = p_scale.max(snapshot.avg_px.map_or(0, Price::scale));
         let q_scale = snapshot
             .order_qty
             .scale()
@@ -4171,7 +4193,7 @@ impl ClientRegistry {
             min_qty: raw_min,
             price_spec: snapshot.price_spec,
             last_restate_rev: 0,
-            acct_price_scale: p_scale,
+            acct_price_scale: acct_p_scale,
             acct_qty_scale: q_scale,
             cum_executed: RawQty::ZERO,
             cum_adjustments: raw_cum.get(),

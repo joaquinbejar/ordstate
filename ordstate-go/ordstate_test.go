@@ -2,6 +2,7 @@ package ordstate
 
 import (
 	"errors"
+	"reflect"
 	"testing"
 )
 
@@ -1312,5 +1313,434 @@ func TestIssue103ClientExecutionFreshnessProvenAfterBoundarylessSnapshot(t *test
 	}
 	if v, _ := cli.GetOrder(k); v.CumExecuted.Mantissa != 1 {
 		t.Fatalf("expected CumExecuted=1 after duplicate fill, got %+v", v)
+	}
+}
+
+func TestSendReplacePreservesTriStateTerms(t *testing.T) {
+	// Issue #109 reproduction: three identical registries issuing Keep, Clear, and Set
+	// for NewDisplayQty must produce distinct ApplyOutcome values under reflect.DeepEqual.
+	runDisplayCase := func(upd QtyUpdate) ApplyOutcome {
+		cli, err := NewClientRegistry(DefaultConfig(16))
+		if err != nil {
+			t.Fatalf("NewClientRegistry: %v", err)
+		}
+		defer cli.Close()
+
+		newOut, err := cli.SendNew(ClientNewOrder{
+			ClOrdID:        "RPL-109-1",
+			InstrumentID:   "AAPL",
+			Side:           SideBuy,
+			OrdType:        OrdTypeLimit,
+			TIF:            TIFGtc,
+			TermPriceScale: 2,
+			TermQtyScale:   0,
+			Qty:            Qty{Mantissa: 10, Scale: 0},
+			LimitPx:        &Price{Mantissa: 10000, Scale: 2},
+			DisplayQty:     &Qty{Mantissa: 2, Scale: 0},
+			MinQty:         &Qty{Mantissa: 1, Scale: 0},
+			TS:             100,
+		})
+		if err != nil {
+			t.Fatalf("SendNew: %v", err)
+		}
+		if _, err := cli.OnAckNew(newOut.OrderKey, "RPL-109-1", "V-109-1", 200); err != nil {
+			t.Fatalf("OnAckNew: %v", err)
+		}
+		rplOut, err := cli.SendReplace(ClientSendReplace{
+			ReqClOrdID:    "RPL-109-2",
+			OrderKey:      newOut.OrderKey,
+			NewQty:        Qty{Mantissa: 10, Scale: 0},
+			NewDisplayQty: upd,
+			TS:            300,
+		})
+		if err != nil {
+			t.Fatalf("SendReplace: %v", err)
+		}
+		if rplOut.Kind != OutcomeApplied || len(rplOut.Outputs) != 1 {
+			t.Fatalf("expected Applied with 1 output, got %+v", rplOut)
+		}
+		return rplOut
+	}
+
+	outKeep := runDisplayCase(QtyUpdate{})
+	outClear := runDisplayCase(ClearQty())
+	outSet := runDisplayCase(SetQty(Qty{Mantissa: 3, Scale: 0}))
+
+	if reflect.DeepEqual(outKeep, outClear) {
+		t.Fatalf("Keep and Clear SendReplace outcomes compared equal: %+v", outKeep)
+	}
+	if reflect.DeepEqual(outKeep, outSet) {
+		t.Fatalf("Keep and Set SendReplace outcomes compared equal: %+v", outKeep)
+	}
+	if reflect.DeepEqual(outClear, outSet) {
+		t.Fatalf("Clear and Set SendReplace outcomes compared equal: %+v", outClear)
+	}
+
+	rtKeep := outKeep.Outputs[0].ReplaceTerms
+	rtClear := outClear.Outputs[0].ReplaceTerms
+	rtSet := outSet.Outputs[0].ReplaceTerms
+	if rtKeep == nil || rtClear == nil || rtSet == nil {
+		t.Fatalf("expected non-nil ReplaceTerms on all SendReplace outputs")
+	}
+	if rtKeep.NewDisplayQty.Mode != FieldUpdateKeep {
+		t.Fatalf("expected FieldUpdateKeep, got %+v", rtKeep.NewDisplayQty)
+	}
+	if rtClear.NewDisplayQty.Mode != FieldUpdateClear {
+		t.Fatalf("expected FieldUpdateClear, got %+v", rtClear.NewDisplayQty)
+	}
+	if rtSet.NewDisplayQty.Mode != FieldUpdateSet || rtSet.NewDisplayQty.Value != (Qty{Mantissa: 3, Scale: 0}) {
+		t.Fatalf("expected FieldUpdateSet(3), got %+v", rtSet.NewDisplayQty)
+	}
+
+	// Also verify tri-state preservation for NewMinQty, NewLimitPx, and NewExpireAt.
+	cli, err := NewClientRegistry(DefaultConfig(16))
+	if err != nil {
+		t.Fatalf("NewClientRegistry: %v", err)
+	}
+	defer cli.Close()
+	newOut, err := cli.SendNew(ClientNewOrder{
+		ClOrdID:        "RPL-109-OPT",
+		InstrumentID:   "AAPL",
+		Side:           SideBuy,
+		OrdType:        OrdTypeLimit,
+		TIF:            TIFGtd,
+		TermPriceScale: 2,
+		TermQtyScale:   0,
+		Qty:            Qty{Mantissa: 20, Scale: 0},
+		LimitPx:        &Price{Mantissa: 10000, Scale: 2},
+		MinQty:         &Qty{Mantissa: 5, Scale: 0},
+		ExpireAt:       9000,
+		TS:             100,
+	})
+	if err != nil {
+		t.Fatalf("SendNew GTD: %v", err)
+	}
+	if _, err := cli.OnAckNew(newOut.OrderKey, "RPL-109-OPT", "V-109-OPT", 200); err != nil {
+		t.Fatalf("OnAckNew GTD: %v", err)
+	}
+	rplOpt, err := cli.SendReplace(ClientSendReplace{
+		ReqClOrdID:  "RPL-109-OPT-2",
+		OrderKey:    newOut.OrderKey,
+		NewQty:      Qty{Mantissa: 25, Scale: 0},
+		NewLimitPx:  SetPrice(Price{Mantissa: 10150, Scale: 2}),
+		NewMinQty:   ClearQty(),
+		NewExpireAt: SetUint64(12000),
+		TS:          300,
+	})
+	if err != nil {
+		t.Fatalf("SendReplace GTD: %v", err)
+	}
+	rt := rplOpt.Outputs[0].ReplaceTerms
+	if rt == nil {
+		t.Fatalf("expected ReplaceTerms on GTD replace")
+	}
+	if rt.NewQty != (Qty{Mantissa: 25, Scale: 0}) {
+		t.Fatalf("unexpected NewQty: %+v", rt.NewQty)
+	}
+	if rt.NewLimitPx.Mode != FieldUpdateSet || rt.NewLimitPx.Value != (Price{Mantissa: 10150, Scale: 2}) {
+		t.Fatalf("unexpected NewLimitPx: %+v", rt.NewLimitPx)
+	}
+	if rt.NewStopPx.Mode != FieldUpdateKeep {
+		t.Fatalf("expected NewStopPx Keep, got %+v", rt.NewStopPx)
+	}
+	if rt.NewMinQty.Mode != FieldUpdateClear {
+		t.Fatalf("expected NewMinQty Clear, got %+v", rt.NewMinQty)
+	}
+	if rt.NewExpireAt.Mode != FieldUpdateSet || rt.NewExpireAt.Value != 12000 {
+		t.Fatalf("unexpected NewExpireAt: %+v", rt.NewExpireAt)
+	}
+}
+
+func TestOutputPayloadDecodingCompleteness(t *testing.T) {
+	// 1. SendNewOrder: side, ord_type, tif, and arena-backed EventTerms.
+	cli, err := NewClientRegistry(DefaultConfig(16))
+	if err != nil {
+		t.Fatalf("NewClientRegistry: %v", err)
+	}
+	defer cli.Close()
+
+	sendOut, err := cli.SendNew(ClientNewOrder{
+		ClOrdID:        "C-120-1",
+		InstrumentID:   "AAPL",
+		Side:           SideSell,
+		OrdType:        OrdTypeLimit,
+		TIF:            TIFGtd,
+		ExecInst:       1, // PostOnly
+		TermPriceScale: 2,
+		TermQtyScale:   0,
+		Qty:            Qty{Mantissa: 100, Scale: 0},
+		LimitPx:        &Price{Mantissa: 15025, Scale: 2},
+		DisplayQty:     &Qty{Mantissa: 20, Scale: 0},
+		MinQty:         &Qty{Mantissa: 5, Scale: 0},
+		ExpireAt:       99999,
+		TS:             100,
+	})
+	if err != nil {
+		t.Fatalf("SendNew: %v", err)
+	}
+	var sendEff *Output
+	for i := range sendOut.Outputs {
+		if sendOut.Outputs[i].Kind == OutputKindEffect && sendOut.Outputs[i].SubKind == EffectSendNewOrder {
+			sendEff = &sendOut.Outputs[i]
+			break
+		}
+	}
+	if sendEff == nil {
+		t.Fatalf("expected EffectSendNewOrder in %+v", sendOut.Outputs)
+	}
+	if sendEff.Side != SideSell || sendEff.OrdType != OrdTypeLimit || sendEff.TIF != TIFGtd {
+		t.Fatalf("unexpected SendNewOrder side/type/tif: %d/%d/%d", sendEff.Side, sendEff.OrdType, sendEff.TIF)
+	}
+	et, ok := sendEff.EventTerms()
+	if !ok {
+		t.Fatalf("expected EventTerms on EffectSendNewOrder")
+	}
+	if et.OrdType != OrdTypeLimit || et.TIF != TIFGtd || et.ExecInst != 1 || et.OrderQty != (Qty{Mantissa: 100, Scale: 0}) {
+		t.Fatalf("unexpected SendNewOrder EventTerms: %+v", et)
+	}
+	if et.LimitPx == nil || *et.LimitPx != (Price{Mantissa: 15025, Scale: 2}) {
+		t.Fatalf("unexpected LimitPx: %+v", et.LimitPx)
+	}
+	if et.DisplayQty == nil || *et.DisplayQty != (Qty{Mantissa: 20, Scale: 0}) {
+		t.Fatalf("unexpected DisplayQty: %+v", et.DisplayQty)
+	}
+	if et.MinQty == nil || *et.MinQty != (Qty{Mantissa: 5, Scale: 0}) {
+		t.Fatalf("unexpected MinQty: %+v", et.MinQty)
+	}
+	if !et.HasExpireAt || et.ExpireAt != 99999 {
+		t.Fatalf("unexpected ExpireAt: %v/%d", et.HasExpireAt, et.ExpireAt)
+	}
+
+	// 2. AnomalyOverfill (cum_qty + order_qty) and AnomalyGap (missing_qty).
+	k := sendOut.OrderKey
+	if _, err := cli.OnAckNew(k, "C-120-1", "V-120-1", 200); err != nil {
+		t.Fatalf("OnAckNew: %v", err)
+	}
+	gapOut, err := cli.OnExecutionReport(ClientExecution{
+		OrderKey:    k,
+		ExecID:      "EX-GAP",
+		LastQty:     Qty{Mantissa: 40, Scale: 0},
+		LastPx:      Price{Mantissa: 15025, Scale: 2},
+		ReportedCum: &Qty{Mantissa: 100, Scale: 0},
+		TS:          300,
+	})
+	if err != nil {
+		t.Fatalf("OnExecutionReport gap: %v", err)
+	}
+	var foundGap bool
+	for _, o := range gapOut.Outputs {
+		if o.Kind == OutputKindAnomaly && o.SubKind == AnomalyGap {
+			foundGap = true
+			if o.MissingQty != (Qty{Mantissa: 60, Scale: 0}) {
+				t.Fatalf("expected MissingQty=60, got %+v", o.MissingQty)
+			}
+		}
+	}
+	if !foundGap {
+		t.Fatalf("expected AnomalyGap in %+v", gapOut.Outputs)
+	}
+
+	overOut, err := cli.OnExecutionReport(ClientExecution{
+		OrderKey: k,
+		ExecID:   "EX-OVER",
+		LastQty:  Qty{Mantissa: 110, Scale: 0},
+		LastPx:   Price{Mantissa: 15025, Scale: 2},
+		TS:       400,
+	})
+	if err != nil {
+		t.Fatalf("OnExecutionReport overfill: %v", err)
+	}
+	var foundOverfill bool
+	for _, o := range overOut.Outputs {
+		if o.Kind == OutputKindAnomaly && o.SubKind == AnomalyOverfill {
+			foundOverfill = true
+			if o.CumQty != (Qty{Mantissa: 150, Scale: 0}) || o.OrderQty != (Qty{Mantissa: 100, Scale: 0}) {
+				t.Fatalf("expected Overfill cum=150 order=100, got cum=%+v order=%+v", o.CumQty, o.OrderQty)
+			}
+		}
+	}
+	if !foundOverfill {
+		t.Fatalf("expected AnomalyOverfill in %+v", overOut.Outputs)
+	}
+
+	// 3. AnomalyUnknownExecInst (unknown bits).
+	snapOut, err := cli.AdoptOrder(ClientAdoptOrder{
+		ClOrdID:      "C-120-UNK",
+		VenueOrderID: "V-120-UNK",
+		InstrumentID: "AAPL",
+		Snapshot: OrderSnapshot{
+			Side:     SideBuy,
+			OrdType:  OrdTypeLimit,
+			TIF:      TIFGtc,
+			Ack:      AckAcknowledged,
+			Closure:  ClosureOpen,
+			OrderQty: Qty{Mantissa: 10, Scale: 0},
+			LimitPx:  &Price{Mantissa: 10000, Scale: 2},
+			ExecInst: 1 << 10,
+		},
+		TS: 500,
+	})
+	if err != nil {
+		t.Fatalf("AdoptOrder unknown exec_inst: %v", err)
+	}
+	var foundUnknownExecInst bool
+	for _, o := range snapOut.Outputs {
+		if o.Kind == OutputKindAnomaly && o.SubKind == AnomalyUnknownExecInst {
+			foundUnknownExecInst = true
+			if o.UnknownExecInst != (1 << 10) {
+				t.Fatalf("expected UnknownExecInst=0x%x, got 0x%x", 1<<10, o.UnknownExecInst)
+			}
+		}
+	}
+	if !foundUnknownExecInst {
+		t.Fatalf("expected AnomalyUnknownExecInst in %+v", snapOut.Outputs)
+	}
+
+	// 4. Venue: NotifyRequestStaged ReqKind + EmitExecReport EventTerms on Replaced & Restated.
+	reg, err := NewVenueRegistry(DefaultConfig(16))
+	if err != nil {
+		t.Fatalf("NewVenueRegistry: %v", err)
+	}
+	defer reg.Close()
+
+	vNew, err := reg.ClientNewOrder(VenueNewOrder{
+		ClOrdID:        "V-120-1",
+		ReportExecID:   "VR-0",
+		InstrumentID:   "AAPL",
+		Side:           SideBuy,
+		OrdType:        OrdTypeLimit,
+		TIF:            TIFGtc,
+		ExecInst:       1,
+		TermPriceScale: 2,
+		TermQtyScale:   0,
+		Qty:            Qty{Mantissa: 100, Scale: 0},
+		LimitPx:        &Price{Mantissa: 10000, Scale: 2},
+		DisplayQty:     &Qty{Mantissa: 10, Scale: 0},
+		TS:             100,
+	})
+	if err != nil {
+		t.Fatalf("ClientNewOrder: %v", err)
+	}
+	vk := vNew.OrderKey
+	if _, err := reg.EngineAcceptNew(vk, "VR-1", "VID-120-1", 200); err != nil {
+		t.Fatalf("EngineAcceptNew: %v", err)
+	}
+
+	rplStage, err := reg.ClientReplaceRequest(VenueReplaceRequest{
+		ClOrdID:       "V-120-R1",
+		OrigClOrdID:   "V-120-1",
+		ReportExecID:  "VR-2",
+		NewQty:        Qty{Mantissa: 80, Scale: 0},
+		NewLimitPx:    SetPrice(Price{Mantissa: 10100, Scale: 2}),
+		NewDisplayQty: ClearQty(),
+		TS:            300,
+	})
+	if err != nil {
+		t.Fatalf("ClientReplaceRequest: %v", err)
+	}
+	var stagedReplace bool
+	for _, o := range rplStage.Outputs {
+		if o.Kind == OutputKindNotification && o.SubKind == NotifyRequestStaged {
+			stagedReplace = true
+			if o.ReqKind != RequestKindReplace {
+				t.Fatalf("expected RequestKindReplace, got %d", o.ReqKind)
+			}
+		}
+	}
+	if !stagedReplace {
+		t.Fatalf("expected NotifyRequestStaged(Replace) in %+v", rplStage.Outputs)
+	}
+
+	rplAcc, err := reg.EngineAcceptReplace(vk, "VR-3", "V-120-R1", "", 400)
+	if err != nil {
+		t.Fatalf("EngineAcceptReplace: %v", err)
+	}
+	etRpl, ok := rplAcc.Outputs[0].EventTerms()
+	if !ok {
+		t.Fatalf("expected EventTerms on Replaced EmitExecReport")
+	}
+	if etRpl.OrderQty != (Qty{Mantissa: 80, Scale: 0}) || etRpl.LimitPx == nil || *etRpl.LimitPx != (Price{Mantissa: 10100, Scale: 2}) || etRpl.DisplayQty != nil {
+		t.Fatalf("unexpected Replaced EventTerms: %+v", etRpl)
+	}
+
+	// Trailing stop order to verify Restated EmitExecReport EventTerms.
+	tsNew, err := reg.ClientNewOrder(VenueNewOrder{
+		ClOrdID:        "V-120-TS",
+		ReportExecID:   "VR-TS-0",
+		InstrumentID:   "AAPL",
+		Side:           SideSell,
+		OrdType:        OrdTypeTrailingStop,
+		TIF:            TIFGtc,
+		TermPriceScale: 2,
+		TermQtyScale:   0,
+		Qty:            Qty{Mantissa: 50, Scale: 0},
+		StopPx:         &Price{Mantissa: 9800, Scale: 2},
+		PriceSpec: PriceSpec{
+			Kind:            PriceSpecTrail,
+			TrailOffsetKind: TrailOffsetAbsolute,
+			OffsetPx:        &Price{Mantissa: 200, Scale: 2},
+		},
+		TS: 410,
+	})
+	if err != nil {
+		t.Fatalf("ClientNewOrder trailing stop: %v", err)
+	}
+	if _, err := reg.EngineAcceptNew(tsNew.OrderKey, "VR-TS-1", "VID-TS-1", 420); err != nil {
+		t.Fatalf("EngineAcceptNew trailing stop: %v", err)
+	}
+	restateOut, err := reg.EngineRestate(tsNew.OrderKey, "VR-TS-2", RestateRepricing, 1, Price{Mantissa: 9950, Scale: 2}, 500)
+	if err != nil {
+		t.Fatalf("EngineRestate: %v", err)
+	}
+	etRes, ok := restateOut.Outputs[0].EventTerms()
+	if !ok {
+		t.Fatalf("expected EventTerms on Restated EmitExecReport")
+	}
+	if etRes.StopPx == nil || *etRes.StopPx != (Price{Mantissa: 9950, Scale: 2}) {
+		t.Fatalf("unexpected Restated EventTerms: %+v", etRes)
+	}
+
+	cxlStage, err := reg.ClientCancelRequest("V-120-C1", "V-120-R1", "VR-5", 600)
+	if err != nil {
+		t.Fatalf("ClientCancelRequest: %v", err)
+	}
+	var stagedCancel bool
+	for _, o := range cxlStage.Outputs {
+		if o.Kind == OutputKindNotification && o.SubKind == NotifyRequestStaged {
+			stagedCancel = true
+			if o.ReqKind != RequestKindCancel {
+				t.Fatalf("expected RequestKindCancel, got %d", o.ReqKind)
+			}
+		}
+	}
+	if !stagedCancel {
+		t.Fatalf("expected NotifyRequestStaged(Cancel) in %+v", cxlStage.Outputs)
+	}
+
+	// 5. OrderView newly-exposed fields.
+	view, err := reg.GetOrder(vk)
+	if err != nil {
+		t.Fatalf("GetOrder: %v", err)
+	}
+	if view.OrderKey != vk {
+		t.Fatalf("expected OrderKey=%d, got %d", vk, view.OrderKey)
+	}
+	if view.TermPriceScale != 2 || view.TermQtyScale != 0 {
+		t.Fatalf("unexpected term scales: %d/%d", view.TermPriceScale, view.TermQtyScale)
+	}
+	if view.AcceptedPriceScale != 2 || view.AcceptedQtyScale != 0 {
+		t.Fatalf("unexpected accepted scales: %d/%d", view.AcceptedPriceScale, view.AcceptedQtyScale)
+	}
+	if view.AcctPriceScale != 2 || view.AcctQtyScale != 0 {
+		t.Fatalf("unexpected acct scales: %d/%d", view.AcctPriceScale, view.AcctQtyScale)
+	}
+	if view.ExecInst != 1 {
+		t.Fatalf("expected ExecInst=1, got %d", view.ExecInst)
+	}
+	if view.LedgerRemainingShare == 0 || view.SeenReportsRemaining == 0 {
+		t.Fatalf("expected positive remaining capacities, got ledger=%d seen=%d", view.LedgerRemainingShare, view.SeenReportsRemaining)
+	}
+	if view.HistoryIncomplete || view.ClosureSource != 0 {
+		t.Fatalf("unexpected HistoryIncomplete=%v ClosureSource=%d", view.HistoryIncomplete, view.ClosureSource)
 	}
 }

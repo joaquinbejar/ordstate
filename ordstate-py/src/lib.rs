@@ -6,8 +6,16 @@ use pyo3::intern;
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyBytes, PyDict, PyList, PyString};
 
+use std::sync::OnceLock;
+
 fn to_py_err<E: core::fmt::Display>(err: E) -> PyErr {
-    PyValueError::new_err(err.to_string())
+    let msg = err.to_string();
+    if msg.contains("is finer than immutable order term scale") {
+        return PyValueError::new_err(format!(
+            "{msg}; pass explicit term_price_scale / term_qty_scale when creating the order to allow finer decimal precision"
+        ));
+    }
+    PyValueError::new_err(msg)
 }
 
 fn bytes_to_py_str<'py>(py: Python<'py>, bytes: &[u8]) -> Bound<'py, PyString> {
@@ -229,9 +237,32 @@ fn parse_price_spec(spec: Option<&Bound<'_, PyDict>>) -> PyResult<PriceSpec> {
 #[derive(Clone, Copy, Debug)]
 struct ClearSentinel;
 
+static CLEAR_SINGLETON: OnceLock<Py<ClearSentinel>> = OnceLock::new();
+
+fn clear_singleton(py: Python<'_>) -> PyResult<Py<ClearSentinel>> {
+    if let Some(existing) = CLEAR_SINGLETON.get() {
+        return Ok(existing.clone_ref(py));
+    }
+    let created = Py::new(py, ClearSentinel)?;
+    let _ = CLEAR_SINGLETON.set(created.clone_ref(py));
+    Ok(CLEAR_SINGLETON.get().map_or(created, |s| s.clone_ref(py)))
+}
+
 #[pymethods]
 impl ClearSentinel {
     fn __repr__(&self) -> &'static str {
+        "CLEAR"
+    }
+
+    fn __copy__(slf: Py<Self>) -> Py<Self> {
+        slf
+    }
+
+    fn __deepcopy__(slf: Py<Self>, _memo: &Bound<'_, PyAny>) -> Py<Self> {
+        slf
+    }
+
+    fn __reduce__(&self) -> &'static str {
         "CLEAR"
     }
 }
@@ -903,6 +934,13 @@ impl Price {
         (self.inner.mantissa(), self.inner.scale())
     }
 
+    fn __reduce__<'py>(&self, py: Python<'py>) -> PyResult<(Bound<'py, PyAny>, (i64, u8))> {
+        Ok((
+            py.get_type::<Self>().into_any(),
+            (self.inner.mantissa(), self.inner.scale()),
+        ))
+    }
+
     fn __copy__(&self) -> Self {
         *self
     }
@@ -970,6 +1008,13 @@ impl Qty {
 
     fn __getnewargs__(&self) -> (i64, u8) {
         (self.inner.mantissa(), self.inner.scale())
+    }
+
+    fn __reduce__<'py>(&self, py: Python<'py>) -> PyResult<(Bound<'py, PyAny>, (i64, u8))> {
+        Ok((
+            py.get_type::<Self>().into_any(),
+            (self.inner.mantissa(), self.inner.scale()),
+        ))
     }
 
     fn __copy__(&self) -> Self {
@@ -1894,43 +1939,52 @@ fn client_output_to_dict<'py>(py: Python<'py>, out: &ClientOutput) -> PyResult<B
             d.set_item(
                 intern!(py, "new_limit_px"),
                 match replace_terms.new_limit_px {
-                    FieldUpdate::Set(p) => Some(Py::new(py, Price { inner: p })?),
-                    FieldUpdate::Keep | FieldUpdate::Clear => None,
+                    FieldUpdate::Set(p) => Py::new(py, Price { inner: p })?.into_any(),
+                    FieldUpdate::Keep => py.None(),
+                    FieldUpdate::Clear => clear_singleton(py)?.into_any(),
                 },
             )?;
             d.set_item(
                 intern!(py, "new_stop_px"),
                 match replace_terms.new_stop_px {
-                    FieldUpdate::Set(p) => Some(Py::new(py, Price { inner: p })?),
-                    FieldUpdate::Keep | FieldUpdate::Clear => None,
+                    FieldUpdate::Set(p) => Py::new(py, Price { inner: p })?.into_any(),
+                    FieldUpdate::Keep => py.None(),
+                    FieldUpdate::Clear => clear_singleton(py)?.into_any(),
                 },
             )?;
             d.set_item(
                 intern!(py, "new_expire_at"),
                 match replace_terms.new_expire_at {
-                    FieldUpdate::Set(ts) => Some(ts.0),
-                    FieldUpdate::Keep | FieldUpdate::Clear => None,
+                    FieldUpdate::Set(ts) => ts.0.into_pyobject(py)?.into_any().unbind(),
+                    FieldUpdate::Keep => py.None(),
+                    FieldUpdate::Clear => clear_singleton(py)?.into_any(),
                 },
             )?;
             d.set_item(
                 intern!(py, "new_display_qty"),
                 match replace_terms.new_display_qty {
-                    FieldUpdate::Set(q) => Some(Py::new(py, Qty { inner: q.as_qty() })?),
-                    FieldUpdate::Keep | FieldUpdate::Clear => None,
+                    FieldUpdate::Set(q) => Py::new(py, Qty { inner: q.as_qty() })?.into_any(),
+                    FieldUpdate::Keep => py.None(),
+                    FieldUpdate::Clear => clear_singleton(py)?.into_any(),
                 },
             )?;
             d.set_item(
                 intern!(py, "new_min_qty"),
                 match replace_terms.new_min_qty {
-                    FieldUpdate::Set(q) => Some(Py::new(py, Qty { inner: q.as_qty() })?),
-                    FieldUpdate::Keep | FieldUpdate::Clear => None,
+                    FieldUpdate::Set(q) => Py::new(py, Qty { inner: q.as_qty() })?.into_any(),
+                    FieldUpdate::Keep => py.None(),
+                    FieldUpdate::Clear => clear_singleton(py)?.into_any(),
                 },
             )?;
             d.set_item(
                 intern!(py, "new_price_spec"),
                 match replace_terms.new_price_spec {
-                    FieldUpdate::Set(ps) => price_spec_to_py(py, ps)?,
-                    FieldUpdate::Keep | FieldUpdate::Clear => None,
+                    FieldUpdate::Set(ps) => match price_spec_to_py(py, ps)? {
+                        Some(dict) => dict.into_any().unbind(),
+                        None => py.None(),
+                    },
+                    FieldUpdate::Keep => py.None(),
+                    FieldUpdate::Clear => clear_singleton(py)?.into_any(),
                 },
             )?;
             d.set_item(
@@ -3712,7 +3766,8 @@ impl ClientRegistry {
 #[pymodule]
 fn _ordstate(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
-    m.add("CLEAR", Py::new(m.py(), ClearSentinel)?)?;
+    m.add_class::<ClearSentinel>()?;
+    m.add("CLEAR", clear_singleton(m.py())?)?;
     m.add_class::<Price>()?;
     m.add_class::<Qty>()?;
     m.add_class::<RegistryConfig>()?;

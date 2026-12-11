@@ -51,14 +51,16 @@ Full order lifecycle (`New → Ack → Fill → Purge`, 4 transitions per cycle)
 | **Rust (`ordstate-core`)** | Client (`apply_no_record`) | **329.4 ns** (p50) | **82.4 ns/op** | **11.65 M ops/s** | 0 heap allocations, replay skipped |
 | **Rust (`ordstate-core`)** | Client (`apply`) | **393.2 ns** (p50) | **98.3 ns/op** | **10.07 M ops/s** | 0 heap allocations, with v3 replay |
 | **C11 FFI (`ordstate-ffi`)** | Venue | **466.9 ns** (mean) | **116.7 ns/op** | **8.57 M ops/s** | Full C ABI `1.0` + 144 B `event_terms` arena (~34 ns FFI overhead/call) |
-| **Go (`ordstate-go`, cgo)** | Venue | **733.3 ns** (mean) | **183.3 ns/op** | **5.45 M ops/s** | Reusable CGo scratch buffers (`424 B/op`, `6 allocs/op`) |
-| **Go (`ordstate-go`, cgo)** | Client | **813.0 ns** (mean) | **203.3 ns/op** | **4.92 M ops/s** | Reusable CGo scratch buffers (`600 B/op`, `6 allocs/op`) |
+| **Go (`ordstate-go`, cgo)** | Venue | **990.0 ns** (mean) | **247.5 ns/op** | **4.04 M ops/s** | Full payload decoding + on-demand `EventTerms` + scratch buffers (`1,832 B/op`, `9 allocs/op`) |
+| **Go (`ordstate-go`, cgo)** | Client | **1,065.0 ns** (mean) | **266.3 ns/op** | **3.76 M ops/s** | Full payload decoding + on-demand `EventTerms` + scratch buffers (`1,641 B/op`, `10 allocs/op`) |
 | **Python (`ordstate-py`, PyO3)** | Venue | **4,833.0 ns** (p50) | **1,208.2 ns/op** | **0.79 M ops/s** | Includes Python `dict`/`list` output construction |
 | **Python (`ordstate-py`, PyO3)** | Client | **4,709.0 ns** (p50) | **1,177.2 ns/op** | **0.79 M ops/s** | Includes Python `dict`/`list` output construction |
 
 ### Bottleneck Optimization Note (`ordstate-go`)
 
-Initial profiling of `ordstate-go` showed `2,143 ns/cycle` (`9,423 B/op`, `28 allocs/op`) caused by per-call Go heap escapes for `outBuf`/`arena` and `C.CBytes` (`malloc`/`free`) for every external ID string. Moving `outBuf`, `arena`, and a single 192-byte C-allocated ID scratch block (`3 × 64 B`) into each registry handle reduced allocations by **95.5%** (`9,423 B → 424 B`) and improved throughput **2.92×** (`1.87 M → 5.45 M ops/s`).
+Initial profiling of `ordstate-go` (header-only outputs) showed `2,143 ns/cycle` (`9,423 B/op`, `28 allocs/op`) caused by per-call Go heap escapes for `outBuf`/`arena` and `C.CBytes` (`malloc`/`free`) for every external ID string. Moving `outBuf`, `arena`, and a single 192-byte C-allocated ID scratch block (`3 × 64 B`) into each registry handle reduced header-only allocations by **95.5%** (`9,423 B → 424 B`, `733 ns/cycle`).
+
+With full `Output` payload decoding across all 34 C ABI tags (ID strings, quantities/prices, `ReplaceTerms`, and arena-backed `EventTerms`), keeping hot-path C request structs in the per-registry scratch block, slicing all ID strings from a single per-call arena string copy, and decoding `EventTerms` on demand via `Output.EventTerms()` keeps the 4-apply lifecycle at **`990 ns/cycle` (`1,832 B/op`, `9 allocs/op`)** for Venue and **`1,065 ns/cycle` (`1,641 B/op`, `10 allocs/op`)** for Client (down from `1,052–1,197 ns`, `15–17 allocs/op`).
 
 ---
 
