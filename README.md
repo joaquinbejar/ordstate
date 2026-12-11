@@ -241,7 +241,7 @@ ordstate/
 ├── ordstate-cpp/           # Header-only C++20 RAII wrapper (include/ordstate.hpp)
 ├── ordstate-py/            # Python bindings via PyO3 + maturin (abi3, Python 3.9+)
 ├── ordstate-go/            # Idiomatic Go module via cgo + pkg-config over C ABI 1.0
-├── fuzz/                   # 5 libFuzzer targets (venue, client, ABI, replay codec, differential)
+├── fuzz/                   # 5 libFuzzer targets (venue, client, FFI venue, FFI client, replay codec)
 └── docs/                   # Generated transition tables, ABI spec, FIX 4.4 deviations, diagrams
 ```
 
@@ -299,12 +299,16 @@ fn main() -> Result<(), OrdstateError> {
             instrument_id: instrument,
             side: Side::Buy,
             ord_type: OrdType::Limit,
-            tif: TimeInForce::Day,
+            tif: TimeInForce::Gtc,
+            exec_inst: ExecInstFlags::NONE,
             term_price_scale: 2,
             term_qty_scale: 0,
             qty,
             limit_px: Some(px),
             stop_px: None,
+            display_qty: None,
+            min_qty: None,
+            price_spec: PriceSpec::None,
             expire_at: None,
             user_data: UserData(0),
             ts: Timestamp(1_000),
@@ -336,7 +340,7 @@ fn main() -> Result<(), OrdstateError> {
         &mut out_buf,
     )?;
 
-    let view = venue.order_view(key).expect("active order view");
+    let view = venue.get_order(key)?;
     assert_eq!(view.cum_executed.mantissa(), 40);
     assert_eq!(view.leaves_qty.mantissa(), 60);
     Ok(())
@@ -441,7 +445,7 @@ See [`ordstate-py/README.md`](ordstate-py/README.md) for full documentation.
 Install the Go module (links against `libordstate` ABI `1.0` via `pkg-config`; prebuilt archives are attached to every [GitHub Release](https://github.com/joaquinbejar/ordstate/releases)):
 
 ```bash
-go get github.com/joaquinbejar/ordstate/ordstate-go@v1.0.0
+go get github.com/joaquinbejar/ordstate/ordstate-go@v1.2.1
 ```
 
 ```go

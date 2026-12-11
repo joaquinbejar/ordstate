@@ -66,6 +66,16 @@ c-test:
 		$(FFI_CRATE)/tests/c/test_all_symbols.c \
 		$(FFI_LIB) $(FFI_LINK_FLAGS) -o target/c_test_all_symbols
 	target/c_test_all_symbols
+ifeq ($(UNAME_S),Darwin)
+	ln -sf libordstate.dylib target/debug/libordstate.1.dylib
+else ifeq ($(UNAME_S),Linux)
+	ln -sf libordstate.so target/debug/libordstate.so.1
+endif
+	$(CC) -std=c11 -Wall -Wextra -Werror -fsanitize=address,undefined \
+		-I$(FFI_CRATE)/include \
+		$(FFI_CRATE)/tests/c/test_smoke.c \
+		-Ltarget/debug -Wl,-rpath,target/debug -lordstate $(FFI_LINK_FLAGS) -o target/c_test_smoke_shared
+	target/c_test_smoke_shared
 
 cpp-test:
 	$(CARGO) build -p $(FFI_CRATE)

@@ -27,3 +27,13 @@ pub mod types;
 /// Authoritative venue perspective.
 #[cfg(feature = "venue")]
 pub mod venue;
+
+#[cfg(feature = "client")]
+pub use client::ClientRegistry;
+pub use state::order::{OrderState, OrderView};
+#[cfg(feature = "venue")]
+pub use venue::VenueRegistry;
+
+#[cfg(all(doctest, feature = "venue"))]
+#[doc = include_str!("../../README.md")]
+mod _readme_doctests {}

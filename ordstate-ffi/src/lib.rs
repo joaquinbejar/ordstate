@@ -139,4 +139,36 @@ mod tests {
         );
         unsafe { ordstate_venue_free(h) };
     }
+
+    #[test]
+    fn test_issue_84_huge_capacity_returns_error_not_abort() {
+        let cfg = ordstate_config_t {
+            struct_size: core::mem::size_of::<ordstate_config_t>() as u32,
+            max_orders: 4,
+            max_aliases: 16,
+            max_aliases_per_order: u32::MAX,
+            max_ledger_entries: 16,
+            max_execs_per_order: 8,
+            max_seen_reports: 16,
+            allow_venue_ledger_eviction: 0,
+            emit_pending_cancel_report: 0,
+            _reserved: [0; 6],
+            hash_seed: [0x84; 16],
+        };
+        let mut vh: *mut ordstate_venue_t = core::ptr::null_mut();
+        let mut ch: *mut ordstate_client_t = core::ptr::null_mut();
+        let mut diag = ordstate_diag_t {
+            struct_size: core::mem::size_of::<ordstate_diag_t>() as u32,
+            code: 0,
+            msg_len: 0,
+            msg: [0; 128],
+        };
+        let vst = unsafe { ordstate_venue_create(&cfg, &mut vh, &mut diag) };
+        assert_eq!(vst, ORDSTATE_STATUS_VALIDATION_FAILED);
+        assert!(vh.is_null());
+
+        let cst = unsafe { ordstate_client_create(&cfg, &mut ch, &mut diag) };
+        assert_eq!(cst, ORDSTATE_STATUS_VALIDATION_FAILED);
+        assert!(ch.is_null());
+    }
 }

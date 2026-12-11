@@ -66,7 +66,7 @@ struct SeenIndex {
 }
 
 impl SeenIndex {
-    fn new(max_entries: usize, hash_seed: [u8; 16]) -> Self {
+    fn try_new(max_entries: usize, hash_seed: [u8; 16]) -> Result<Self, StorageError> {
         let mut lo = [0u8; 8];
         let mut hi = [0u8; 8];
         lo.copy_from_slice(&hash_seed[0..8]);
@@ -78,20 +78,30 @@ impl SeenIndex {
             0
         } else {
             max_entries
-                .saturating_mul(2)
-                .max(4)
-                .checked_next_power_of_two()
-                .unwrap_or(1 << 30)
+                .checked_mul(2)
+                .map(|n| n.max(4))
+                .and_then(usize::checked_next_power_of_two)
+                .ok_or(StorageError::LedgerCapacityExceeded {
+                    resource: "seen_report_index",
+                })?
         };
 
-        Self {
-            buckets: vec![SeenIndexBucket::EMPTY; table_cap],
+        let mut buckets = Vec::new();
+        buckets
+            .try_reserve_exact(table_cap)
+            .map_err(|_| StorageError::LedgerCapacityExceeded {
+                resource: "seen_report_index",
+            })?;
+        buckets.resize(table_cap, SeenIndexBucket::EMPTY);
+
+        Ok(Self {
+            buckets,
             mask: table_cap.saturating_sub(1),
             len: 0,
             max_entries,
             k0,
             k1,
-        }
+        })
     }
 
     #[inline]
@@ -424,6 +434,9 @@ pub struct LedgerPool {
 
 impl LedgerPool {
     /// Pre-allocates the book-wide ledger and seen-report pools.
+    ///
+    /// # Panics
+    /// Panics if allocation fails. Prefer [`Self::try_new`] for fallible construction.
     #[must_use]
     pub fn new(
         scope: ExecIdScope,
@@ -433,35 +446,107 @@ impl LedgerPool {
         max_seen_reports: u32,
         hash_seed: [u8; 16],
     ) -> Self {
+        Self::try_new(
+            scope,
+            max_orders,
+            max_ledger_entries,
+            max_execs_per_order,
+            max_seen_reports,
+            hash_seed,
+        )
+        .expect("LedgerPool allocation failed")
+    }
+
+    /// Fallibly pre-allocates the book-wide ledger and seen-report pools.
+    ///
+    /// # Errors
+    /// Returns [`StorageError::LedgerCapacityExceeded`] if capacity arithmetic overflows
+    /// or backing allocation fails.
+    pub fn try_new(
+        scope: ExecIdScope,
+        max_orders: u32,
+        max_ledger_entries: u32,
+        max_execs_per_order: u32,
+        max_seen_reports: u32,
+        hash_seed: [u8; 16],
+    ) -> Result<Self, StorageError> {
         let mut idx_seed = hash_seed;
         idx_seed[0] ^= 0x3C;
         idx_seed[15] ^= 0xC3;
 
-        let seen_cap = max_seen_reports as usize;
-        let exec_cap = max_ledger_entries as usize;
+        let seen_cap = usize::try_from(max_seen_reports).map_err(|_| {
+            StorageError::LedgerCapacityExceeded {
+                resource: "seen_report_pool",
+            }
+        })?;
+        let exec_cap = usize::try_from(max_ledger_entries).map_err(|_| {
+            StorageError::LedgerCapacityExceeded {
+                resource: "exec_ledger_pool",
+            }
+        })?;
+        let orders_cap =
+            usize::try_from(max_orders).map_err(|_| StorageError::LedgerCapacityExceeded {
+                resource: "ledger_per_order",
+            })?;
 
-        let mut seen_free = Vec::with_capacity(seen_cap);
+        let mut seen_free = Vec::new();
+        seen_free.try_reserve_exact(seen_cap).map_err(|_| {
+            StorageError::LedgerCapacityExceeded {
+                resource: "seen_report_pool",
+            }
+        })?;
         for i in (0..max_seen_reports).rev() {
             seen_free.push(i);
         }
 
-        let mut exec_free = Vec::with_capacity(exec_cap);
+        let mut exec_free = Vec::new();
+        exec_free.try_reserve_exact(exec_cap).map_err(|_| {
+            StorageError::LedgerCapacityExceeded {
+                resource: "exec_ledger_pool",
+            }
+        })?;
         for i in (0..max_ledger_entries).rev() {
             exec_free.push(i);
         }
 
-        Self {
+        let mut seen_slots = Vec::new();
+        seen_slots.try_reserve_exact(seen_cap).map_err(|_| {
+            StorageError::LedgerCapacityExceeded {
+                resource: "seen_report_pool",
+            }
+        })?;
+        seen_slots.resize_with(seen_cap, SeenSlot::default);
+
+        let mut exec_slots = Vec::new();
+        exec_slots.try_reserve_exact(exec_cap).map_err(|_| {
+            StorageError::LedgerCapacityExceeded {
+                resource: "exec_ledger_pool",
+            }
+        })?;
+        exec_slots.resize_with(exec_cap, ExecSlot::default);
+
+        let mut per_order = Vec::new();
+        per_order.try_reserve_exact(orders_cap).map_err(|_| {
+            StorageError::LedgerCapacityExceeded {
+                resource: "ledger_per_order",
+            }
+        })?;
+        per_order.resize_with(orders_cap, OrderLedgerHead::default);
+
+        let seen_index = SeenIndex::try_new(seen_cap, idx_seed)?;
+
+        Ok(Self {
             scope,
             max_execs_per_order,
-            seen_slots: vec![SeenSlot::default(); seen_cap],
+            seen_slots,
             seen_free,
-            seen_index: SeenIndex::new(seen_cap, idx_seed),
+            seen_index,
             evict_head: NONE_IDX,
             evict_tail: NONE_IDX,
-            exec_slots: vec![ExecSlot::default(); exec_cap],
+            exec_slots,
             exec_free,
-            per_order: vec![OrderLedgerHead::default(); max_orders as usize],
-        }
+            per_order,
+        })
     }
 
     /// Returns the number of free slots remaining in the book-wide seen-report pool.
@@ -918,8 +1003,7 @@ impl LedgerPool {
                 && e.qty.get() > 0
             {
                 let px_delta = acct_price_scale.saturating_sub(e.px_scale);
-                let px_at_acct = e.px.checked_widen(px_delta)?;
-                let term = e.qty.checked_mul_price(px_at_acct)?;
+                let term = e.qty.checked_mul_price(e.px)?.checked_widen(px_delta)?;
                 total = total.checked_add(term)?;
             }
             cur = s.order_next;

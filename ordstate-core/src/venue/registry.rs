@@ -57,21 +57,21 @@ impl VenueRegistry {
         config.validate_venue()?;
         Ok(Self {
             config_digest: compute_config_digest(PERSPECTIVE_VENUE, &config),
-            slab: Slab::new(config.max_orders),
-            aliases: AliasIndex::new(
+            slab: Slab::try_new(config.max_orders)?,
+            aliases: AliasIndex::try_new(
                 config.max_orders,
                 config.max_aliases,
                 config.max_aliases_per_order,
                 config.hash_seed,
-            ),
-            ledger: LedgerPool::new(
+            )?,
+            ledger: LedgerPool::try_new(
                 ExecIdScope::RegistryWide,
                 config.max_orders,
                 config.max_ledger_entries,
                 config.max_execs_per_order,
                 config.max_seen_reports,
                 config.hash_seed,
-            ),
+            )?,
             last_record_buf: [0u8; MAX_RECORD_BYTES],
             last_record_len: 0,
             replay_recording: true,
@@ -2556,6 +2556,16 @@ impl VenueRegistry {
         if raw_cum > raw_qty {
             return Err(TransitionError::Overfill.into());
         }
+        if snap.notional.get() < 0 {
+            return Err(OrdstateError::validation(
+                "venue import notional must be non-negative",
+            ));
+        }
+        if raw_cum.get() == 0 && snap.notional.get() != 0 {
+            return Err(OrdstateError::validation(
+                "venue import notional must be zero when cum_executed is zero",
+            ));
+        }
 
         let order = OrderState {
             ack: snap.ack,
@@ -2611,6 +2621,7 @@ impl VenueRegistry {
             user_data: snap.user_data,
         };
         check_venue_order_invariants(&order)?;
+        let _ = order.avg_px()?;
 
         // Check duplicate aliases (including intra-snapshot duplicates).
         if self
