@@ -1373,16 +1373,61 @@ impl ContingentOrchestrator {
             return Ok(());
         }
 
-        // Emit ResizeOrder for open exit legs when the entry's executed quantity changes
-        // (up on additional fills under OnFirstFill, or down on trade busts under either
-        // TriggerPolicy) while the bracket is Active, Degraded, or CancelingSibling. When an
-        // entry bust drops executed quantity to zero or at/below what an open exit already
-        // executed, cancel that exit and emit UnprotectedPosition on over-execution
-        // (#57, #78, #105, #140).
+        // If a terminal exit leg already executed >= entry.cum_executed while its sibling exit
+        // has not been submitted/bound yet, disarm the unbound sibling immediately so
+        // `advance_oco` can finalize the group instead of leaving it `Degraded` with an
+        // unbound leg (#147).
+        if matches!(
+            group.status,
+            GroupStatus::Active | GroupStatus::Degraded | GroupStatus::CancelingSibling
+        ) && entry.cum_executed.mantissa() > 0
+        {
+            for idx in [1usize, 2usize] {
+                let leg = group.legs[idx];
+                let sib = group.legs[3 - idx];
+                if leg.order_key.is_none()
+                    && !leg.is_terminal()
+                    && sib.is_terminal()
+                    && sib.cum_executed.mantissa() > 0
+                    && remaining_qty_after_sibling(entry.cum_executed, sib.cum_executed).is_none()
+                {
+                    group.legs[idx].spec = None;
+                    group.legs[idx].is_closed = true;
+                }
+            }
+        }
+
+        // Once Active, Degraded, or CancelingSibling, run OCO transitions first so that:
+        // - Winning-leg sibling cancels transition `group.status` to `CancelingSibling` (#147).
+        // - Cancel retries (`on_cancel_rejected`) re-emit `CancelOrder` before the resize block
+        //   can emit a contradictory `ResizeOrder` for the same leg (#147).
+        // - Dual-fill anomalies and terminal finalization take precedence over interim
+        //   resize/over-execution checks (#147).
+        self.advance_oco(group_id, LegRole::TakeProfit, LegRole::StopLoss, ts, out)?;
+
+        // Re-read group state after `advance_oco` and emit ResizeOrder for open exit legs when
+        // the entry's executed quantity changes (up on additional fills under OnFirstFill, or
+        // down on trade busts under either TriggerPolicy) while the bracket is Active, Degraded,
+        // or CancelingSibling. When an entry bust drops executed quantity to zero or at/below
+        // what an open exit already executed, cancel that exit and emit UnprotectedPosition on
+        // over-execution (#57, #78, #105, #140, #147).
+        let Some(group) = self.groups.get(&group_id) else {
+            return Ok(());
+        };
         if matches!(
             group.status,
             GroupStatus::Active | GroupStatus::Degraded | GroupStatus::CancelingSibling
         ) {
+            let entry = group.legs[0];
+            let tp = group.legs[1];
+            let sl = group.legs[2];
+            let trigger_policy = group.trigger_policy;
+            let oco_policy = group.oco_policy;
+            let will_be_dual_fill = tp.has_fill
+                && sl.has_fill
+                && (oco_policy == OcoCancelPolicy::OnFirstFill
+                    || bracket_exits_exceed_entry(&entry, &tp, &sl));
+            let covers_entry = bracket_exits_cover_entry(trigger_policy, &entry, &tp, &sl);
             struct PendingResize {
                 idx: usize,
                 role: LegRole,
@@ -1403,12 +1448,13 @@ impl ContingentOrchestrator {
                     && let (Some(key), Some(blueprint_qty)) = (leg.order_key, leg.blueprint_qty)
                 {
                     if entry.cum_executed.mantissa() <= 0 {
-                        if leg.cum_executed.mantissa() > 0 {
+                        let over = !will_be_dual_fill && leg.cum_executed.mantissa() > 0;
+                        if over {
                             group_still_over_executed = true;
                         }
                         if !leg.cancel_requested {
                             cancels.push((idx, leg.role, key));
-                            if leg.cum_executed.mantissa() > 0 {
+                            if over {
                                 any_over_executed = true;
                             }
                         }
@@ -1422,13 +1468,15 @@ impl ContingentOrchestrator {
                         match remaining_qty_after_sibling(entry.cum_executed, sib.cum_executed) {
                             Some(rem) => sized_child_qty(rem, blueprint_qty),
                             None => {
-                                let over = leg.cum_executed.mantissa() > 0
-                                    || qty_gt_raw(
-                                        sib.cum_executed.mantissa(),
-                                        sib.cum_executed.scale(),
-                                        entry.cum_executed.mantissa(),
-                                        entry.cum_executed.scale(),
-                                    );
+                                let over = !will_be_dual_fill
+                                    && !covers_entry
+                                    && (leg.cum_executed.mantissa() > 0
+                                        || qty_gt_raw(
+                                            sib.cum_executed.mantissa(),
+                                            sib.cum_executed.scale(),
+                                            entry.cum_executed.mantissa(),
+                                            entry.cum_executed.scale(),
+                                        ));
                                 if over {
                                     group_still_over_executed = true;
                                 }
@@ -1468,10 +1516,15 @@ impl ContingentOrchestrator {
                         desired.scale(),
                     ) {
                         std::cmp::Ordering::Greater => {
-                            group_still_over_executed = true;
+                            let over = !will_be_dual_fill && !covers_entry;
+                            if over {
+                                group_still_over_executed = true;
+                            }
                             if !leg.cancel_requested {
                                 cancels.push((idx, leg.role, key));
-                                any_over_executed = true;
+                                if over {
+                                    any_over_executed = true;
+                                }
                             }
                         }
                         std::cmp::Ordering::Equal => {
@@ -1585,8 +1638,7 @@ impl ContingentOrchestrator {
             }
         }
 
-        // Once Active or CancelingSibling, TakeProfit and StopLoss behave as an OCO pair.
-        self.advance_oco(group_id, LegRole::TakeProfit, LegRole::StopLoss, ts, out)
+        Ok(())
     }
 }
 

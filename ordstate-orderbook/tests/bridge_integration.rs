@@ -3411,3 +3411,142 @@ fn issue_140_chained_oto_cascade_is_iterative_on_2mib_stack() {
         .join()
         .expect("2 MiB thread must complete without stack overflow");
 }
+
+#[test]
+fn issue_147_degraded_bracket_closed_exit_covering_entry_terminates_and_purges() {
+    // All four subcases from #147 item 1:
+    // - IOC TP of 20 filling 12 against resting bid of 12 -> UnprotectedPosition
+    // - IOC TP of 20 filling 10 against resting bid of 10 -> Completed
+    // - Market TP of 20 filling 15 against resting bid of 15 -> UnprotectedPosition
+    // - IOC TP of 12 filling 10 against resting bid of 10 -> Completed
+    // In every case: no stop is left pending, the group reaches its terminal status, and both
+    // `purge_terminal_contingent_group` and `purge_terminal_order(entry)` succeed cleanly.
+    let cases = [
+        (
+            "ioc-20-fill-12",
+            OrdType::Limit,
+            20i64,
+            Some(99i64),
+            12u64,
+            GroupStatus::UnprotectedPosition,
+        ),
+        (
+            "ioc-20-fill-10",
+            OrdType::Limit,
+            20i64,
+            Some(99i64),
+            10u64,
+            GroupStatus::Completed,
+        ),
+        (
+            "mkt-20-fill-15",
+            OrdType::Market,
+            20i64,
+            None,
+            15u64,
+            GroupStatus::UnprotectedPosition,
+        ),
+        (
+            "ioc-12-fill-10",
+            OrdType::Limit,
+            12i64,
+            Some(99i64),
+            10u64,
+            GroupStatus::Completed,
+        ),
+    ];
+
+    for (tag, tp_ord_type, exit_qty, tp_px, resting_bid_qty, expected_status) in cases {
+        let mut v =
+            OrderBookVenue::try_new("AAPL", 0, 0, RegistryConfig::for_orders(64, [0x47; 16]))
+                .expect("venue");
+
+        let _bid = v
+            .submit_limit(
+                &format!("BID-{tag}"),
+                Side::Buy,
+                resting_bid_qty,
+                99,
+                TimeInForce::Gtc,
+                Timestamp(1),
+            )
+            .expect("resting bid");
+        let entry = v
+            .submit_limit(
+                &format!("E-{tag}"),
+                Side::Buy,
+                10,
+                100,
+                TimeInForce::Gtc,
+                Timestamp(2),
+            )
+            .expect("entry");
+
+        let tp = make_child_140(
+            &format!("TP-{tag}"),
+            Side::Sell,
+            tp_ord_type,
+            TimeInForce::Ioc,
+            0,
+            exit_qty,
+            tp_px,
+            None,
+        );
+        let sl = make_child_140(
+            &format!("SL-{tag}"),
+            Side::Sell,
+            OrdType::Stop,
+            TimeInForce::Gtc,
+            0,
+            exit_qty,
+            None,
+            Some(95),
+        );
+        let g = v
+            .register_bracket(
+                entry.order_key,
+                tp,
+                sl,
+                TriggerPolicy::OnFullFill,
+                OcoCancelPolicy::OnFullFill,
+            )
+            .expect("register bracket");
+
+        let fill = v
+            .submit_limit(
+                &format!("SELL-{tag}"),
+                Side::Sell,
+                10,
+                100,
+                TimeInForce::Ioc,
+                Timestamp(3),
+            )
+            .expect("fill entry");
+
+        let grp = v.contingent().get_group(g).expect("group");
+        assert_eq!(
+            grp.status, expected_status,
+            "case {tag}: events={:?}",
+            fill.contingent_events
+        );
+        assert_eq!(
+            v.pending_stop_count(),
+            0,
+            "case {tag}: no stop should be left pending"
+        );
+        assert!(
+            grp.legs[2].is_terminal(),
+            "case {tag}: stop loss leg must be terminal"
+        );
+        assert_eq!(grp.legs[2].order_key, None);
+        let tp_key = grp.legs[1].order_key.expect("tp bound");
+        let tp_view = v.view(tp_key).expect("tp view");
+        assert_eq!(tp_view.ord_status, OrdStatus::Canceled);
+        assert_eq!(tp_view.cum_executed.mantissa(), resting_bid_qty as i64);
+
+        v.purge_terminal_contingent_group(g)
+            .expect("case must purge terminal contingent group");
+        v.purge_terminal_order(entry.order_key, true, Timestamp(4))
+            .expect("case must purge terminal entry order");
+    }
+}
