@@ -482,10 +482,12 @@ pub struct OrchestratorConfig {
     /// Prefix used when formatting deterministic cancel/replace `ClOrdId`s (default: `"cxl"`).
     /// Must be non-empty and at most [`MAX_ORCHESTRATOR_PREFIX_LEN`] bytes.
     pub id_prefix: String,
-    /// Next `GroupId` sequence number to allocate (clamped to `>= 1`, default: `1`).
-    pub next_group_id: u64,
-    /// Next cancel/replace request sequence number to allocate (clamped to `>= 1`, default: `1`).
-    pub next_cancel_seq: u64,
+    /// Next `GroupId` sequence number to allocate (`Some(v)` clamped to `>= 1`, `None` when
+    /// exhausted; default: `Some(1)`).
+    pub next_group_id: Option<u64>,
+    /// Next cancel/replace request sequence number to allocate (`Some(v)` clamped to `>= 1`,
+    /// `None` when exhausted; default: `Some(1)`).
+    pub next_cancel_seq: Option<u64>,
     /// Maximum number of automatic cancel retries per leg after cancel rejections (default: `3`).
     pub max_cancel_retries: u32,
 }
@@ -494,8 +496,8 @@ impl Default for OrchestratorConfig {
     fn default() -> Self {
         Self {
             id_prefix: String::from("cxl"),
-            next_group_id: 1,
-            next_cancel_seq: 1,
+            next_group_id: Some(1),
+            next_cancel_seq: Some(1),
             max_cancel_retries: DEFAULT_MAX_CANCEL_RETRIES,
         }
     }

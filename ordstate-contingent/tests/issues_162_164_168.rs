@@ -371,8 +371,8 @@ fn issue_163_multileg_counter_exhaustion_and_atomic_batch() {
     // Part 1: Strategy ID exhaustion at u64::MAX preserves first strategy and order bindings.
     let mut tracker = MultiLegTracker::with_config(MultiLegConfig {
         id_prefix: String::from("ML163"),
-        next_id: u64::MAX,
-        next_cancel_seq: 1,
+        next_id: Some(u64::MAX),
+        next_cancel_seq: Some(1),
         max_cancel_retries: 3,
     })
     .expect("config");
@@ -463,8 +463,8 @@ fn issue_163_multileg_counter_exhaustion_and_atomic_batch() {
     // Part 2: Cancel sequence batch exhaustion is atomic (no partial batch, no leg/counter mutation).
     let mut tracker2 = MultiLegTracker::with_config(MultiLegConfig {
         id_prefix: String::from("ML163B"),
-        next_id: 1,
-        next_cancel_seq: u64::MAX,
+        next_id: Some(1),
+        next_cancel_seq: Some(u64::MAX),
         max_cancel_retries: 3,
     })
     .expect("config2");
@@ -495,7 +495,7 @@ fn issue_163_multileg_counter_exhaustion_and_atomic_batch() {
             counter: "cancel_seq"
         }
     );
-    assert_eq!(tracker2.config().next_cancel_seq, u64::MAX);
+    assert_eq!(tracker2.config().next_cancel_seq, Some(u64::MAX));
     let order2 = tracker2.get(ml2).expect("ml2");
     assert!(!order2.legs[0].cancel_requested);
     assert!(!order2.legs[1].cancel_requested);
@@ -503,8 +503,8 @@ fn issue_163_multileg_counter_exhaustion_and_atomic_batch() {
     // Part 3: At u64::MAX - 1, a 2-leg batch succeeds with unique IDs, and a subsequent retry fails.
     let mut tracker3 = MultiLegTracker::with_config(MultiLegConfig {
         id_prefix: String::from("ML163C"),
-        next_id: 1,
-        next_cancel_seq: u64::MAX - 1,
+        next_id: Some(1),
+        next_cancel_seq: Some(u64::MAX - 1),
         max_cancel_retries: 3,
     })
     .expect("config3");
@@ -559,8 +559,8 @@ fn issue_163_and_168_3_orchestrator_counter_exhaustion_and_atomic_batch() {
     // Part 1: Group ID exhaustion at u64::MAX preserves first group and bindings.
     let mut orch = ContingentOrchestrator::with_config(OrchestratorConfig {
         id_prefix: String::from("o163"),
-        next_group_id: u64::MAX,
-        next_cancel_seq: 1,
+        next_group_id: Some(u64::MAX),
+        next_cancel_seq: Some(1),
         max_cancel_retries: 3,
     })
     .expect("config");
@@ -637,8 +637,8 @@ fn issue_163_and_168_3_orchestrator_counter_exhaustion_and_atomic_batch() {
     // Part 2: cancel_group batch exhaustion at u64::MAX is atomic.
     let mut orch2 = ContingentOrchestrator::with_config(OrchestratorConfig {
         id_prefix: String::from("o163b"),
-        next_group_id: 1,
-        next_cancel_seq: u64::MAX,
+        next_group_id: Some(1),
+        next_cancel_seq: Some(u64::MAX),
         max_cancel_retries: 3,
     })
     .expect("config2");
@@ -654,7 +654,7 @@ fn issue_163_and_168_3_orchestrator_counter_exhaustion_and_atomic_batch() {
             counter: "cancel_seq"
         }
     );
-    assert_eq!(orch2.config().next_cancel_seq, u64::MAX);
+    assert_eq!(orch2.config().next_cancel_seq, Some(u64::MAX));
     let grp2 = orch2.get_group(g2).expect("g2");
     assert_eq!(grp2.status, GroupStatus::Active);
     assert!(!grp2.legs[0].cancel_requested);
@@ -679,8 +679,8 @@ fn issue_163_and_168_3_orchestrator_counter_exhaustion_and_atomic_batch() {
     // Part 4: Bracket 2-exit resize batch exhaustion at u64::MAX is atomic.
     let mut orch3 = ContingentOrchestrator::with_config(OrchestratorConfig {
         id_prefix: String::from("o163c"),
-        next_group_id: 1,
-        next_cancel_seq: u64::MAX,
+        next_group_id: Some(1),
+        next_cancel_seq: Some(u64::MAX),
         max_cancel_retries: 3,
     })
     .expect("config3");
@@ -725,7 +725,7 @@ fn issue_163_and_168_3_orchestrator_counter_exhaustion_and_atomic_batch() {
             counter: "cancel_seq"
         }
     );
-    assert_eq!(orch3.config().next_cancel_seq, u64::MAX);
+    assert_eq!(orch3.config().next_cancel_seq, Some(u64::MAX));
     let grp3 = orch3.get_group(g3).expect("g3");
     assert_eq!(grp3.legs[1].resize_requested_qty, None);
     assert_eq!(grp3.legs[2].resize_requested_qty, None);
@@ -928,24 +928,28 @@ impl ReferenceMultiLeg {
 
 #[test]
 fn issue_164_multileg_differential_reference_scan() {
-    const N: usize = 8;
-    let ratios: [u32; N] = [1, 2, 1, 3, 2, 1, 1, 2];
-    let mut reg = ClientRegistry::try_new(RegistryConfig::for_orders(32, [0x64; 16])).expect("reg");
+    run_issue_164_differential(&[1, 2, 1, 3, 2, 1, 1, 2], "S8");
+    run_issue_164_differential(&[1, 2, 1, 3, 2, 1, 1, 2, 3, 1, 2, 1], "L12");
+}
+
+fn run_issue_164_differential(ratios: &[u32], tag: &str) {
+    let n = ratios.len();
+    let mut reg = ClientRegistry::try_new(RegistryConfig::for_orders(64, [0x64; 16])).expect("reg");
     let mut tracker = MultiLegTracker::new();
 
-    let mut keys = Vec::with_capacity(N);
-    let mut specs = Vec::with_capacity(N);
+    let mut keys = Vec::with_capacity(n);
+    let mut specs = Vec::with_capacity(n);
     for (i, &ratio) in ratios.iter().enumerate() {
         let target = i64::from(ratio) * 10;
         let k = send_and_ack(
             &mut reg,
             &limit_spec(
-                &format!("ML164-{i}"),
+                &format!("ML164-{tag}-{i}"),
                 if i % 2 == 0 { Side::Buy } else { Side::Sell },
                 target,
                 10_000,
             ),
-            &format!("V164-{i}"),
+            &format!("V164-{tag}-{i}"),
             (i as u64) * 2 + 1,
             (i as u64) * 2 + 2,
         );
@@ -978,7 +982,7 @@ fn issue_164_multileg_differential_reference_scan() {
     };
 
     // 1. Unchanged updates on all legs (no-op control).
-    for i in 0..N {
+    for i in 0..n {
         check(&mut tracker, &mut reference, &reg, i);
     }
 
@@ -987,7 +991,7 @@ fn issue_164_multileg_differential_reference_scan() {
     check(&mut tracker, &mut reference, &reg, 0);
 
     // 3. Partial fills across all remaining legs to reach 1 unit each (leg 0 is at 1.50).
-    for i in 1..N {
+    for i in 1..n {
         fill_scaled(
             &mut reg,
             keys[i],
@@ -1007,7 +1011,7 @@ fn issue_164_multileg_differential_reference_scan() {
     assert!(tracker.get(ml_id).expect("ml").is_ratio_balanced());
 
     // 5. Fill all legs completely -> MultiLegFilled.
-    for i in 0..N {
+    for i in 0..n {
         fill_scaled(
             &mut reg,
             keys[i],
@@ -1619,8 +1623,8 @@ fn issue_168_4_disjoint_cancel_and_replace_cl_ord_ids_across_prefixes() {
     // for both CancelOrder (-cxl-g{u64}-{u64}) and ResizeOrder (-rpl-g{u64}-{u64}).
     let mut orch_max = ContingentOrchestrator::with_config(OrchestratorConfig {
         id_prefix: "p".repeat(MAX_ORCHESTRATOR_PREFIX_LEN),
-        next_group_id: u64::MAX,
-        next_cancel_seq: u64::MAX - 1,
+        next_group_id: Some(u64::MAX),
+        next_cancel_seq: Some(u64::MAX - 1),
         max_cancel_retries: 3,
     })
     .expect("max prefix config");
@@ -1685,4 +1689,700 @@ fn issue_168_4_disjoint_cancel_and_replace_cl_ord_ids_across_prefixes() {
         .on_order_update(e_max, &reg.get_order(e_max).expect("vme"), Timestamp(28))
         .expect("cancel max fits 64 bytes");
     assert_eq!(c_max.actions.len(), 1);
+}
+
+// ---------------------------------------------------------------------------
+// PR #171 review regression tests
+// ---------------------------------------------------------------------------
+
+#[test]
+fn pr171_config_roundtrip_preserves_unused_max_vs_exhausted() {
+    let mut reg = ClientRegistry::try_new(RegistryConfig::for_orders(32, [0x71; 16])).expect("reg");
+
+    // --- MultiLegTracker ---
+    let ml_cfg_unused = MultiLegConfig {
+        id_prefix: String::from("MLRT"),
+        next_id: Some(u64::MAX),
+        next_cancel_seq: Some(u64::MAX),
+        max_cancel_retries: 2,
+    };
+    let ml_a = MultiLegTracker::with_config(ml_cfg_unused.clone()).expect("ml unused");
+    assert_eq!(ml_a.config(), ml_cfg_unused);
+    let mut ml_restored = MultiLegTracker::with_config(ml_a.config()).expect("ml restored");
+    let k1 = send_and_ack(
+        &mut reg,
+        &limit_spec("MLRT-1", Side::Buy, 10, 10_000),
+        "VMR1",
+        1,
+        2,
+    );
+    let k2 = send_and_ack(
+        &mut reg,
+        &limit_spec("MLRT-2", Side::Sell, 10, 10_000),
+        "VMR2",
+        3,
+        4,
+    );
+    let ml_specs = [
+        MultiLegLegSpec {
+            order_key: k1,
+            instrument_id: inst("A"),
+            side: Side::Buy,
+            ratio: 1,
+            target_qty: nz_qty(10, 0),
+        },
+        MultiLegLegSpec {
+            order_key: k2,
+            instrument_id: inst("B"),
+            side: Side::Sell,
+            ratio: 1,
+            target_qty: nz_qty(10, 0),
+        },
+    ];
+    // Unused u64::MAX still allocates MultiLegId(u64::MAX).
+    let ml_id = ml_restored.register_multileg(&ml_specs).expect("alloc max");
+    assert_eq!(ml_id, ordstate_contingent::MultiLegId(u64::MAX));
+    assert_eq!(ml_restored.config().next_id, None);
+    // Round-trip exhausted next_id -> still exhausted after restore.
+    let mut ml_exhausted =
+        MultiLegTracker::with_config(ml_restored.config()).expect("ml exhausted");
+    assert_eq!(
+        ml_exhausted.register_multileg(&ml_specs),
+        Err(MultiLegError::CounterExhausted {
+            counter: "multi_leg_id"
+        })
+    );
+    // Consume the last cancel_seq (fill k1 so only k2 is open -> 1 cancel).
+    fill_scaled(&mut reg, k1, "EMR1", nz_qty(10, 0), 10_000, 5);
+    ml_restored
+        .on_order_update(k1, &reg.get_order(k1).expect("vmr1"))
+        .expect("fill k1");
+    let cxls = ml_restored
+        .cancel_remaining_legs(ml_id, Timestamp(6))
+        .expect("alloc cancel max");
+    assert_eq!(cxls.len(), 1);
+    assert_eq!(ml_restored.config().next_cancel_seq, None);
+    let mut ml_cxl_exhausted = MultiLegTracker::with_config(MultiLegConfig {
+        next_id: Some(1),
+        ..ml_restored.config()
+    })
+    .expect("ml cxl exhausted");
+    let ml_id2 = ml_cxl_exhausted.register_multileg(&ml_specs).expect("reg2");
+    assert_eq!(
+        ml_cxl_exhausted.cancel_remaining_legs(ml_id2, Timestamp(7)),
+        Err(MultiLegError::CounterExhausted {
+            counter: "cancel_seq"
+        })
+    );
+
+    // --- ContingentOrchestrator ---
+    let orch_cfg_unused = OrchestratorConfig {
+        id_prefix: String::from("ort"),
+        next_group_id: Some(u64::MAX),
+        next_cancel_seq: Some(u64::MAX),
+        max_cancel_retries: 2,
+    };
+    let orch_a = ContingentOrchestrator::with_config(orch_cfg_unused.clone()).expect("orch unused");
+    assert_eq!(orch_a.config(), orch_cfg_unused);
+    let mut orch_restored =
+        ContingentOrchestrator::with_config(orch_a.config()).expect("orch restored");
+    let oa = send_and_ack(
+        &mut reg,
+        &limit_spec("ORT-A", Side::Sell, 10, 10_500),
+        "VOA",
+        10,
+        11,
+    );
+    let ob = send_and_ack(
+        &mut reg,
+        &stop_spec("ORT-B", Side::Sell, 10, 9_500),
+        "VOB",
+        12,
+        13,
+    );
+    // Unused u64::MAX still allocates GroupId(u64::MAX).
+    let gid = orch_restored
+        .register_oco(oa, ob, OcoCancelPolicy::OnFirstFill)
+        .expect("alloc group max");
+    assert_eq!(gid, GroupId(u64::MAX));
+    assert_eq!(orch_restored.config().next_group_id, None);
+    // Round-trip exhausted next_group_id -> still exhausted after restore.
+    let mut orch_exhausted =
+        ContingentOrchestrator::with_config(orch_restored.config()).expect("orch exhausted");
+    assert_eq!(
+        orch_exhausted.register_oco(oa, ob, OcoCancelPolicy::OnFirstFill),
+        Err(ContingentError::CounterExhausted {
+            counter: "group_id"
+        })
+    );
+    // Consume the last cancel_seq (fill oa -> cancels ob).
+    fill_scaled(&mut reg, oa, "EOA1", nz_qty(10, 0), 10_500, 14);
+    let cxl_out = orch_restored
+        .on_order_update(oa, &reg.get_order(oa).expect("voa"), Timestamp(14))
+        .expect("alloc cancel max");
+    assert_eq!(cxl_out.actions.len(), 1);
+    assert_eq!(orch_restored.config().next_cancel_seq, None);
+    let mut orch_cxl_exhausted = ContingentOrchestrator::with_config(OrchestratorConfig {
+        next_group_id: Some(1),
+        ..orch_restored.config()
+    })
+    .expect("orch cxl exhausted");
+    let gid2 = orch_cxl_exhausted
+        .register_oco(oa, ob, OcoCancelPolicy::OnFirstFill)
+        .expect("reg2");
+    assert_eq!(
+        orch_cxl_exhausted.cancel_group(gid2, Timestamp(15)),
+        Err(ContingentError::CounterExhausted {
+            counter: "cancel_seq"
+        })
+    );
+}
+
+#[test]
+fn pr171_unquantizable_resize_cancels_child_and_reports_unprotected_oto_and_bracket() {
+    let mut reg = ClientRegistry::try_new(RegistryConfig::for_orders(32, [0x72; 16])).expect("reg");
+    let mut orch = ContingentOrchestrator::new();
+
+    // Case 1: OTO entry fills 2.0 (scale 1), scale-0 child submitted at 2@0; entry corrected to 0.5 -> None.
+    let e1 = send_and_ack(
+        &mut reg,
+        &limit_spec("UQ-OTO1-E", Side::Buy, 10, 10_000),
+        "VUQ1E",
+        1,
+        2,
+    );
+    let g1 = orch
+        .register_oto(
+            e1,
+            limit_spec("UQ-OTO1-CH", Side::Sell, 10, 10_500),
+            TriggerPolicy::OnFirstFill,
+        )
+        .expect("oto1");
+    fill_scaled(&mut reg, e1, "UQ1-1", nz_qty(20, 1), 10_000, 3);
+    let t1 = orch
+        .on_order_update(e1, &reg.get_order(e1).expect("ve1"), Timestamp(3))
+        .expect("trig1");
+    let ch1 = match t1.actions.first() {
+        Some(ContingentAction::SubmitOrder { spec, .. }) => {
+            assert_eq!(spec.qty, nz_qty(2, 0));
+            let k = send_and_ack(&mut reg, spec, "VUQ1C", 4, 5);
+            orch.bind_triggered_leg(g1, LegRole::Child, k)
+                .expect("bind");
+            k
+        }
+        other => panic!("expected SubmitOrder, got {other:?}"),
+    };
+    // Correct entry from 2.0 to 0.5 (scale 1): quantize_resize_qty(0.5, 0) == None.
+    let mut buf = [None; MAX_OUTPUTS_PER_CALL];
+    let _ = reg
+        .apply(
+            ClientInput::OnTradeCorrect {
+                target: OrderRef::Key(e1),
+                cl_ord_id: None,
+                venue_order_id: None,
+                obs_boundary: None,
+                exec_id: exec_id("UQ1-1-CORR"),
+                exec_ref_id: exec_id("UQ1-1"),
+                rev_num: Some(1),
+                new_qty: nz_qty(5, 1),
+                new_px: px(10_000),
+                reported_cum: Some(qty(5, 1)),
+                reported_leaves: Some(qty(95, 1)),
+                reported_status: None,
+                predecessor_proven: false,
+                freshness_proven: false,
+                ts: Timestamp(6),
+            },
+            &mut buf,
+        )
+        .expect("trade correct");
+    let out1 = orch
+        .on_order_update(e1, &reg.get_order(e1).expect("ve1"), Timestamp(6))
+        .expect("unquantizable oto");
+    assert!(
+        matches!(
+            out1.actions.as_slice(),
+            [ContingentAction::CancelOrder { order_key, .. }] if *order_key == ch1
+        ),
+        "expected CancelOrder for oversized child, got {:?}",
+        out1.actions
+    );
+    assert_eq!(
+        out1.events,
+        vec![ContingentEvent::UnprotectedPosition {
+            group_id: g1,
+            entry_key: e1,
+            executed_qty: qty(5, 1),
+        }]
+    );
+
+    // Case 2: OTO quantized target <= child.cum_executed (entry corrected 3.0 -> 1.5 while child filled 1).
+    let e2 = send_and_ack(
+        &mut reg,
+        &limit_spec("UQ-OTO2-E", Side::Buy, 10, 10_000),
+        "VUQ2E",
+        10,
+        11,
+    );
+    let g2 = orch
+        .register_oto(
+            e2,
+            limit_spec("UQ-OTO2-CH", Side::Sell, 10, 10_500),
+            TriggerPolicy::OnFirstFill,
+        )
+        .expect("oto2");
+    fill_scaled(&mut reg, e2, "UQ2-1", nz_qty(30, 1), 10_000, 12);
+    let t2 = orch
+        .on_order_update(e2, &reg.get_order(e2).expect("ve2"), Timestamp(12))
+        .expect("trig2");
+    let ch2 = match t2.actions.first() {
+        Some(ContingentAction::SubmitOrder { spec, .. }) => {
+            let k = send_and_ack(&mut reg, spec, "VUQ2C", 13, 14);
+            orch.bind_triggered_leg(g2, LegRole::Child, k)
+                .expect("bind");
+            k
+        }
+        other => panic!("expected SubmitOrder, got {other:?}"),
+    };
+    fill_scaled(&mut reg, ch2, "UQ2-C1", nz_qty(1, 0), 10_500, 15);
+    orch.on_order_update(ch2, &reg.get_order(ch2).expect("vc2"), Timestamp(15))
+        .expect("child partial");
+    let _ = reg
+        .apply(
+            ClientInput::OnTradeCorrect {
+                target: OrderRef::Key(e2),
+                cl_ord_id: None,
+                venue_order_id: None,
+                obs_boundary: None,
+                exec_id: exec_id("UQ2-1-CORR"),
+                exec_ref_id: exec_id("UQ2-1"),
+                rev_num: Some(1),
+                new_qty: nz_qty(15, 1),
+                new_px: px(10_000),
+                reported_cum: Some(qty(15, 1)),
+                reported_leaves: Some(qty(85, 1)),
+                reported_status: None,
+                predecessor_proven: false,
+                freshness_proven: false,
+                ts: Timestamp(16),
+            },
+            &mut buf,
+        )
+        .expect("trade correct 2");
+    let out2 = orch
+        .on_order_update(e2, &reg.get_order(e2).expect("ve2"), Timestamp(16))
+        .expect("quantized <= cum");
+    assert!(
+        matches!(
+            out2.actions.as_slice(),
+            [ContingentAction::CancelOrder { order_key, .. }] if *order_key == ch2
+        ),
+        "expected CancelOrder when quantized target <= child cum, got {:?}",
+        out2.actions
+    );
+    assert_eq!(
+        out2.events,
+        vec![ContingentEvent::UnprotectedPosition {
+            group_id: g2,
+            entry_key: e2,
+            executed_qty: qty(15, 1),
+        }]
+    );
+
+    // Case 3: Bracket entry corrected from 2.0 to 0.5 on scale-0 TP and SL.
+    let e3 = send_and_ack(
+        &mut reg,
+        &limit_spec("UQ-BR-E", Side::Buy, 10, 10_000),
+        "VUQ3E",
+        20,
+        21,
+    );
+    let g3 = orch
+        .register_bracket(
+            e3,
+            limit_spec("UQ-BR-TP", Side::Sell, 10, 10_500),
+            stop_spec("UQ-BR-SL", Side::Sell, 10, 9_500),
+            TriggerPolicy::OnFirstFill,
+            OcoCancelPolicy::OnFirstFill,
+        )
+        .expect("br");
+    fill_scaled(&mut reg, e3, "UQ3-1", nz_qty(20, 1), 10_000, 22);
+    let t3 = orch
+        .on_order_update(e3, &reg.get_order(e3).expect("ve3"), Timestamp(22))
+        .expect("trig3");
+    let (mut tp3, mut sl3) = (None, None);
+    for act in t3.actions {
+        if let ContingentAction::SubmitOrder { role, spec, .. } = act {
+            let k = send_and_ack(
+                &mut reg,
+                &spec,
+                if role == LegRole::TakeProfit {
+                    "VUQ3TP"
+                } else {
+                    "VUQ3SL"
+                },
+                23,
+                24,
+            );
+            orch.bind_triggered_leg(g3, role, k).expect("bind");
+            if role == LegRole::TakeProfit {
+                tp3 = Some(k);
+            } else {
+                sl3 = Some(k);
+            }
+        }
+    }
+    let tp3 = tp3.expect("tp3");
+    let sl3 = sl3.expect("sl3");
+    let _ = reg
+        .apply(
+            ClientInput::OnTradeCorrect {
+                target: OrderRef::Key(e3),
+                cl_ord_id: None,
+                venue_order_id: None,
+                obs_boundary: None,
+                exec_id: exec_id("UQ3-1-CORR"),
+                exec_ref_id: exec_id("UQ3-1"),
+                rev_num: Some(1),
+                new_qty: nz_qty(5, 1),
+                new_px: px(10_000),
+                reported_cum: Some(qty(5, 1)),
+                reported_leaves: Some(qty(95, 1)),
+                reported_status: None,
+                predecessor_proven: false,
+                freshness_proven: false,
+                ts: Timestamp(25),
+            },
+            &mut buf,
+        )
+        .expect("trade correct 3");
+    let out3 = orch
+        .on_order_update(e3, &reg.get_order(e3).expect("ve3"), Timestamp(25))
+        .expect("unquantizable bracket");
+    assert_eq!(out3.actions.len(), 2, "both TP and SL must be canceled");
+    assert!(out3.actions.iter().any(|a| matches!(
+        a,
+        ContingentAction::CancelOrder { order_key, .. } if *order_key == tp3
+    )));
+    assert!(out3.actions.iter().any(|a| matches!(
+        a,
+        ContingentAction::CancelOrder { order_key, .. } if *order_key == sl3
+    )));
+    assert_eq!(
+        out3.events,
+        vec![ContingentEvent::UnprotectedPosition {
+            group_id: g3,
+            entry_key: e3,
+            executed_qty: qty(5, 1),
+        }]
+    );
+}
+
+#[test]
+fn pr171_advance_bracket_atomic_rollback_on_counter_exhausted() {
+    let mut reg = ClientRegistry::try_new(RegistryConfig::for_orders(16, [0x73; 16])).expect("reg");
+    let mut orch = ContingentOrchestrator::with_config(OrchestratorConfig {
+        id_prefix: String::from("atom"),
+        next_group_id: Some(1),
+        next_cancel_seq: Some(u64::MAX),
+        max_cancel_retries: 3,
+    })
+    .expect("orch");
+
+    let entry = send_and_ack(
+        &mut reg,
+        &limit_spec("AT-E", Side::Buy, 10, 10_000),
+        "VATE",
+        1,
+        2,
+    );
+    let g = orch
+        .register_bracket(
+            entry,
+            limit_spec("AT-TP", Side::Sell, 10, 10_500),
+            stop_spec("AT-SL", Side::Sell, 10, 9_500),
+            TriggerPolicy::OnFirstFill,
+            OcoCancelPolicy::OnFirstFill,
+        )
+        .expect("bracket");
+
+    // Entry fills 5 -> TP and SL submitted at 5 (consumes 0 cancel_seq).
+    fill_scaled(&mut reg, entry, "ATE-1", nz_qty(5, 0), 10_000, 3);
+    let trig = orch
+        .on_order_update(entry, &reg.get_order(entry).expect("ve"), Timestamp(3))
+        .expect("trig");
+    let (mut tp, mut sl) = (None, None);
+    for act in trig.actions {
+        if let ContingentAction::SubmitOrder { role, spec, .. } = act {
+            let k = send_and_ack(
+                &mut reg,
+                &spec,
+                if role == LegRole::TakeProfit {
+                    "VATTP"
+                } else {
+                    "VATSL"
+                },
+                4,
+                5,
+            );
+            orch.bind_triggered_leg(g, role, k).expect("bind");
+            if role == LegRole::TakeProfit {
+                tp = Some(k);
+            } else {
+                sl = Some(k);
+            }
+        }
+    }
+    let tp = tp.expect("tp");
+    let _sl = sl.expect("sl");
+
+    // Entry fills 3 more (total 8): resizing both TP and SL needs 2 sequences, only 1 left -> Err.
+    // Entry's cum_executed is now 8 while TP & SL remain synced at 5 and next_cancel_seq == Some(u64::MAX).
+    fill_scaled(&mut reg, entry, "ATE-2", nz_qty(3, 0), 10_000, 6);
+    assert_eq!(
+        orch.on_order_update(entry, &reg.get_order(entry).expect("ve"), Timestamp(6)),
+        Err(ContingentError::CounterExhausted {
+            counter: "cancel_seq"
+        })
+    );
+    assert_eq!(orch.config().next_cancel_seq, Some(u64::MAX));
+
+    // Now TP partially fills 2: advance_oco() wants to cancel SL (consuming u64::MAX) AND
+    // the resize block wants to resize TP from 5 -> 8 (failing with CounterExhausted).
+    // The entire advance_bracket step must roll back atomically!
+    fill_scaled(&mut reg, tp, "ATTP-1", nz_qty(2, 0), 10_500, 7);
+    assert_eq!(
+        orch.on_order_update(tp, &reg.get_order(tp).expect("vtp"), Timestamp(7)),
+        Err(ContingentError::CounterExhausted {
+            counter: "cancel_seq"
+        })
+    );
+    assert_eq!(orch.config().next_cancel_seq, Some(u64::MAX));
+    let grp = orch.get_group(g).expect("grp");
+    assert_eq!(grp.status, GroupStatus::Active);
+    assert!(
+        !grp.legs[2].cancel_requested,
+        "SL cancel latch must be rolled back on CounterExhausted"
+    );
+}
+
+#[test]
+fn pr171_post_terminal_on_full_fill_bust_not_dual_fill_anomaly() {
+    let mut reg = ClientRegistry::try_new(RegistryConfig::for_orders(32, [0x74; 16])).expect("reg");
+    let mut orch = ContingentOrchestrator::new();
+
+    // Case 1: OCO OnFullFill — Leg A partial fill 5, Leg B full fill 10 -> Leg A canceled -> Completed.
+    // Post-terminal bust on Leg B (10 -> 6): both legs still have has_fill == true, but neither is
+    // Filled and neither executed after cancel -> must be UnprotectedPosition, NOT DualFillAnomaly.
+    let oa = send_and_ack(
+        &mut reg,
+        &limit_spec("P8-OA", Side::Sell, 10, 10_500),
+        "VP8A",
+        1,
+        2,
+    );
+    let ob = send_and_ack(
+        &mut reg,
+        &stop_spec("P8-OB", Side::Sell, 10, 9_500),
+        "VP8B",
+        3,
+        4,
+    );
+    let g_oco = orch
+        .register_oco(oa, ob, OcoCancelPolicy::OnFullFill)
+        .expect("oco");
+    fill_scaled(&mut reg, oa, "EP8A-1", nz_qty(5, 0), 10_500, 5);
+    let _ = orch
+        .on_order_update(oa, &reg.get_order(oa).expect("va"), Timestamp(5))
+        .expect("partial a");
+    fill_scaled(&mut reg, ob, "EP8B-1", nz_qty(6, 0), 9_500, 6);
+    fill_scaled(&mut reg, ob, "EP8B-2", nz_qty(4, 0), 9_500, 7);
+    let cxl_a = orch
+        .on_order_update(ob, &reg.get_order(ob).expect("vb"), Timestamp(7))
+        .expect("full b");
+    let a_cxl_id = match cxl_a.actions.first() {
+        Some(ContingentAction::CancelOrder { req_cl_ord_id, .. }) => *req_cl_ord_id,
+        other => panic!("expected CancelOrder for A, got {other:?}"),
+    };
+    send_and_ack_cancel(&mut reg, oa, a_cxl_id, 8, 9);
+    let done = orch
+        .on_order_update(oa, &reg.get_order(oa).expect("va"), Timestamp(9))
+        .expect("completed");
+    assert_eq!(
+        done.events,
+        vec![ContingentEvent::GroupCompleted { group_id: g_oco }]
+    );
+
+    // Bust Leg B's 4-lot fill (cum 10 -> 6, reopened PartiallyFilled).
+    bust_fill(&mut reg, ob, "EP8B-2", 10);
+    let bust_out = orch
+        .on_order_update(ob, &reg.get_order(ob).expect("vb"), Timestamp(10))
+        .expect("bust b");
+    assert_eq!(
+        orch.get_group(g_oco).expect("g_oco").status,
+        GroupStatus::UnprotectedPosition
+    );
+    assert_eq!(
+        bust_out.events,
+        vec![ContingentEvent::UnprotectedPosition {
+            group_id: g_oco,
+            entry_key: ob,
+            executed_qty: qty(6, 0),
+        }]
+    );
+
+    // Case 2: Bracket OnFullFill — Entry 10, TP partial 4 (canceled), SL partial 6 (canceled) -> Completed.
+    // Post-terminal bust on SL (6 -> 3) -> UnprotectedPosition, NOT DualFillAnomaly.
+    let be = send_and_ack(
+        &mut reg,
+        &limit_spec("P8-BE", Side::Buy, 10, 10_000),
+        "VP8BE",
+        20,
+        21,
+    );
+    let g_br = orch
+        .register_bracket(
+            be,
+            limit_spec("P8-BTP", Side::Sell, 10, 10_500),
+            stop_spec("P8-BSL", Side::Sell, 10, 9_500),
+            TriggerPolicy::OnFullFill,
+            OcoCancelPolicy::OnFullFill,
+        )
+        .expect("bracket");
+    fill_scaled(&mut reg, be, "EP8BE-1", nz_qty(10, 0), 10_000, 22);
+    let trig = orch
+        .on_order_update(be, &reg.get_order(be).expect("vbe"), Timestamp(22))
+        .expect("trig");
+    let (mut btp, mut bsl) = (None, None);
+    for act in trig.actions {
+        if let ContingentAction::SubmitOrder { role, spec, .. } = act {
+            let k = send_and_ack(
+                &mut reg,
+                &spec,
+                if role == LegRole::TakeProfit {
+                    "VP8BTP"
+                } else {
+                    "VP8BSL"
+                },
+                23,
+                24,
+            );
+            orch.bind_triggered_leg(g_br, role, k).expect("bind");
+            if role == LegRole::TakeProfit {
+                btp = Some(k);
+            } else {
+                bsl = Some(k);
+            }
+        }
+    }
+    let btp = btp.expect("btp");
+    let bsl = bsl.expect("bsl");
+    fill_scaled(&mut reg, btp, "EP8TP-1", nz_qty(4, 0), 10_500, 25);
+    orch.on_order_update(btp, &reg.get_order(btp).expect("vtp"), Timestamp(25))
+        .expect("tp 4");
+    send_and_ack_cancel(&mut reg, btp, cl("CXL-P8TP"), 26, 27);
+    orch.on_order_update(btp, &reg.get_order(btp).expect("vtp"), Timestamp(27))
+        .expect("tp cxl");
+    fill_scaled(&mut reg, bsl, "EP8SL-1", nz_qty(3, 0), 9_500, 28);
+    fill_scaled(&mut reg, bsl, "EP8SL-2", nz_qty(3, 0), 9_500, 29);
+    orch.on_order_update(bsl, &reg.get_order(bsl).expect("vsl"), Timestamp(29))
+        .expect("sl 6");
+    send_and_ack_cancel(&mut reg, bsl, cl("CXL-P8SL"), 30, 31);
+    let br_done = orch
+        .on_order_update(bsl, &reg.get_order(bsl).expect("vsl"), Timestamp(31))
+        .expect("br completed");
+    assert_eq!(
+        br_done.events,
+        vec![ContingentEvent::GroupCompleted { group_id: g_br }]
+    );
+
+    // Bust SL's second 3-lot fill (cum 6 -> 3): total exits 7 <= 10 -> UnprotectedPosition, not DualFillAnomaly.
+    bust_fill(&mut reg, bsl, "EP8SL-2", 32);
+    let br_bust = orch
+        .on_order_update(bsl, &reg.get_order(bsl).expect("vsl"), Timestamp(32))
+        .expect("br bust");
+    assert_eq!(
+        orch.get_group(g_br).expect("g_br").status,
+        GroupStatus::UnprotectedPosition
+    );
+    assert_eq!(
+        br_bust.events,
+        vec![ContingentEvent::UnprotectedPosition {
+            group_id: g_br,
+            entry_key: be,
+            executed_qty: qty(10, 0),
+        }]
+    );
+}
+
+#[test]
+fn pr171_post_terminal_coverage_restoration_transitions_to_completed() {
+    let mut reg = ClientRegistry::try_new(RegistryConfig::for_orders(32, [0x75; 16])).expect("reg");
+    let mut orch = ContingentOrchestrator::new();
+
+    // OTO Completed -> child busted -> UnprotectedPosition -> child refilled -> Completed (no duplicate alert).
+    let entry = send_and_ack(
+        &mut reg,
+        &limit_spec("P17-E", Side::Buy, 10, 10_000),
+        "VP17E",
+        1,
+        2,
+    );
+    let g = orch
+        .register_oto(
+            entry,
+            limit_spec("P17-CH", Side::Sell, 10, 10_500),
+            TriggerPolicy::OnFullFill,
+        )
+        .expect("oto");
+    fill_scaled(&mut reg, entry, "EP17-E1", nz_qty(10, 0), 10_000, 3);
+    let trig = orch
+        .on_order_update(entry, &reg.get_order(entry).expect("ve"), Timestamp(3))
+        .expect("trig");
+    let child = match trig.actions.first() {
+        Some(ContingentAction::SubmitOrder { spec, .. }) => {
+            let k = send_and_ack(&mut reg, spec, "VP17C", 4, 5);
+            orch.bind_triggered_leg(g, LegRole::Child, k).expect("bind");
+            k
+        }
+        other => panic!("expected SubmitOrder, got {other:?}"),
+    };
+    fill_scaled(&mut reg, child, "EP17-C1", nz_qty(10, 0), 10_500, 6);
+    let comp = orch
+        .on_order_update(child, &reg.get_order(child).expect("vc"), Timestamp(6))
+        .expect("completed");
+    assert_eq!(
+        comp.events,
+        vec![ContingentEvent::GroupCompleted { group_id: g }]
+    );
+
+    // Bust child fill -> UnprotectedPosition.
+    bust_fill(&mut reg, child, "EP17-C1", 7);
+    let bust = orch
+        .on_order_update(child, &reg.get_order(child).expect("vc"), Timestamp(7))
+        .expect("bust");
+    assert_eq!(
+        orch.get_group(g).expect("g").status,
+        GroupStatus::UnprotectedPosition
+    );
+    assert_eq!(
+        bust.events,
+        vec![ContingentEvent::UnprotectedPosition {
+            group_id: g,
+            entry_key: entry,
+            executed_qty: qty(10, 0),
+        }]
+    );
+
+    // Child refills back to 10 (Filled) -> coverage restored -> Completed, no UnprotectedPosition!
+    fill_scaled(&mut reg, child, "EP17-C2", nz_qty(10, 0), 10_500, 8);
+    let restored = orch
+        .on_order_update(child, &reg.get_order(child).expect("vc"), Timestamp(8))
+        .expect("restored");
+    assert_eq!(orch.get_group(g).expect("g").status, GroupStatus::Completed);
+    assert_eq!(
+        restored.events,
+        vec![ContingentEvent::GroupCompleted { group_id: g }]
+    );
+    assert_eq!(orch.purge_terminal_group(g), Ok(()));
 }
