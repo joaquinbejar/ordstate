@@ -122,3 +122,12 @@ The first matching guard determines the projected status:
      replace time), not the discarded lower requested quantity. Matching engines that do
      not wish to re-expose quantity after a down-replace should pass `reopen: false` on
      post-fill busts or corrections.
+8. **FOK / `ALL_OR_NONE` reopening bust or correction (`VenueRegistry`):**
+   - `VenueRegistry` refuses `EngineBust` and `EngineCorrect` with `reopen: true` whenever
+     the resulting cumulative quantity satisfies `0 < new_cum < order_qty` on a
+     `TimeInForce::Fok` or `ExecInstFlags::ALL_OR_NONE` order (returning
+     `TransitionError::FokPartialClosure` or `TransitionError::AllOrNonePartialClosure`),
+     guaranteeing that an open FOK/AON order is never left partially filled.
+   - Consequently, multi-fill FOK/AON orders cannot be busted back to unfilled one fill at
+     a time with `reopen: true`; hosts busting or reducing fills on a multi-fill FOK/AON
+     order must close it with `reopen: false` (transitioning to `ClosureState::Canceled`).

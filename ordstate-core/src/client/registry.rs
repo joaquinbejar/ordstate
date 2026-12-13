@@ -2177,10 +2177,11 @@ impl ClientRegistry {
                 next.cum_reported = total_rc;
             }
             if terms_wm == WatermarkOrder::ApplyFull {
+                let (eff_cum, _) = next.client_effective_quantities();
                 let conflicting_zero_leaves = !next.closure.is_closed()
                     && rescaled_rl == Some(RawQty::ZERO)
                     && scaled_cmp_i64(
-                        next.cum_reported.max(next.cum_accounted).get(),
+                        eff_cum.get(),
                         next.acct_qty_scale,
                         next.order_qty.get(),
                         next.accepted_qty_scale,
@@ -4564,7 +4565,7 @@ impl ClientRegistry {
         }
 
         let orig_acct_scale = next.acct_qty_scale;
-        let (prev_eff_cum, _) = next.client_effective_quantities();
+        let (prev_eff_cum, prev_eff_leaves) = next.client_effective_quantities();
         let orig_acc_scale = next.accepted_qty_scale;
         let orig_acc_p_scale = next.accepted_price_scale;
         let prev_order_qty = next.order_qty;
@@ -4576,6 +4577,9 @@ impl ClientRegistry {
         let prev_expire_at = next.expire_at;
         let prev_closure = next.closure;
         let prev_closure_source = next.closure_source;
+        let was_closed = prev_closure.is_closed();
+        let was_filled = !was_closed && prev_eff_leaves == RawQty::ZERO && prev_eff_cum.get() > 0;
+        let was_timer_active = !was_closed && !was_filled && prev_expire_at.is_some();
         let was_closed_venue =
             next.closure.is_closed() && next.closure_source == Some(ClosureSource::VenueFact);
         let was_aon = next.exec_inst.is_all_or_none();
@@ -4689,8 +4693,10 @@ impl ClientRegistry {
 
         let mut staged = StagedOutputs::new();
 
-        // Converge ack, closure, and expiry timer.
-        let was_open = !prev_closure.is_closed();
+        // Converge ack and closure. Timer transitions are derived after applying terms,
+        // quantities, and effective lifecycle so `Filled` <-> `PartiallyFilled` snapshots
+        // cancel/re-arm expiry timers consistently.
+        let was_open = !was_closed;
         let mut reopened_venue_closed = false;
         next.ack = snapshot.ack;
         next.closure = snapshot.closure;
@@ -4700,12 +4706,6 @@ impl ClientRegistry {
             None
         };
         if was_open && snapshot.closure.is_closed() {
-            if prev_expire_at.is_some() {
-                staged.push(ClientOutput::CancelTimer {
-                    order_key: key,
-                    deadline_rev: next.deadline_rev,
-                })?;
-            }
             staged.push(ClientOutput::OrderClosed {
                 order_key: key,
                 closure: snapshot.closure,
@@ -4720,32 +4720,6 @@ impl ClientRegistry {
                     order_key: key,
                     reason: ReconcileReason::UnexpectedFactOnClosed,
                 })?;
-            }
-            if let Some(exp) = resolved_exp {
-                next.deadline_rev = next.deadline_rev.checked_next()?;
-                staged.push(ClientOutput::ScheduleTimer {
-                    order_key: key,
-                    deadline_rev: next.deadline_rev,
-                    expire_at: exp,
-                })?;
-            }
-        } else if was_open && !snapshot.closure.is_closed() {
-            if resolved_exp != prev_expire_at {
-                let old_rev = next.deadline_rev;
-                next.deadline_rev = old_rev.checked_next()?;
-                if prev_expire_at.is_some() {
-                    staged.push(ClientOutput::CancelTimer {
-                        order_key: key,
-                        deadline_rev: old_rev,
-                    })?;
-                }
-                if let Some(exp) = resolved_exp {
-                    staged.push(ClientOutput::ScheduleTimer {
-                        order_key: key,
-                        deadline_rev: next.deadline_rev,
-                        expire_at: exp,
-                    })?;
-                }
             }
         } else if !was_open && snapshot.closure.is_closed() && snapshot.closure != prev_closure {
             staged.push(ClientOutput::OrderClosed {
@@ -4946,7 +4920,45 @@ impl ClientRegistry {
             preserved_unmatched_pending || conflicting_zero_leaves || reopened_venue_closed;
 
         let closed_now = snapshot.closure.is_closed() && !was_closed_venue;
-        let (new_eff_cum, _) = next.client_effective_quantities();
+        let (new_eff_cum, new_eff_leaves) = next.client_effective_quantities();
+        let now_closed = next.closure.is_closed();
+        let now_filled = !now_closed && new_eff_leaves == RawQty::ZERO && new_eff_cum.get() > 0;
+        let now_timer_active = !now_closed && !now_filled && next.expire_at.is_some();
+        if was_timer_active && !now_timer_active {
+            let old_rev = next.deadline_rev;
+            if !now_closed && !now_filled {
+                next.deadline_rev = old_rev.checked_next()?;
+            }
+            staged.push(ClientOutput::CancelTimer {
+                order_key: key,
+                deadline_rev: old_rev,
+            })?;
+        } else if !was_timer_active && now_timer_active {
+            if let Some(exp) = next.expire_at {
+                next.deadline_rev = next.deadline_rev.checked_next()?;
+                staged.push(ClientOutput::ScheduleTimer {
+                    order_key: key,
+                    deadline_rev: next.deadline_rev,
+                    expire_at: exp,
+                })?;
+            }
+        } else if was_timer_active
+            && now_timer_active
+            && next.expire_at != prev_expire_at
+            && let Some(exp) = next.expire_at
+        {
+            let old_rev = next.deadline_rev;
+            next.deadline_rev = old_rev.checked_next()?;
+            staged.push(ClientOutput::CancelTimer {
+                order_key: key,
+                deadline_rev: old_rev,
+            })?;
+            staged.push(ClientOutput::ScheduleTimer {
+                order_key: key,
+                deadline_rev: next.deadline_rev,
+                expire_at: exp,
+            })?;
+        }
         let eff_cum_changed = scaled_cmp_i64(
             prev_eff_cum.get(),
             orig_acct_scale,

@@ -195,6 +195,18 @@ pub enum ClientInput {
         ts: Timestamp,
     },
     /// Counterparty fact: trade execution (`ExecType = 'F'`).
+    ///
+    /// `OnExecution` never closes an order (terminal closures are delivered via
+    /// [`OnCanceled`](Self::OnCanceled), [`OnExpired`](Self::OnExpired),
+    /// [`OnRejectNew`](Self::OnRejectNew), or [`OnOrderSnapshot`](Self::OnOrderSnapshot)).
+    /// Accordingly, if `reported_leaves == Some(0)` arrives on an open order while effective
+    /// cumulative quantity is still `< order_qty`, `ClientRegistry` discards the contradicting
+    /// zero leaves, sets `needs_reconciliation = true`, and emits
+    /// `ClientOutput::QueryOrder { reason: QueryReason::ReconciliationRequired }` across **all**
+    /// `reported_status` values (including `None`, `Canceled`, `Expired`, `DoneForDay`, and
+    /// `Filled`). Once latched, `needs_reconciliation` remains set — even across subsequent
+    /// closing facts such as `OnCanceled` — until cleared by an authoritative
+    /// [`OnOrderSnapshot`](Self::OnOrderSnapshot).
     OnExecution {
         /// Target order reference.
         target: OrderRef,

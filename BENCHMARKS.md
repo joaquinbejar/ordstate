@@ -2,7 +2,7 @@
 
 Single-threaded latency percentiles (`p50`, `p95`, `p99`, `p99.9`) and sustained throughput (`ops/sec`) for `ordstate` across **Rust core (`ordstate-core`)**, **C11 FFI (`ordstate-ffi`)**, **Go (`ordstate-go`)**, and **Python (`ordstate-py`)**.
 
-All measurements below were captured in one session on the same host with zero synthetic skipping.
+All measurements below are baseline figures captured in one session on the same host (2026-12-05) with zero synthetic skipping.
 
 ## System
 
@@ -58,7 +58,7 @@ Full order lifecycle (`New → Ack → Fill → Purge`, 4 transitions per cycle)
 
 ### Bottleneck Optimization Note (`ordstate-go`)
 
-Initial profiling of `ordstate-go` (header-only outputs) showed `2,143 ns/cycle` (`9,423 B/op`, `28 allocs/op`) caused by per-call Go heap escapes for `outBuf`/`arena` and `C.CBytes` (`malloc`/`free`) for every external ID string. Moving `outBuf`, `arena`, and a single 192-byte C-allocated ID scratch block (`3 × 64 B`) into each registry handle reduced header-only allocations by **95.5%** (`9,423 B → 424 B`, `733 ns/cycle`).
+Initial profiling of `ordstate-go` (header-only outputs) showed `2,143 ns/cycle` (`9,423 B/op`, `28 allocs/op`) caused by per-call Go heap escapes for `outBuf`/`arena` and `C.CBytes` (`malloc`/`free`) for every external ID string. Moving `outBuf`, `arena`, and a single 256-byte C-allocated ID scratch block (`4 × 64 B`) into each registry handle reduced header-only allocations by **95.5%** (`9,423 B → 424 B`, `733 ns/cycle`).
 
 With full `Output` payload decoding across all 34 C ABI tags (ID strings, quantities/prices, `ReplaceTerms`, and arena-backed `EventTerms`), keeping hot-path C request structs in the per-registry scratch block, slicing all ID strings from a single per-call arena string copy, and decoding `EventTerms` on demand via `Output.EventTerms()` keeps the 4-apply lifecycle at **`990 ns/cycle` (`1,832 B/op`, `9 allocs/op`)** for Venue and **`1,065 ns/cycle` (`1,641 B/op`, `10 allocs/op`)** for Client (down from `1,052–1,197 ns`, `15–17 allocs/op`).
 

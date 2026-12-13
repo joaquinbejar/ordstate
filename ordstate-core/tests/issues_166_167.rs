@@ -1469,3 +1469,417 @@ fn issue_167_6_venue_view_cum_reported_consistent_between_native_and_imported() 
     assert_eq!(after_fill.cum_reported, qty(0, 0));
     dst.check_invariants().expect("invariants");
 }
+
+// =========================================================================
+// PR #171 Thread 2: Authoritative OnOrderSnapshot timer transitions for
+// effective Filled <-> PartiallyFilled lifecycle changes
+// =========================================================================
+
+#[test]
+fn pr171_thread2_snapshot_filled_and_reopen_timer_transitions() {
+    let mut reg = ClientRegistry::try_new(RegistryConfig::for_orders(4, [0x77; 16])).expect("reg");
+    let mut buf = [None; MAX_OUTPUTS_PER_CALL];
+
+    let key = send_and_ack_client_limit(
+        &mut reg,
+        "SNAP-TMR-1",
+        "V-SNAP-TMR-1",
+        10,
+        10_000,
+        TimeInForce::Day,
+        Some(Timestamp(1_000)),
+    );
+    let initial_rev = reg.get_order(key).expect("view").deadline_rev;
+
+    // 1. Authoritative snapshot transitions New -> Filled (ClosureState::Open):
+    // must emit CancelTimer with initial_rev.
+    let res1 = reg
+        .apply(
+            ClientInput::OnOrderSnapshot {
+                target: OrderRef::Key(key),
+                cl_ord_id: Some(cid("SNAP-TMR-1")),
+                venue_order_id: Some(vid("V-SNAP-TMR-1")),
+                snapshot: OrderSnapshot {
+                    ack: AckState::Acknowledged,
+                    closure: ClosureState::Open,
+                    side: Side::Buy,
+                    ord_type: OrdType::Limit,
+                    tif: TimeInForce::Day,
+                    is_triggered: false,
+                    exec_inst: ExecInstFlags::NONE,
+                    order_qty: nzq(10, 0),
+                    limit_px: Some(px(10_000, 2)),
+                    stop_px: None,
+                    display_qty: None,
+                    min_qty: None,
+                    price_spec: PriceSpec::None,
+                    expire_at: Some(Timestamp(1_000)),
+                    cum_qty: qty(10, 0),
+                    leaves_qty: Some(qty(0, 0)),
+                    avg_px: Some(px(10_000, 2)),
+                    reported_status: Some(ReportedStatus::new(b'2')),
+                    obs_boundary: Some(ObsBoundary::new(1, SeqNum::try_new(10).expect("seq"))),
+                },
+                authoritative: true,
+                cutover_proven: true,
+                resolved_cancel_req_id: None,
+                resolved_replace_req_id: None,
+                ts: Timestamp(10),
+            },
+            &mut buf,
+        )
+        .expect("snap filled");
+    let outs1 = collect_client_outs(&buf, res1.outputs_written);
+    assert!(
+        outs1.contains(&ClientOutput::CancelTimer {
+            order_key: key,
+            deadline_rev: initial_rev,
+        }),
+        "New -> Filled snapshot must cancel armed timer; got {outs1:?}"
+    );
+    let view1 = reg.get_order(key).expect("view1");
+    assert_eq!(view1.ord_status, OrdStatus::Filled);
+
+    // 2. Authoritative correction snapshot transitions Filled -> PartiallyFilled with same expiry:
+    // must bump deadline_rev and emit ScheduleTimer.
+    let res2 = reg
+        .apply(
+            ClientInput::OnOrderSnapshot {
+                target: OrderRef::Key(key),
+                cl_ord_id: Some(cid("SNAP-TMR-1")),
+                venue_order_id: Some(vid("V-SNAP-TMR-1")),
+                snapshot: OrderSnapshot {
+                    ack: AckState::Acknowledged,
+                    closure: ClosureState::Open,
+                    side: Side::Buy,
+                    ord_type: OrdType::Limit,
+                    tif: TimeInForce::Day,
+                    is_triggered: false,
+                    exec_inst: ExecInstFlags::NONE,
+                    order_qty: nzq(10, 0),
+                    limit_px: Some(px(10_000, 2)),
+                    stop_px: None,
+                    display_qty: None,
+                    min_qty: None,
+                    price_spec: PriceSpec::None,
+                    expire_at: Some(Timestamp(1_000)),
+                    cum_qty: qty(4, 0),
+                    leaves_qty: Some(qty(6, 0)),
+                    avg_px: Some(px(10_000, 2)),
+                    reported_status: Some(ReportedStatus::new(b'1')),
+                    obs_boundary: Some(ObsBoundary::new(1, SeqNum::try_new(11).expect("seq"))),
+                },
+                authoritative: true,
+                cutover_proven: true,
+                resolved_cancel_req_id: None,
+                resolved_replace_req_id: None,
+                ts: Timestamp(11),
+            },
+            &mut buf,
+        )
+        .expect("snap partially filled");
+    let outs2 = collect_client_outs(&buf, res2.outputs_written);
+    let view2 = reg.get_order(key).expect("view2");
+    assert_eq!(view2.ord_status, OrdStatus::PartiallyFilled);
+    assert!(
+        view2.deadline_rev.get() > initial_rev.get(),
+        "deadline_rev must advance when re-arming timer"
+    );
+    assert!(
+        outs2.contains(&ClientOutput::ScheduleTimer {
+            order_key: key,
+            deadline_rev: view2.deadline_rev,
+            expire_at: Timestamp(1_000),
+        }),
+        "Filled -> PartiallyFilled snapshot must re-arm timer with fresh rev; got {outs2:?}"
+    );
+    reg.check_invariants().expect("invariants");
+}
+
+// =========================================================================
+// PR #171 Thread 12: VenueImportOrder accepts triggered Stop / TrailingStop
+// with a pre-trigger pending_replace that conflicts with live post-trigger state
+// =========================================================================
+
+#[test]
+fn pr171_thread12_venue_import_accepts_triggered_stop_with_pending_stop_px_replace() {
+    let mut src = VenueRegistry::try_new(RegistryConfig::for_orders(4, [0x78; 16])).expect("src");
+    let mut buf = [None; MAX_OUTPUTS_PER_CALL];
+
+    let key = src
+        .apply(
+            VenueInput::ClientNewOrder {
+                cl_ord_id: cid("STP-1"),
+                report_exec_id: eid("RSTP1"),
+                instrument_id: inst("AAPL"),
+                side: Side::Buy,
+                ord_type: OrdType::Stop,
+                tif: TimeInForce::Gtc,
+                term_price_scale: 2,
+                term_qty_scale: 0,
+                qty: qty(10, 0),
+                limit_px: None,
+                stop_px: Some(px(10_500, 2)),
+                expire_at: None,
+                exec_inst: ExecInstFlags::NONE,
+                display_qty: None,
+                min_qty: None,
+                price_spec: PriceSpec::None,
+                user_data: UserData(0),
+                ts: Timestamp(1),
+            },
+            &mut buf,
+        )
+        .expect("new")
+        .key
+        .expect("key");
+    let _ = src
+        .apply(
+            VenueInput::EngineAcceptNew {
+                key,
+                exec_id: eid("ASTP1"),
+                venue_order_id: vid("VSTP1"),
+                ts: Timestamp(2),
+            },
+            &mut buf,
+        )
+        .expect("ack");
+    let _ = src
+        .apply(
+            VenueInput::ClientReplaceRequest {
+                cl_ord_id: cid("STP-R1"),
+                orig_cl_ord_id: cid("STP-1"),
+                report_exec_id: eid("RSTPR1"),
+                new_qty: qty(10, 0),
+                new_limit_px: FieldUpdate::Keep,
+                new_stop_px: FieldUpdate::Set(px(10_600, 2)),
+                new_expire_at: FieldUpdate::Keep,
+                new_display_qty: FieldUpdate::Keep,
+                new_min_qty: FieldUpdate::Keep,
+                new_price_spec: FieldUpdate::Keep,
+                ts: Timestamp(3),
+            },
+            &mut buf,
+        )
+        .expect("replace req");
+    let _ = src
+        .apply(
+            VenueInput::EngineTriggerStop {
+                key,
+                exec_id: None,
+                triggered_stop_px: None,
+                activated_limit_px: None,
+                ts: Timestamp(4),
+            },
+            &mut buf,
+        )
+        .expect("trigger stop");
+    src.check_invariants().expect("src invariants");
+
+    let snap = src.export_order(key).expect("export");
+    assert!(snap.is_triggered);
+    assert!(snap.pending_replace.is_some());
+
+    let mut dst = VenueRegistry::try_new(RegistryConfig::for_orders(4, [0x78; 16])).expect("dst");
+    let res = dst
+        .apply(
+            VenueInput::VenueImportOrder {
+                snapshot: snap,
+                ts: Timestamp(5),
+            },
+            &mut buf,
+        )
+        .expect("import must succeed for reachable triggered stop with pending replace");
+    assert_eq!(res.outcome, Outcome::Applied);
+    let imported_key = res.key.expect("imported key");
+    let outs = collect_venue_outs(&buf, res.outputs_written);
+    assert_eq!(
+        outs,
+        vec![VenueOutput::OrderImported {
+            order_key: imported_key
+        }]
+    );
+    dst.check_invariants().expect("dst invariants");
+
+    // EngineAcceptReplace still enforces post-trigger immutability; EngineRejectReplace clears it.
+    let accept_err = dst.apply(
+        VenueInput::EngineAcceptReplace {
+            key: imported_key,
+            req_cl_ord_id: cid("STP-R1"),
+            exec_id: eid("ARSTP1"),
+            new_venue_order_id: None,
+            ts: Timestamp(6),
+        },
+        &mut buf,
+    );
+    assert!(
+        matches!(
+            accept_err,
+            Err(OrdstateError::Transition(
+                TransitionError::InvalidTransition { .. }
+            ))
+        ),
+        "EngineAcceptReplace must still reject post-trigger stop_px mutation; got {accept_err:?}"
+    );
+    let rej = dst
+        .apply(
+            VenueInput::EngineRejectReplace {
+                key: imported_key,
+                req_cl_ord_id: cid("STP-R1"),
+                reason: CxlRejReason::Other,
+                venue_code: 0,
+                ts: Timestamp(7),
+            },
+            &mut buf,
+        )
+        .expect("reject replace");
+    assert_eq!(rej.outcome, Outcome::Applied);
+    dst.check_invariants().expect("dst invariants after reject");
+}
+
+// =========================================================================
+// PR #171 Thread 13: export_order -> AdoptOrder round-trips cleanly after
+// OnExecution with zero leaves and an execution gap
+// =========================================================================
+
+#[test]
+fn pr171_thread13_export_adopt_roundtrip_with_zero_leaves_and_gap() {
+    let mut reg = ClientRegistry::try_new(RegistryConfig::for_orders(4, [0x79; 16])).expect("reg");
+    let mut buf = [None; MAX_OUTPUTS_PER_CALL];
+
+    let key = reg
+        .apply(
+            ClientInput::AdoptOrder {
+                cl_ord_id: Some(cid("ADOPT-GAP-1")),
+                venue_order_id: Some(vid("V-ADOPT-GAP-1")),
+                instrument_id: inst("AAPL"),
+                snapshot: OrderSnapshot {
+                    ack: AckState::Acknowledged,
+                    closure: ClosureState::Open,
+                    side: Side::Buy,
+                    ord_type: OrdType::Limit,
+                    tif: TimeInForce::Gtc,
+                    is_triggered: false,
+                    exec_inst: ExecInstFlags::NONE,
+                    order_qty: nzq(16, 0),
+                    limit_px: Some(px(10_000, 2)),
+                    stop_px: None,
+                    display_qty: None,
+                    min_qty: None,
+                    price_spec: PriceSpec::None,
+                    expire_at: None,
+                    cum_qty: qty(5, 0),
+                    leaves_qty: Some(qty(11, 0)),
+                    avg_px: Some(px(10_000, 2)),
+                    reported_status: Some(ReportedStatus::new(b'1')),
+                    obs_boundary: Some(ObsBoundary::new(1, SeqNum::try_new(4).expect("seq"))),
+                },
+                user_data: UserData(0),
+                ts: Timestamp(1),
+            },
+            &mut buf,
+        )
+        .expect("adopt")
+        .key
+        .expect("key");
+
+    let exec_res = reg
+        .apply(
+            ClientInput::OnExecution {
+                target: OrderRef::Key(key),
+                cl_ord_id: Some(cid("ADOPT-GAP-1")),
+                venue_order_id: Some(vid("V-ADOPT-GAP-1")),
+                obs_boundary: Some(ObsBoundary::new(1, SeqNum::try_new(5).expect("seq"))),
+                exec_id: eid("EGAP1"),
+                last_qty: nzq(1, 0),
+                last_px: px(10_000, 2),
+                reported_cum: Some(qty(16, 0)),
+                reported_leaves: Some(qty(0, 0)),
+                reported_avg_px: Some(px(10_000, 2)),
+                reported_status: None,
+                alias_segment: None,
+                freshness_proven: true,
+                ts: Timestamp(2),
+            },
+            &mut buf,
+        )
+        .expect("on_execution");
+    let exec_outs = collect_client_outs(&buf, exec_res.outputs_written);
+    assert!(
+        exec_outs.contains(&ClientOutput::QueryOrder {
+            order_key: key,
+            reason: QueryReason::ReconciliationRequired,
+        }),
+        "zero leaves with effective cum 6 < order_qty 16 must flag reconciliation; got {exec_outs:?}"
+    );
+    assert!(
+        exec_outs.iter().any(|o| matches!(
+            o,
+            ClientOutput::Gap { order_key, missing_qty }
+            if *order_key == key && *missing_qty == qty(10, 0)
+        )),
+        "expected Gap(10); got {exec_outs:?}"
+    );
+
+    let orig_view = reg.get_order(key).expect("orig view");
+    assert_eq!(orig_view.ord_status, OrdStatus::PartiallyFilled);
+    assert_eq!(orig_view.cum_accounted, qty(6, 0));
+    assert_eq!(orig_view.leaves_qty, qty(10, 0));
+    assert!(orig_view.needs_reconciliation);
+
+    let exported = reg.export_order(key).expect("export");
+    let mut copy_reg =
+        ClientRegistry::try_new(RegistryConfig::for_orders(4, [0x79; 16])).expect("copy_reg");
+    let adopt_res = copy_reg
+        .apply(
+            ClientInput::AdoptOrder {
+                cl_ord_id: Some(cid("ADOPT-GAP-1")),
+                venue_order_id: Some(vid("V-ADOPT-GAP-1")),
+                instrument_id: inst("AAPL"),
+                snapshot: exported,
+                user_data: UserData(0),
+                ts: Timestamp(3),
+            },
+            &mut buf,
+        )
+        .expect("adopt exported");
+    let copy_key = adopt_res.key.expect("copy key");
+    let adopt_outs = collect_client_outs(&buf, adopt_res.outputs_written);
+    assert_eq!(
+        adopt_outs,
+        vec![ClientOutput::OrderAdopted {
+            order_key: copy_key
+        }]
+    );
+
+    let copy_view = copy_reg.get_order(copy_key).expect("copy view");
+    assert_eq!(copy_view.ord_status, orig_view.ord_status);
+    assert_eq!(copy_view.cum_accounted, orig_view.cum_accounted);
+    assert_eq!(copy_view.leaves_qty, orig_view.leaves_qty);
+
+    // Purgeability matches on both original and adopted copy.
+    let orig_purge = reg.apply(
+        ClientInput::ClientPurge {
+            key,
+            confirm_discard_history: true,
+            ts: Timestamp(4),
+        },
+        &mut buf,
+    );
+    let copy_purge = copy_reg.apply(
+        ClientInput::ClientPurge {
+            key: copy_key,
+            confirm_discard_history: true,
+            ts: Timestamp(4),
+        },
+        &mut buf,
+    );
+    assert!(matches!(
+        orig_purge,
+        Err(OrdstateError::Transition(TransitionError::OrderNotTerminal))
+    ));
+    assert!(matches!(
+        copy_purge,
+        Err(OrdstateError::Transition(TransitionError::OrderNotTerminal))
+    ));
+}

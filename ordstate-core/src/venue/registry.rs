@@ -2648,7 +2648,7 @@ impl VenueRegistry {
         };
         check_venue_order_invariants(&order)?;
         if let Some(ref pr) = order.pending_replace {
-            validate_pending_replace_against_live(&order, pr)?;
+            validate_pending_replace_for_import(&order, pr)?;
         }
         let _ = order.avg_px()?;
 
@@ -2905,6 +2905,61 @@ fn rescale_qty_update(
         FieldUpdate::Clear => Ok(FieldUpdate::Clear),
         FieldUpdate::Set(q) => Ok(FieldUpdate::Set(q.rescale_to_command_scale(scale)?)),
     }
+}
+
+/// Validates structural invariants of a `PendingReplace` at `VenueImportOrder` time.
+///
+/// Only rejects values that can *never* be valid (`new_qty <= 0`, `display_qty`/`min_qty`
+/// exceeding `new_qty`, invalid scale/term combinations for `ord_type`/`tif`/`exec_inst`, or
+/// client-supplied `stop_px` on a trailing order). Live-state conflicts that can arise
+/// legitimately before `export_order` — such as a pending `stop_px` or trailing `price_spec`
+/// change that was staged before `EngineTriggerStop` — are intentionally permitted on import
+/// and remain enforced by `validate_pending_replace_against_live` on `EngineAcceptReplace`.
+fn validate_pending_replace_for_import(
+    order: &OrderState,
+    pr: &PendingReplace,
+) -> Result<(), OrdstateError> {
+    if order.ord_type.is_trailing() && !pr.new_stop_px.is_keep() {
+        return Err(OrdstateError::validation(
+            "trailing order stop_px is engine-owned and must be Keep on replace",
+        ));
+    }
+
+    let res_limit = pr.new_limit_px.apply_to(order.limit_px);
+    let res_stop = pr.new_stop_px.apply_to(order.stop_px);
+    let res_expire = pr.new_expire_at.apply_to(order.expire_at);
+    let res_display = pr.new_display_qty.apply_to(order.display_qty);
+    let res_min = pr.new_min_qty.apply_to(order.min_qty);
+    let res_spec = match pr.new_price_spec {
+        FieldUpdate::Keep => order.price_spec,
+        FieldUpdate::Set(s) => s,
+        FieldUpdate::Clear => PriceSpec::None,
+    };
+
+    // For a triggered `TrailingStopLimit`, a pending replace staged pre-trigger may carry
+    // `new_limit_px = Clear` (`res_limit = None`), while one staged post-trigger carries a
+    // limit price (`res_limit = Some(_)`). Both are structurally reachable at import.
+    let term_triggered = if order.ord_type == OrdType::TrailingStopLimit && order.is_triggered {
+        res_limit.is_some()
+    } else {
+        order.is_triggered
+    };
+
+    validate_order_terms(
+        order.ord_type,
+        order.tif,
+        term_triggered,
+        order.exec_inst,
+        pr.new_qty,
+        res_limit,
+        res_stop,
+        res_display,
+        res_min,
+        res_spec,
+        res_expire,
+        order.term_price_scale,
+        false,
+    )
 }
 
 #[allow(clippy::type_complexity)]
