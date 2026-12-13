@@ -307,7 +307,6 @@ impl ContingentOrchestrator {
 
         // Update tracked leg state from the authoritative OrderView.
         let mut prev_cum = Qty::ZERO;
-        let mut retry_cancel = false;
         if let Some(leg) = group.legs.iter_mut().find(|l| l.role == role) {
             prev_cum = leg.cum_executed;
             leg.cum_executed = view.cum_executed;
@@ -346,7 +345,6 @@ impl ContingentOrchestrator {
                     if leg.cancel_retry_count < max_cancel_retries {
                         leg.cancel_retry_count = leg.cancel_retry_count.saturating_add(1);
                         leg.cancel_requested = false;
-                        retry_cancel = true;
                         out.events.push(ContingentEvent::CancelRejected {
                             group_id,
                             role,
@@ -475,9 +473,9 @@ impl ContingentOrchestrator {
                     }
                 }
             }
-            if retry_cancel {
-                self.reemit_group_cancels(group_id, ts, false, &mut out)?;
-            }
+            // Re-emit cancels for any bound, open leg that has no cancel in flight (covers both
+            // cancel-rejection retries and a previously-filled leg reopened by a bust).
+            self.reemit_group_cancels(group_id, ts, false, &mut out)?;
             return Ok(out);
         }
 

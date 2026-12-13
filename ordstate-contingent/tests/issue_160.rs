@@ -1042,3 +1042,55 @@ fn issue_160_3_working_entry_cancel_failed_with_terminal_over_executed_exits_rep
         rej.events
     );
 }
+
+#[test]
+fn issue_160_1_dual_fill_reopened_leg_after_bust_emits_cancel_and_allows_purge_once_closed() {
+    let mut reg = new_reg();
+    let mut orch = ContingentOrchestrator::new();
+
+    let a = send_and_ack(
+        &mut reg,
+        &limit_spec("OCO-A", Side::Sell, 10, 10_500),
+        "VA",
+        1,
+        2,
+    );
+    let b = send_and_ack(
+        &mut reg,
+        &limit_spec("OCO-B", Side::Sell, 10, 9_500),
+        "VB",
+        3,
+        4,
+    );
+    let g = orch
+        .register_oco(a, b, OcoCancelPolicy::OnFirstFill)
+        .expect("register oco");
+
+    fill(&mut reg, a, "FA1", 10, 10_500, 5);
+    let _ = step(&mut orch, &reg, a, 5);
+    fill(&mut reg, b, "FB1", 10, 9_500, 6);
+    let df = step(&mut orch, &reg, b, 6);
+    assert_eq!(
+        orch.get_group(g).expect("g").status,
+        GroupStatus::DualFillAnomaly
+    );
+    assert!(
+        df.events
+            .iter()
+            .any(|ev| matches!(ev, ContingentEvent::DualFillAnomaly { .. }))
+    );
+
+    // Bust A's fill -> A reopens while group is DualFillAnomaly -> must emit CancelOrder(OcoA)
+    // and keep purge rejected until A closes.
+    bust(&mut reg, a, "FA1-BUST", "FA1", 7);
+    let reopened = step(&mut orch, &reg, a, 7);
+    let a_cxl = find_cancel_id(&reopened.actions, LegRole::OcoA).expect("CancelOrder(OcoA)");
+    assert_eq!(
+        orch.purge_terminal_group(g),
+        Err(ContingentError::GroupNotTerminal(g))
+    );
+
+    cancel_ack(&mut reg, a, a_cxl, 8, 9);
+    let _ = step(&mut orch, &reg, a, 9);
+    assert_eq!(orch.purge_terminal_group(g), Ok(()));
+}
