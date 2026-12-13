@@ -2,13 +2,15 @@
 
 All notable changes to `ordstate` are documented in this file.
 
-## [Unreleased]
+## [1.4.0] - 2026-12-13
+
+Hardening, performance, and polyglot parity release on **C ABI `1.0`** and **Replay Schema `v5`** (MSRV **Rust `1.90.0`**), resolving **#160–#170** across every crate and binding.
 
 ### Breaking / Behaviour Notes
 - **`ordstate-core` (#166, #167)**:
   - `RegistryConfig::for_orders(n)` (plus Go `DefaultConfig(n)` and Python `RegistryConfig(n)` when `max_aliases` is omitted) now sizes `max_aliases` to `max_orders * (3 + max_aliases_per_order)` (`7n` by default, capped at `MAX_CONFIG_ALIASES`), increasing initial alias-table RSS by ~40% so `n/n` live orders sustain continuous replace churn and concurrent cancels.
   - `ClientInput::OnExecution` treats `reported_leaves == Some(0)` with `effective_cum < order_qty` as a reconciliation contradiction across all `reported_status` values (since `OnExecution` never closes an order), and `needs_reconciliation` remains latched until cleared by an authoritative `OnOrderSnapshot`.
-  - Refusing `reopen: true` on partial FOK/AON busts/corrections and the authoritative-snapshot/execution guard updates change reducer transitions; `REPLAY_SCHEMA_VERSION` will be bumped on the next minor/major release.
+  - **Replay Schema `v5` (`REPLAY_SCHEMA_VERSION = 5`)**: Refusing `reopen: true` on partial FOK/AON busts/corrections and the authoritative-snapshot/execution guard updates change reducer transitions, so `REPLAY_SCHEMA_VERSION` is bumped to `5` (`v0`–`v4` logs are rejected cleanly with `ReplayError::UnsupportedSchemaVersion`).
 - **`ordstate-contingent` (#163, #168)**:
   - `MultiLegError` is now `#[non_exhaustive]` (matching `ContingentError`), `LegState` gained `pub term_qty_scale: Option<u8>`, and `OrchestratorConfig::{next_group_id, next_cancel_seq}` / `MultiLegConfig::{next_id, next_cancel_seq}` changed from `u64` to `Option<u64>` so counter exhaustion round-trips distinctly through `config()` / `with_config()`.
 - **`ordstate-py` (#169)**:

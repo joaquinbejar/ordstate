@@ -964,18 +964,18 @@ fn test_v02_replay_schema_v0_v1_v2_rejected_with_unsupported_schema_version() {
         &mut buf,
     )
     .expect("encode");
-    assert_eq!(u32::from_le_bytes(buf[0..4].try_into().expect("4")), 4);
-    assert_eq!(REPLAY_SCHEMA_VERSION, 4);
+    assert_eq!(u32::from_le_bytes(buf[0..4].try_into().expect("4")), 5);
+    assert_eq!(REPLAY_SCHEMA_VERSION, 5);
 
-    // Mutate header version to v0 (0.1.0), v1 (0.2.0), v2 (0.2.1), and v3 (1.0.0–1.2.1) -> all must fail with UnsupportedSchemaVersion.
-    for old_ver in [0u32, 1u32, 2u32, 3u32] {
+    // Mutate header version to v0 (0.1.0), v1 (0.2.0), v2 (0.2.1), v3 (1.0.0–1.2.1), and v4 (1.3.0) -> all must fail with UnsupportedSchemaVersion.
+    for old_ver in [0u32, 1u32, 2u32, 3u32, 4u32] {
         buf[0..4].copy_from_slice(&old_ver.to_le_bytes());
         buf[4] = PERSPECTIVE_VENUE;
         assert_eq!(
             decode_venue_input(&buf[..len]),
             Err(ReplayError::UnsupportedSchemaVersion {
                 found: old_ver,
-                expected: 4,
+                expected: 5,
             })
         );
 
@@ -984,7 +984,7 @@ fn test_v02_replay_schema_v0_v1_v2_rejected_with_unsupported_schema_version() {
             decode_client_input(&buf[..len]),
             Err(ReplayError::UnsupportedSchemaVersion {
                 found: old_ver,
-                expected: 4,
+                expected: 5,
             })
         );
     }
@@ -1021,7 +1021,7 @@ fn test_v02_replay_schema_v0_v1_v2_rejected_with_unsupported_schema_version() {
         err,
         OrdstateError::Replay(ReplayError::UnsupportedSchemaVersion {
             found: 3,
-            expected: 4,
+            expected: 5,
         })
     );
     assert_eq!(creg.len(), 0);
