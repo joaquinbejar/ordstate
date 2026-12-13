@@ -10,7 +10,7 @@ use ordstate_core::types::enums::{
 };
 use ordstate_core::types::fixed::{NonZeroQty, Price, Qty};
 use ordstate_core::types::ids::{
-    ClOrdId, ExecId, InstrumentId, OrderKey, OrderRef, UserData, VenueOrderId,
+    ClOrdId, ExecId, InstrumentId, ObsBoundary, OrderKey, OrderRef, SeqNum, UserData, VenueOrderId,
 };
 use ordstate_core::types::modifiers::{ExecInstFlags, FieldUpdate, PriceSpec};
 use ordstate_core::types::outcomes::Outcome;
@@ -955,7 +955,7 @@ fn issue_155_5_late_pre_reset_fill_busted_after_baseline_reset_no_permanent_gap(
         ClientOutput::Gap { missing_qty, .. } if *missing_qty == qty(20, 0)
     )));
 
-    // Replace with resets_cum_baseline: true -> cum_baseline = 50.
+    // Replace with resets_cum_baseline: true at boundary (1, 4) -> cum_baseline = 50.
     let rep = reg
         .apply(
             ClientInput::OnReplaced {
@@ -973,7 +973,7 @@ fn issue_155_5_late_pre_reset_fill_busted_after_baseline_reset_no_permanent_gap(
                 new_price_spec: FieldUpdate::Keep,
                 new_expire_at: FieldUpdate::Keep,
                 resets_cum_baseline: true,
-                obs_boundary: None,
+                obs_boundary: Some(ObsBoundary::new(1, SeqNum::try_new(4).expect("seq"))),
                 ts: Timestamp(4),
             },
             &mut out,
@@ -981,18 +981,36 @@ fn issue_155_5_late_pre_reset_fill_busted_after_baseline_reset_no_permanent_gap(
         .expect("on replaced");
     assert_eq!(rep.outcome, Outcome::Applied);
 
-    // Late pre-reset fill of 20 arrives (fills into the baseline deficit: 30 -> 50).
-    let outs2 = apply_fill(
-        &mut reg,
-        key,
-        "BASE-155-R",
-        "VBASE-155",
-        "E-PRE-LATE",
-        nz_qty(20, 0),
-        None,
-        5,
+    // Late pre-reset fill of 20 arrives with boundary (1, 3) < (1, 4), proving it is pre-reset
+    // (fills into the baseline deficit: 30 -> 50).
+    let late = reg
+        .apply(
+            ClientInput::OnExecution {
+                target: OrderRef::Key(key),
+                cl_ord_id: Some(cid("BASE-155-R")),
+                venue_order_id: Some(vid("VBASE-155")),
+                obs_boundary: Some(ObsBoundary::new(1, SeqNum::try_new(3).expect("seq"))),
+                exec_id: eid("E-PRE-LATE"),
+                last_qty: nz_qty(20, 0),
+                last_px: px(10_000, 2),
+                reported_cum: None,
+                reported_leaves: None,
+                reported_avg_px: None,
+                reported_status: None,
+                alias_segment: None,
+                freshness_proven: false,
+                ts: Timestamp(5),
+            },
+            &mut out,
+        )
+        .expect("late pre-reset fill");
+    assert_eq!(late.outcome, Outcome::Applied);
+    assert!(
+        !out[..late.outputs_written]
+            .iter()
+            .flatten()
+            .any(|o| matches!(o, ClientOutput::Gap { .. }))
     );
-    assert!(!outs2.iter().any(|o| matches!(o, ClientOutput::Gap { .. })));
     assert_eq!(reg.get_order(key).expect("v").cum_accounted, qty(50, 0));
 
     // Bust that late pre-reset fill -> cum_accounted drops 50 -> 30 AND cum_baseline drops 50 -> 30.

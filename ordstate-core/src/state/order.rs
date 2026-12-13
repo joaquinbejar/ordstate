@@ -220,18 +220,25 @@ impl OrderState {
 
     /// Computes the exact effective leaves quantity as a scaled [`Qty`] on the **client** side.
     ///
-    /// When `reported_leaves` is absent and `accepted_qty_scale > acct_qty_scale`, computes
-    /// `order_qty - effective_cum` at `accepted_qty_scale` so fractional remainders such as
-    /// `1.5 - 1 = 0.5` are returned exactly instead of rounded up to `acct_qty_scale`. Falls back
-    /// to the ceiling-rounded `acct_qty_scale` representation only if the exact difference
-    /// overflows `i64`.
+    /// Consistently uses `max(acct_qty_scale, accepted_qty_scale)` across all branches (closed,
+    /// `reported_leaves`, and computed `order_qty - effective_cum`) so `OrderView.leaves_qty` does
+    /// not flip decimal scale between calls when `accepted_qty_scale > acct_qty_scale` (#161).
+    /// Falls back to `acct_qty_scale` only if widening to `accepted_qty_scale` would overflow `i64`.
     #[inline]
     #[must_use]
     pub fn client_effective_leaves_qty(&self) -> Qty {
+        let leaves_scale = self.acct_qty_scale.max(self.accepted_qty_scale);
         if self.closure.is_closed() {
-            return Qty::try_new(0, self.acct_qty_scale).unwrap_or(Qty::ZERO);
+            return Qty::try_new(0, leaves_scale).unwrap_or(Qty::ZERO);
         }
         if let Some(rep_leaves) = self.reported_leaves {
+            if self.accepted_qty_scale > self.acct_qty_scale {
+                let delta = self.accepted_qty_scale - self.acct_qty_scale;
+                if let Ok(widened) = rep_leaves.checked_widen(delta) {
+                    return Qty::try_new(widened.get(), self.accepted_qty_scale)
+                        .unwrap_or(Qty::ZERO);
+                }
+            }
             return Qty::try_new(rep_leaves.get(), self.acct_qty_scale).unwrap_or(Qty::ZERO);
         }
         let (effective_cum, _) = self.client_effective_quantities();
@@ -262,7 +269,7 @@ impl OrderState {
                     Qty::try_new(raw, self.acct_qty_scale).unwrap_or(Qty::ZERO)
                 }
             } else {
-                Qty::try_new(0, self.acct_qty_scale).unwrap_or(Qty::ZERO)
+                Qty::try_new(0, self.accepted_qty_scale).unwrap_or(Qty::ZERO)
             }
         }
     }
