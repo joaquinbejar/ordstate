@@ -43,6 +43,13 @@ pub enum ContingentError {
     #[error("invalid identifier: {0}")]
     Id(#[from] IdError),
 
+    /// A monotonic identifier or request sequence counter (`u64`) has been exhausted.
+    #[error("{counter} sequence counter exhausted")]
+    CounterExhausted {
+        /// Name of the exhausted counter (`"group_id"` or `"cancel_seq"`).
+        counter: &'static str,
+    },
+
     /// Underlying `ordstate-core` error.
     #[error("ordstate-core error: {0}")]
     Core(#[from] OrdstateError),

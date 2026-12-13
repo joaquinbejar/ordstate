@@ -1400,11 +1400,13 @@ fn issue_61_multileg_validates_id_prefix_at_construction() {
     ));
 
     // Max-length prefix with u64::MAX counters still fits within 64-byte ClOrdId!
+    // Use `u64::MAX - 1` for `next_cancel_seq` so canceling both legs allocates `u64::MAX - 1`
+    // and `u64::MAX` without exhausting the counter (#163).
     let mut reg = ClientRegistry::try_new(RegistryConfig::for_orders(8, [0x61; 16])).expect("reg");
     let mut tracker = MultiLegTracker::with_config(MultiLegConfig {
         id_prefix: "m".repeat(MAX_MULTILEG_PREFIX_LEN),
         next_id: u64::MAX,
-        next_cancel_seq: u64::MAX,
+        next_cancel_seq: u64::MAX - 1,
         max_cancel_retries: 3,
     })
     .expect("max-len prefix valid");

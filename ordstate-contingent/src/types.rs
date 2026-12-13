@@ -161,6 +161,8 @@ pub struct LegState {
     pub cum_at_cancel_request: Option<Qty>,
     /// Original blueprint quantity for armed/triggered child legs.
     pub blueprint_qty: Option<NonZeroQty>,
+    /// Immutable command quantity scale (`0..=12`) for armed/triggered child legs.
+    pub term_qty_scale: Option<u8>,
     /// Original blueprint iceberg display quantity for armed/triggered child legs.
     pub blueprint_display_qty: Option<NonZeroQty>,
     /// Original blueprint minimum execution quantity for armed/triggered child legs.
@@ -205,6 +207,7 @@ impl LegState {
             cum_executed: Qty::ZERO,
             cum_at_cancel_request: None,
             blueprint_qty: None,
+            term_qty_scale: None,
             blueprint_display_qty: None,
             blueprint_min_qty: None,
             active_display_qty: None,
@@ -223,6 +226,7 @@ impl LegState {
     #[must_use]
     pub const fn armed(role: LegRole, spec: ChildOrderSpec) -> Self {
         let blueprint_qty = Some(spec.qty);
+        let term_qty_scale = Some(spec.term_qty_scale);
         let blueprint_display_qty = spec.display_qty;
         let blueprint_min_qty = spec.min_qty;
         Self {
@@ -239,6 +243,7 @@ impl LegState {
             cum_executed: Qty::ZERO,
             cum_at_cancel_request: None,
             blueprint_qty,
+            term_qty_scale,
             blueprint_display_qty,
             blueprint_min_qty,
             active_display_qty: None,
@@ -467,8 +472,8 @@ pub const DEFAULT_MAX_CANCEL_RETRIES: u32 = 3;
 
 /// Maximum byte length allowed for [`OrchestratorConfig::id_prefix`].
 ///
-/// Guarantees that `{prefix}-rpl-g{u64}-{u64}` (at most `prefix.len() + 47` bytes) always
-/// fits within `ordstate_core`'s 64-byte `ClOrdId` limit.
+/// Guarantees that `{prefix}-cxl-g{u64}-{u64}` and `{prefix}-rpl-g{u64}-{u64}` (at most
+/// `prefix.len() + 47` bytes) always fit within `ordstate_core`'s 64-byte `ClOrdId` limit.
 pub const MAX_ORCHESTRATOR_PREFIX_LEN: usize = 17;
 
 /// Configuration and persistable counter state for [`crate::ContingentOrchestrator`].

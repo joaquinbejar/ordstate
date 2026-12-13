@@ -116,11 +116,21 @@ pub struct MultiLegLegState {
 }
 
 impl MultiLegLegState {
-    /// Returns the number of complete strategy spread units executed on this leg
-    /// (`cum_qty_raw / ratio`).
+    /// Returns the number of complete whole strategy spread units executed on this leg
+    /// (`floor(cum_qty / ratio)`), normalized across the leg's quantity scale
+    /// (`target_qty.scale()`).
+    ///
+    /// For example, a `1:1` leg with cumulative execution `1.50` (`cum_qty_raw = 150`,
+    /// `scale = 2`) reports `1` complete unit (not `150`), consistent with a `1:1` leg at
+    /// `1` (`scale = 0`).
     #[must_use]
     pub fn completed_units(&self) -> i64 {
-        self.cum_qty_raw / i64::from(self.ratio)
+        if self.ratio == 0 {
+            return 0;
+        }
+        let scale_factor = 10_i128.pow(u32::from(self.target_qty.scale()));
+        let denom = i128::from(self.ratio) * scale_factor;
+        (i128::from(self.cum_qty_raw) / denom) as i64
     }
 
     /// Returns the remaining unfilled raw quantity for this leg.
@@ -161,7 +171,12 @@ impl MultiLegOrder {
         ) && self.legs.iter().all(|l| l.is_terminal)
     }
 
-    /// Returns `(min_completed_units, max_completed_units)` across all legs.
+    /// Returns `(min_completed_units, max_completed_units)` in whole strategy spread units
+    /// (`floor(cum_qty / ratio)`, normalized across per-leg quantity scales) across all legs.
+    ///
+    /// Note that two legs may share the same whole-unit bound (e.g., `1.50` and `1` on `1:1`
+    /// legs both yield `1` complete unit) while still differing in exact fractional progress;
+    /// use [`Self::is_ratio_balanced`] to test exact ratio equality.
     #[must_use]
     pub fn unit_bounds(&self) -> (i64, i64) {
         let mut min_u = i64::MAX;
@@ -222,13 +237,19 @@ pub enum MultiLegEvent {
         /// Target quantity (raw units).
         target_qty_raw: i64,
     },
-    /// Legs currently have unequal completed spread units (`max_units > min_units`).
+    /// Legs currently have unequal exact ratio-normalized progress (`!is_ratio_balanced()`).
+    ///
+    /// `min_units` and `max_units` report the minimum and maximum whole strategy spread units
+    /// (`floor(cum_qty / ratio)`, normalized across per-leg quantity scales) across all legs.
+    /// When legs differ only by a fractional spread unit (for example `1.50` vs `1` on `1:1`
+    /// legs), `min_units` and `max_units` may be equal while the event is still emitted for the
+    /// exact fractional imbalance.
     RatioImbalance {
         /// Owning multi-leg strategy.
         multi_leg_id: MultiLegId,
-        /// Minimum completed spread units across all legs.
+        /// Minimum whole completed spread units across all legs.
         min_units: i64,
-        /// Maximum completed spread units across all legs.
+        /// Maximum whole completed spread units across all legs.
         max_units: i64,
     },
     /// Critical risk event: at least one leg terminated without matching the executed ratio of
@@ -373,16 +394,27 @@ pub enum MultiLegError {
     /// Deterministic cancel ID formatting failed.
     #[error("failed to construct cancel ClOrdId: {0}")]
     Id(#[from] IdError),
+    /// A monotonic identifier or request sequence counter (`u64`) has been exhausted.
+    #[error("{counter} sequence counter exhausted")]
+    CounterExhausted {
+        /// Name of the exhausted counter (`"multi_leg_id"` or `"cancel_seq"`).
+        counter: &'static str,
+    },
 }
 
 /// Pure, deterministic tracker for native multi-leg strategies with per-leg fills.
+///
+/// Internally maintains an incremental per-strategy aggregate (`O(K)` memory for `K <= N`
+/// distinct leg progress values) so each changed-leg [`Self::on_order_update`] executes in
+/// `O(log S + log K)` time rather than scanning all `N` legs.
 #[derive(Debug, Clone)]
 pub struct MultiLegTracker {
     id_prefix: Option<String>,
-    next_id: u64,
-    next_cancel_seq: u64,
+    next_id: Option<u64>,
+    next_cancel_seq: Option<u64>,
     max_cancel_retries: u32,
     orders: BTreeMap<MultiLegId, MultiLegOrder>,
+    aggregates: BTreeMap<MultiLegId, MultiLegAggregate>,
     order_index: BTreeMap<OrderKey, (MultiLegId, LegId)>,
     pending_events: BTreeMap<MultiLegId, Vec<MultiLegEvent>>,
 }
@@ -400,10 +432,11 @@ impl MultiLegTracker {
     pub const fn new() -> Self {
         Self {
             id_prefix: None,
-            next_id: 1,
-            next_cancel_seq: 1,
+            next_id: Some(1),
+            next_cancel_seq: Some(1),
             max_cancel_retries: DEFAULT_MAX_CANCEL_RETRIES,
             orders: BTreeMap::new(),
+            aggregates: BTreeMap::new(),
             order_index: BTreeMap::new(),
             pending_events: BTreeMap::new(),
         }
@@ -420,10 +453,11 @@ impl MultiLegTracker {
         validate_multileg_prefix(&prefix)?;
         Ok(Self {
             id_prefix: Some(prefix),
-            next_id: 1,
-            next_cancel_seq: 1,
+            next_id: Some(1),
+            next_cancel_seq: Some(1),
             max_cancel_retries: DEFAULT_MAX_CANCEL_RETRIES,
             orders: BTreeMap::new(),
+            aggregates: BTreeMap::new(),
             order_index: BTreeMap::new(),
             pending_events: BTreeMap::new(),
         })
@@ -439,16 +473,19 @@ impl MultiLegTracker {
         validate_multileg_prefix(&config.id_prefix)?;
         Ok(Self {
             id_prefix: Some(config.id_prefix),
-            next_id: config.next_id.max(1),
-            next_cancel_seq: config.next_cancel_seq.max(1),
+            next_id: Some(config.next_id.max(1)),
+            next_cancel_seq: Some(config.next_cancel_seq.max(1)),
             max_cancel_retries: config.max_cancel_retries,
             orders: BTreeMap::new(),
+            aggregates: BTreeMap::new(),
             order_index: BTreeMap::new(),
             pending_events: BTreeMap::new(),
         })
     }
 
     /// Exports the current prefix and sequence counters for persistence across restarts.
+    ///
+    /// If a counter has been exhausted, its exported value saturates at `u64::MAX`.
     #[must_use]
     pub fn config(&self) -> MultiLegConfig {
         MultiLegConfig {
@@ -456,8 +493,8 @@ impl MultiLegTracker {
                 .id_prefix
                 .clone()
                 .unwrap_or_else(|| String::from("MLCXL")),
-            next_id: self.next_id,
-            next_cancel_seq: self.next_cancel_seq,
+            next_id: self.next_id.unwrap_or(u64::MAX),
+            next_cancel_seq: self.next_cancel_seq.unwrap_or(u64::MAX),
             max_cancel_retries: self.max_cancel_retries,
         }
     }
@@ -466,8 +503,8 @@ impl MultiLegTracker {
     ///
     /// # Errors
     /// Returns [`MultiLegError::TooFewLegs`], [`MultiLegError::TooManyLegs`],
-    /// [`MultiLegError::ZeroRatio`], [`MultiLegError::DuplicateOrderKey`], or
-    /// [`MultiLegError::OrderAlreadyBound`].
+    /// [`MultiLegError::ZeroRatio`], [`MultiLegError::DuplicateOrderKey`],
+    /// [`MultiLegError::OrderAlreadyBound`], or [`MultiLegError::CounterExhausted`].
     pub fn register_multileg(
         &mut self,
         specs: &[MultiLegLegSpec],
@@ -498,16 +535,20 @@ impl MultiLegTracker {
             }
         }
 
-        let id = MultiLegId(self.next_id);
-        self.next_id = self.next_id.saturating_add(1);
+        let (raw_id, next_id) =
+            reserve_seq_range(self.next_id, 1).ok_or(MultiLegError::CounterExhausted {
+                counter: "multi_leg_id",
+            })?;
+        let id = MultiLegId(raw_id);
+        let leg_count_u16 = u16::try_from(specs.len()).map_err(|_| MultiLegError::TooManyLegs {
+            count: specs.len(),
+            max: MAX_MULTILEG_LEGS,
+        })?;
+        self.next_id = next_id;
 
         let mut legs = Vec::with_capacity(specs.len());
         for (idx, spec) in specs.iter().enumerate() {
-            let leg_idx = u16::try_from(idx).map_err(|_| MultiLegError::TooManyLegs {
-                count: specs.len(),
-                max: MAX_MULTILEG_LEGS,
-            })?;
-            let leg_id = LegId(leg_idx);
+            let leg_id = LegId(idx as u16);
             self.order_index.insert(spec.order_key, (id, leg_id));
             legs.push(MultiLegLegState {
                 leg_id,
@@ -528,6 +569,8 @@ impl MultiLegTracker {
             });
         }
 
+        self.aggregates
+            .insert(id, MultiLegAggregate::new(leg_count_u16));
         self.orders.insert(
             id,
             MultiLegOrder {
@@ -618,6 +661,10 @@ impl MultiLegTracker {
         let prev_status = order.status;
 
         let leg = &mut order.legs[usize::from(leg_id.0)];
+        let prev_fully_filled = leg.is_fully_filled();
+        let prev_filled = leg.cum_qty_raw > 0;
+        let prev_terminal = leg.is_terminal;
+        let prev_progress = LegProgress::from_leg(leg);
         let expected_scale = leg.target_qty.scale();
         let found_scale = view.cum_executed.scale();
 
@@ -672,7 +719,6 @@ impl MultiLegTracker {
             };
 
         let prev_cum = leg.cum_qty_raw;
-        let prev_terminal = leg.is_terminal;
         let new_notional = match exact_notional {
             Some(n) => n.get(),
             None => view
@@ -719,49 +765,43 @@ impl MultiLegTracker {
             return Ok(events);
         }
 
+        let new_fully_filled = leg.is_fully_filled();
+        let new_filled = new_cum > 0;
+        let new_progress = LegProgress::from_leg(leg);
+        let target_qty_raw = leg.target_qty.mantissa();
+        let leg_count = order.legs.len();
+
         if new_cum > prev_cum {
             events.push(MultiLegEvent::LegFillProgress {
                 multi_leg_id: id,
                 leg_id,
                 order_key,
                 cum_qty_raw: new_cum,
-                target_qty_raw: leg.target_qty.mantissa(),
+                target_qty_raw,
             });
         }
 
-        // Single-pass aggregate scan over all legs.
-        let mut all_filled = true;
-        let mut all_terminal = true;
-        let mut any_terminal = false;
-        let mut filled_legs: u16 = 0;
-        let mut min_units = i64::MAX;
-        let mut max_units = i64::MIN;
-        let mut max_progress_idx: usize = 0;
+        // Update incremental aggregate in O(log K) where K <= N is the number of distinct
+        // leg progress values (#164).
+        let agg = self
+            .aggregates
+            .entry(id)
+            .or_insert_with(|| MultiLegAggregate::from_legs(&order.legs));
+        agg.apply_leg_delta(
+            prev_fully_filled,
+            new_fully_filled,
+            prev_filled,
+            new_filled,
+            prev_terminal,
+            new_terminal,
+            prev_progress,
+            new_progress,
+        );
 
-        for (idx, l) in order.legs.iter().enumerate() {
-            if !l.is_fully_filled() {
-                all_filled = false;
-            }
-            if l.is_terminal {
-                any_terminal = true;
-            } else {
-                all_terminal = false;
-            }
-            if l.cum_qty_raw > 0 {
-                filled_legs = filled_legs.saturating_add(1);
-            }
-            let u = l.completed_units();
-            if u < min_units {
-                min_units = u;
-            }
-            if u > max_units {
-                max_units = u;
-            }
-            if compare_leg_progress(l, &order.legs[max_progress_idx]) == Ordering::Greater {
-                max_progress_idx = idx;
-            }
-        }
-
+        let all_filled = usize::from(agg.fully_filled_legs) == leg_count;
+        let all_terminal = usize::from(agg.terminal_legs) == leg_count;
+        let any_terminal = agg.terminal_legs > 0;
+        let filled_legs = agg.filled_legs;
         let any_fill = filled_legs > 0;
 
         if all_filled {
@@ -780,15 +820,16 @@ impl MultiLegTracker {
             return Ok(events);
         }
 
-        // Check for legged-out condition using exact cross-multiplied ratio progress
-        // (avoids floor-division masking imbalances like 1:2 with fills 1 and 3).
+        // Check for legged-out condition using exact ratio progress: every terminal leg has
+        // progress <= max_progress, so `short_legs = terminal_legs - terminal_at_max`.
         if any_fill && any_terminal {
-            let max_leg = order.legs[max_progress_idx];
-            let short_legs = order
-                .legs
-                .iter()
-                .filter(|l| l.is_terminal && compare_leg_progress(l, &max_leg) == Ordering::Less)
-                .count() as u16;
+            let max_progress = agg.max_progress();
+            let terminal_at_max = agg
+                .terminal_progress_counts
+                .get(&max_progress)
+                .copied()
+                .unwrap_or(0);
+            let short_legs = agg.terminal_legs.saturating_sub(terminal_at_max);
             if short_legs > 0 {
                 let was_legged_out = prev_status == MultiLegStatus::LeggedOut;
                 order.status = MultiLegStatus::LeggedOut;
@@ -814,7 +855,8 @@ impl MultiLegTracker {
 
         if any_fill {
             order.status = MultiLegStatus::PartiallyFilled;
-            if !order.is_ratio_balanced() {
+            if !agg.is_ratio_balanced() {
+                let (min_units, max_units) = agg.unit_bounds();
                 events.push(MultiLegEvent::RatioImbalance {
                     multi_leg_id: id,
                     min_units,
@@ -909,7 +951,8 @@ impl MultiLegTracker {
     /// open legs after a `LeggedOut` event or an operator cancel).
     ///
     /// # Errors
-    /// Returns [`MultiLegError::UnknownMultiLeg`] or [`MultiLegError::Id`].
+    /// Returns [`MultiLegError::UnknownMultiLeg`], [`MultiLegError::Id`], or
+    /// [`MultiLegError::CounterExhausted`].
     pub fn cancel_remaining_legs(
         &mut self,
         id: MultiLegId,
@@ -934,17 +977,21 @@ impl MultiLegTracker {
                 .collect()
         };
 
-        // Build all deterministic cancel ClOrdIds BEFORE mutating any leg state or sequence.
+        // Reserve the entire sequence range and build all deterministic cancel ClOrdIds
+        // BEFORE mutating any leg state or sequence counter (#163).
+        let (start_seq, next_seq) = reserve_seq_range(self.next_cancel_seq, to_cancel.len())
+            .ok_or(MultiLegError::CounterExhausted {
+                counter: "cancel_seq",
+            })?;
         let prefix = self.id_prefix.as_deref().unwrap_or("MLCXL");
-        let mut seq = self.next_cancel_seq;
         let mut req_ids = Vec::with_capacity(to_cancel.len());
-        for _ in 0..to_cancel.len() {
+        for offset in 0..to_cancel.len() {
+            let seq = start_seq + offset as u64;
             let raw = format!("{prefix}-{}-{seq}", id.0);
             req_ids.push(ClOrdId::try_new(raw.as_bytes())?);
-            seq = seq.saturating_add(1);
         }
 
-        self.next_cancel_seq = seq;
+        self.next_cancel_seq = next_seq;
         if let Some(order) = self.orders.get_mut(&id) {
             for &(idx, _, _) in &to_cancel {
                 order.legs[idx].cancel_requested = true;
@@ -978,6 +1025,7 @@ impl MultiLegTracker {
             return Err(MultiLegError::NotTerminal(id));
         }
         self.pending_events.remove(&id);
+        self.aggregates.remove(&id);
         if let Some(removed) = self.orders.remove(&id) {
             for leg in removed.legs {
                 self.order_index.remove(&leg.order_key);
@@ -985,6 +1033,16 @@ impl MultiLegTracker {
         }
         Ok(())
     }
+}
+
+fn reserve_seq_range(counter: Option<u64>, count: usize) -> Option<(u64, Option<u64>)> {
+    if count == 0 {
+        return Some((counter.unwrap_or(u64::MAX), counter));
+    }
+    let start = counter?;
+    let count_u64 = u64::try_from(count).ok()?;
+    let last = start.checked_add(count_u64 - 1)?;
+    Some((start, last.checked_add(1)))
 }
 
 fn validate_multileg_prefix(prefix: &str) -> Result<(), MultiLegError> {
@@ -1000,23 +1058,219 @@ fn validate_multileg_prefix(prefix: &str) -> Result<(), MultiLegError> {
     Ok(())
 }
 
+/// Exact non-negative rational progress `cum_qty_raw / (ratio * 10^scale)` for a multi-leg
+/// order leg. Totally ordered via exact 256-bit cross-multiplication so `BTreeMap` keys
+/// preserve exact ratio equality across mixed scales and ratios.
+#[derive(Debug, Clone, Copy)]
+struct LegProgress {
+    num: u64,
+    den: u128,
+}
+
+impl LegProgress {
+    const ZERO: Self = Self { num: 0, den: 1 };
+
+    #[inline]
+    fn from_leg(leg: &MultiLegLegState) -> Self {
+        if leg.cum_qty_raw <= 0 || leg.ratio == 0 {
+            return Self::ZERO;
+        }
+        let den = u128::from(leg.ratio) * 10_u128.pow(u32::from(leg.target_qty.scale()));
+        Self {
+            num: leg.cum_qty_raw as u64,
+            den,
+        }
+    }
+
+    #[inline]
+    fn completed_units(self) -> i64 {
+        (u128::from(self.num) / self.den) as i64
+    }
+}
+
+#[inline]
+fn mul_u128_wide(a: u128, b: u128) -> (u128, u128) {
+    let a_lo = a & 0xFFFF_FFFF_FFFF_FFFF;
+    let a_hi = a >> 64;
+    let b_lo = b & 0xFFFF_FFFF_FFFF_FFFF;
+    let b_hi = b >> 64;
+
+    let ll = a_lo * b_lo;
+    let lh = a_lo * b_hi;
+    let hl = a_hi * b_lo;
+    let hh = a_hi * b_hi;
+
+    let mid1 = (ll >> 64) + (lh & 0xFFFF_FFFF_FFFF_FFFF) + (hl & 0xFFFF_FFFF_FFFF_FFFF);
+    let hi = hh + (lh >> 64) + (hl >> 64) + (mid1 >> 64);
+    let lo = (ll & 0xFFFF_FFFF_FFFF_FFFF) | (mid1 << 64);
+    (hi, lo)
+}
+
+impl Ord for LegProgress {
+    #[inline]
+    fn cmp(&self, other: &Self) -> Ordering {
+        if self.den == other.den {
+            return self.num.cmp(&other.num);
+        }
+        let lhs = mul_u128_wide(u128::from(self.num), other.den);
+        let rhs = mul_u128_wide(u128::from(other.num), self.den);
+        lhs.cmp(&rhs)
+    }
+}
+
+impl PartialOrd for LegProgress {
+    #[inline]
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl PartialEq for LegProgress {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other) == Ordering::Equal
+    }
+}
+
+impl Eq for LegProgress {}
+
+/// Incremental per-strategy aggregate state for `O(log K)` multi-leg updates (#164).
+#[derive(Debug, Clone)]
+struct MultiLegAggregate {
+    fully_filled_legs: u16,
+    terminal_legs: u16,
+    filled_legs: u16,
+    progress_counts: BTreeMap<LegProgress, u16>,
+    terminal_progress_counts: BTreeMap<LegProgress, u16>,
+}
+
+impl MultiLegAggregate {
+    fn new(leg_count: u16) -> Self {
+        let mut progress_counts = BTreeMap::new();
+        if leg_count > 0 {
+            progress_counts.insert(LegProgress::ZERO, leg_count);
+        }
+        Self {
+            fully_filled_legs: 0,
+            terminal_legs: 0,
+            filled_legs: 0,
+            progress_counts,
+            terminal_progress_counts: BTreeMap::new(),
+        }
+    }
+
+    fn from_legs(legs: &[MultiLegLegState]) -> Self {
+        let mut agg = Self {
+            fully_filled_legs: 0,
+            terminal_legs: 0,
+            filled_legs: 0,
+            progress_counts: BTreeMap::new(),
+            terminal_progress_counts: BTreeMap::new(),
+        };
+        for leg in legs {
+            if leg.is_fully_filled() {
+                agg.fully_filled_legs = agg.fully_filled_legs.saturating_add(1);
+            }
+            if leg.cum_qty_raw > 0 {
+                agg.filled_legs = agg.filled_legs.saturating_add(1);
+            }
+            let p = LegProgress::from_leg(leg);
+            *agg.progress_counts.entry(p).or_insert(0) += 1;
+            if leg.is_terminal {
+                agg.terminal_legs = agg.terminal_legs.saturating_add(1);
+                *agg.terminal_progress_counts.entry(p).or_insert(0) += 1;
+            }
+        }
+        agg
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_leg_delta(
+        &mut self,
+        prev_fully_filled: bool,
+        new_fully_filled: bool,
+        prev_filled: bool,
+        new_filled: bool,
+        prev_terminal: bool,
+        new_terminal: bool,
+        prev_progress: LegProgress,
+        new_progress: LegProgress,
+    ) {
+        if prev_fully_filled != new_fully_filled {
+            if new_fully_filled {
+                self.fully_filled_legs = self.fully_filled_legs.saturating_add(1);
+            } else {
+                self.fully_filled_legs = self.fully_filled_legs.saturating_sub(1);
+            }
+        }
+        if prev_filled != new_filled {
+            if new_filled {
+                self.filled_legs = self.filled_legs.saturating_add(1);
+            } else {
+                self.filled_legs = self.filled_legs.saturating_sub(1);
+            }
+        }
+        if prev_terminal != new_terminal {
+            if new_terminal {
+                self.terminal_legs = self.terminal_legs.saturating_add(1);
+            } else {
+                self.terminal_legs = self.terminal_legs.saturating_sub(1);
+            }
+        }
+        if prev_progress != new_progress {
+            decrement_count(&mut self.progress_counts, prev_progress);
+            *self.progress_counts.entry(new_progress).or_insert(0) += 1;
+        }
+        if prev_terminal && (!new_terminal || prev_progress != new_progress) {
+            decrement_count(&mut self.terminal_progress_counts, prev_progress);
+        }
+        if new_terminal && (!prev_terminal || prev_progress != new_progress) {
+            *self
+                .terminal_progress_counts
+                .entry(new_progress)
+                .or_insert(0) += 1;
+        }
+    }
+
+    #[inline]
+    fn is_ratio_balanced(&self) -> bool {
+        self.progress_counts.len() <= 1
+    }
+
+    #[inline]
+    fn max_progress(&self) -> LegProgress {
+        self.progress_counts
+            .last_key_value()
+            .map_or(LegProgress::ZERO, |(&p, _)| p)
+    }
+
+    #[inline]
+    fn unit_bounds(&self) -> (i64, i64) {
+        let min_u = self
+            .progress_counts
+            .first_key_value()
+            .map_or(0, |(&p, _)| p.completed_units());
+        let max_u = self
+            .progress_counts
+            .last_key_value()
+            .map_or(0, |(&p, _)| p.completed_units());
+        (min_u, max_u)
+    }
+}
+
+#[inline]
+fn decrement_count(map: &mut BTreeMap<LegProgress, u16>, key: LegProgress) {
+    if let Some(count) = map.get_mut(&key) {
+        if *count <= 1 {
+            map.remove(&key);
+        } else {
+            *count -= 1;
+        }
+    }
+}
+
 /// Compares exact executed ratio progress `a.cum_qty / a.ratio` vs `b.cum_qty / b.ratio`
 /// after aligning per-leg quantity scales, avoiding integer floor-division distortion.
 fn compare_leg_progress(a: &MultiLegLegState, b: &MultiLegLegState) -> Ordering {
-    let sa = a.target_qty.scale();
-    let sb = b.target_qty.scale();
-    let (ca, cb) = match sa.cmp(&sb) {
-        Ordering::Equal => (i128::from(a.cum_qty_raw), i128::from(b.cum_qty_raw)),
-        Ordering::Greater => (
-            i128::from(a.cum_qty_raw),
-            i128::from(b.cum_qty_raw).saturating_mul(10_i128.pow(u32::from(sa - sb))),
-        ),
-        Ordering::Less => (
-            i128::from(a.cum_qty_raw).saturating_mul(10_i128.pow(u32::from(sb - sa))),
-            i128::from(b.cum_qty_raw),
-        ),
-    };
-    let lhs = ca.saturating_mul(i128::from(b.ratio));
-    let rhs = cb.saturating_mul(i128::from(a.ratio));
-    lhs.cmp(&rhs)
+    LegProgress::from_leg(a).cmp(&LegProgress::from_leg(b))
 }
