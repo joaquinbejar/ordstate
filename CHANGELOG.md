@@ -4,9 +4,19 @@ All notable changes to `ordstate` are documented in this file.
 
 ## [Unreleased]
 
+### Breaking / Behaviour Notes
+- **`ordstate-core` (#166, #167)**:
+  - `RegistryConfig::for_orders(n)` (plus Go `DefaultConfig(n)` and Python `RegistryConfig(n)` when `max_aliases` is omitted) now sizes `max_aliases` to `max_orders * (3 + max_aliases_per_order)` (`7n` by default, capped at `MAX_CONFIG_ALIASES`), increasing initial alias-table RSS by ~40% so `n/n` live orders sustain continuous replace churn and concurrent cancels.
+  - `ClientInput::OnExecution` treats `reported_leaves == Some(0)` with `effective_cum < order_qty` as a reconciliation contradiction across all `reported_status` values (since `OnExecution` never closes an order), and `needs_reconciliation` remains latched until cleared by an authoritative `OnOrderSnapshot`.
+  - Refusing `reopen: true` on partial FOK/AON busts/corrections and the authoritative-snapshot/execution guard updates change reducer transitions; `REPLAY_SCHEMA_VERSION` will be bumped on the next minor/major release.
+- **`ordstate-contingent` (#163, #168)**:
+  - `MultiLegError` is now `#[non_exhaustive]` (matching `ContingentError`), `LegState` gained `pub term_qty_scale: Option<u8>`, and `OrchestratorConfig::{next_group_id, next_cancel_seq}` / `MultiLegConfig::{next_id, next_cancel_seq}` changed from `u64` to `Option<u64>` so counter exhaustion round-trips distinctly through `config()` / `with_config()`.
+- **`ordstate-py` (#169)**:
+  - `OrderSnapshot` and `VenueOrderSnapshot` now implement value-based `__eq__` (returning `NotImplemented` for foreign types) without `__hash__`, making them unhashable.
+
 ### Performance
-- **`ordstate-contingent` (#164)**: Replaced the quadratic `O(N^2)` per-update full-leg scan in `MultiLegTracker::on_order_update` with incremental `O(log K)` aggregate tracking (`MultiLegAggregate`, `K <= N` distinct progress values), cutting a 4,000-leg update pass from ~61.3 ms to ~0.15 ms (~400x speedup) with `O(K)` memory per strategy.
-- **`ordstate-orderbook` (#170)**: Moved deferred stops out of active trigger indexes with O(1) capacity/book-side invalidation watermarks so subsequent trade prints skip already-deferred stops in O(1) without repeating `StopTriggerDeferred`.
+- **`ordstate-contingent` (#164)**: Replaced the quadratic `O(N^2)` per-update full-leg scan in `MultiLegTracker::on_order_update` with an embedded `Option<Box<MultiLegAggregate>>` activated for strategies with `> 8` legs (`O(log K)` per update, `O(K)` memory; 4,000-leg pass ~61.3 ms → ~0.15 ms, ~403x speedup), while keeping a zero-heap direct linear scan for `<= 8` legs.
+- **`ordstate-orderbook` (#170)**: Moved deferred stops out of active trigger indexes with per-side invalidation generation counters and watermarks so subsequent trade prints skip already-deferred stops in O(1) while the opposing book side and ledger capacity are unchanged (active-market opposing-side updates invalidate the watermark and re-check; explicit `evaluate_stops` always re-evaluates crossed deferred stops).
 - **`ordstate-go` (#169)**: Eliminated per-call `C.CBytes` + `C.free` allocations on `OnReplaced`, `OnExecutionReport`, `OnTradeCancel`, `OnTradeCorrect`, `OnOrderSnapshot`, and `OnCanceledReport` by reusing per-handle scratch slots (`0 allocs/op` on duplicate `OnExecutionReport`).
 
 ### Fixed
