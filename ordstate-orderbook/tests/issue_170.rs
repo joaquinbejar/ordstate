@@ -666,3 +666,210 @@ fn issue_170_item4_cancel_rejected_fok_contingent_child_returns_too_late_to_canc
         Err(BridgeError::CancelRejected(CxlRejReason::TooLateToCancel))
     ));
 }
+
+#[test]
+fn issue_170_pr171_maker_consumption_unblocks_deferred_stop() {
+    let mut cfg = RegistryConfig::for_orders(64, [0x71; 16]);
+    cfg.max_execs_per_order = 2;
+    cfg.max_ledger_entries = 1024;
+    cfg.max_seen_reports = 1024;
+
+    let mut v = OrderBookVenue::try_new("X", 0, 0, cfg).expect("venue");
+
+    // Arm a 3-lot sell stop at 100 via an OTO filled above the stop price.
+    let e = v
+        .submit_limit("E", Side::Buy, 1, 120, TimeInForce::Gtc, Timestamp(1))
+        .expect("entry");
+    let sl = make_child_stop("SL", "X", Side::Sell, 3, 100, TimeInForce::Gtc);
+    let g = v
+        .register_oto(e.order_key, sl, TriggerPolicy::OnFullFill)
+        .expect("oto");
+    v.submit_limit("FE", Side::Sell, 1, 120, TimeInForce::Ioc, Timestamp(2))
+        .expect("fill entry");
+    let sl_key = v.contingent().get_group(g).expect("group").legs[1]
+        .order_key
+        .expect("sl_key");
+    assert_eq!(v.pending_stop_count(), 1);
+
+    // Rest FIFO bids [1, 1, 1, 10] at 90.
+    for (i, qty) in [1u64, 1, 1, 10].into_iter().enumerate() {
+        v.submit_limit(
+            &format!("B{i}"),
+            Side::Buy,
+            qty,
+            90,
+            TimeInForce::Gtc,
+            Timestamp(3 + i as u64),
+        )
+        .expect("bid");
+    }
+
+    // Evaluate at 90: 3-lot sell stop needs 3 fills [1, 1, 1] > max_execs_per_order (2) -> deferred.
+    let (ev, _) = v.evaluate_stops(90, Timestamp(10)).expect("eval");
+    assert!(ev.iter().any(|e| matches!(
+        e,
+        ContingentEvent::StopTriggerDeferred { order_key, .. } if *order_key == sl_key
+    )));
+    assert_eq!(v.pending_stop_count(), 1);
+
+    // First 1-lot sell at 90 consumes first 1-lot bid -> leaves [1, 1, 10]; stop still needs 3 fills.
+    v.submit_limit("S1", Side::Sell, 1, 90, TimeInForce::Ioc, Timestamp(11))
+        .expect("sell 1");
+    assert_eq!(v.pending_stop_count(), 1);
+
+    // Second 1-lot sell at 90 consumes second 1-lot bid -> leaves [1, 10]; stop now fits in 2 fills
+    // (1 + 2) and must trigger on this same-price print!
+    v.submit_limit("S2", Side::Sell, 1, 90, TimeInForce::Ioc, Timestamp(12))
+        .expect("sell 2");
+    assert_eq!(v.pending_stop_count(), 0);
+    let view = v.view(sl_key).expect("sl view");
+    assert_eq!(view.ord_status, OrdStatus::Filled);
+    assert_eq!(view.cum_executed.mantissa(), 3);
+}
+
+#[test]
+fn issue_170_pr171_deeper_level_insertion_unblocks_deferred_stop() {
+    let mut cfg = RegistryConfig::for_orders(64, [0x72; 16]);
+    cfg.max_execs_per_order = 2;
+    cfg.max_ledger_entries = 1024;
+    cfg.max_seen_reports = 1024;
+
+    let mut v = OrderBookVenue::try_new("X", 0, 0, cfg).expect("venue");
+
+    // Arm a 3-lot sell stop at 105 via an OTO filled above the stop price.
+    let e = v
+        .submit_limit("E", Side::Buy, 1, 120, TimeInForce::Gtc, Timestamp(1))
+        .expect("entry");
+    let sl = make_child_stop("SL", "X", Side::Sell, 3, 105, TimeInForce::Gtc);
+    let g = v
+        .register_oto(e.order_key, sl, TriggerPolicy::OnFullFill)
+        .expect("oto");
+    v.submit_limit("FE", Side::Sell, 1, 120, TimeInForce::Ioc, Timestamp(2))
+        .expect("fill entry");
+    let sl_key = v.contingent().get_group(g).expect("group").legs[1]
+        .order_key
+        .expect("sl_key");
+
+    // Rest bids 1@100, 1@90, 1@80.
+    v.submit_limit("B100", Side::Buy, 1, 100, TimeInForce::Gtc, Timestamp(3))
+        .expect("b100");
+    v.submit_limit("B90", Side::Buy, 1, 90, TimeInForce::Gtc, Timestamp(4))
+        .expect("b90");
+    v.submit_limit("B80", Side::Buy, 1, 80, TimeInForce::Gtc, Timestamp(5))
+        .expect("b80");
+
+    // Defer the 3-lot sell stop at 100 (needs 3 fills > max_execs_per_order 2).
+    let (ev, _) = v.evaluate_stops(100, Timestamp(6)).expect("eval");
+    assert!(ev.iter().any(|e| matches!(
+        e,
+        ContingentEvent::StopTriggerDeferred { order_key, .. } if *order_key == sl_key
+    )));
+    assert_eq!(v.pending_stop_count(), 1);
+
+    // Insert a 10-lot bid at 95 (strictly behind best bid 100).
+    v.submit_limit("B95", Side::Buy, 10, 95, TimeInForce::Gtc, Timestamp(7))
+        .expect("b95");
+
+    // Trigger a crossed print at 104 without touching the bid side (buy IOC hits resting ask @ 104).
+    v.submit_limit("A104", Side::Sell, 1, 104, TimeInForce::Gtc, Timestamp(8))
+        .expect("a104");
+    v.submit_limit("P104", Side::Buy, 1, 104, TimeInForce::Ioc, Timestamp(9))
+        .expect("p104");
+
+    // The deeper-level bid insertion at 95 must have invalidated the sell watermark so the crossed
+    // print triggers and fills the 3-lot sell stop in 2 fills (1@100 + 2@95).
+    assert_eq!(v.pending_stop_count(), 0);
+    let view = v.view(sl_key).expect("sl view");
+    assert_eq!(view.ord_status, OrdStatus::Filled);
+    assert_eq!(view.cum_executed.mantissa(), 3);
+}
+
+#[test]
+fn issue_170_pr171_same_pass_invalidation_does_not_skip_deferred_stop() {
+    let mut cfg = RegistryConfig::for_orders(64, [0x73; 16]);
+    cfg.max_execs_per_order = 2;
+    cfg.max_ledger_entries = 1024;
+    cfg.max_seen_reports = 1024;
+
+    let mut v = OrderBookVenue::try_new("X", 0, 0, cfg).expect("venue");
+
+    // Rest bids 1@98, 1@97, 1@96.
+    v.submit_limit("B98", Side::Buy, 1, 98, TimeInForce::Gtc, Timestamp(1))
+        .expect("b98");
+    v.submit_limit("B97", Side::Buy, 1, 97, TimeInForce::Gtc, Timestamp(2))
+        .expect("b97");
+    v.submit_limit("B96", Side::Buy, 1, 96, TimeInForce::Gtc, Timestamp(3))
+        .expect("b96");
+
+    // Arm D: sell Stop 3 @ 110.
+    let ed = v
+        .submit_limit("ED", Side::Buy, 1, 120, TimeInForce::Gtc, Timestamp(4))
+        .expect("ed");
+    let d_stop = make_child_stop("D", "X", Side::Sell, 3, 110, TimeInForce::Gtc);
+    let gd = v
+        .register_oto(ed.order_key, d_stop, TriggerPolicy::OnFullFill)
+        .expect("oto d");
+    v.submit_limit("FED", Side::Sell, 1, 120, TimeInForce::Ioc, Timestamp(5))
+        .expect("fed");
+    let d_key = v.contingent().get_group(gd).expect("gd").legs[1]
+        .order_key
+        .expect("d_key");
+
+    // Defer D by evaluate_stops(108): needs 3 fills > max_execs_per_order (2).
+    let (ev, _) = v.evaluate_stops(108, Timestamp(6)).expect("eval 108");
+    assert!(ev.iter().any(|e| matches!(
+        e,
+        ContingentEvent::StopTriggerDeferred { order_key, .. } if *order_key == d_key
+    )));
+    assert_eq!(v.pending_stop_count(), 1);
+
+    // Arm B: sell Stop 20 @ 102 (entry fill at 120 does not cross D @ 110 or B @ 102).
+    let eb = v
+        .submit_limit("EB", Side::Buy, 1, 120, TimeInForce::Gtc, Timestamp(7))
+        .expect("eb");
+    let b_stop = make_child_stop("B", "X", Side::Sell, 20, 102, TimeInForce::Gtc);
+    let gb = v
+        .register_oto(eb.order_key, b_stop, TriggerPolicy::OnFullFill)
+        .expect("oto b");
+    v.submit_limit("FEB", Side::Sell, 1, 120, TimeInForce::Ioc, Timestamp(8))
+        .expect("feb");
+    let b_key = v.contingent().get_group(gb).expect("gb").legs[1]
+        .order_key
+        .expect("b_key");
+
+    // Arm A: buy StopLimit stop 95 / limit 99, qty 10 (armed after entry fill at 120).
+    let ea = v
+        .submit_limit("EA", Side::Buy, 1, 120, TimeInForce::Gtc, Timestamp(9))
+        .expect("ea");
+    let a_stop = make_child_stop_limit("A", "X", Side::Buy, 10, 95, 99, TimeInForce::Gtc, None);
+    let _ga = v
+        .register_oto(ea.order_key, a_stop, TriggerPolicy::OnFullFill)
+        .expect("oto a");
+    v.submit_limit("FEA", Side::Sell, 1, 120, TimeInForce::Ioc, Timestamp(10))
+        .expect("fea");
+    assert_eq!(v.pending_stop_count(), 3);
+
+    // First print at 100 (ask-side print so bid side is only changed by A resting 10@99):
+    // A activates first (|95-100|=5 > |102-100|=2) and rests 10@99 (invalidating sell watermark);
+    // then B is deferred. The generation check must prevent B's deferral from overwriting the
+    // invalidated sell watermark to Some(100).
+    v.submit_limit("ASK1", Side::Sell, 1, 100, TimeInForce::Gtc, Timestamp(11))
+        .expect("ask1");
+    v.submit_limit("P1", Side::Buy, 1, 100, TimeInForce::Ioc, Timestamp(12))
+        .expect("p1");
+    assert_eq!(v.book().best_bid(), Some(99));
+    assert_eq!(v.view(b_key).expect("b").ord_status, OrdStatus::New);
+
+    // Second print at 100 (again ask-side only): D must now re-evaluate and fill 3@99!
+    v.submit_limit("ASK2", Side::Sell, 1, 100, TimeInForce::Gtc, Timestamp(13))
+        .expect("ask2");
+    v.submit_limit("P2", Side::Buy, 1, 100, TimeInForce::Ioc, Timestamp(14))
+        .expect("p2");
+
+    let d_view = v.view(d_key).expect("d view");
+    assert_eq!(d_view.ord_status, OrdStatus::Filled);
+    assert_eq!(d_view.cum_executed.mantissa(), 3);
+    assert_eq!(d_view.avg_px.expect("d avg_px").mantissa(), 99);
+    // Only B remains deferred.
+    assert_eq!(v.pending_stop_count(), 1);
+}

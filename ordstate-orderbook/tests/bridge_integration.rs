@@ -1293,7 +1293,7 @@ fn issue_54_contingent_cancel_does_not_collide_with_client_cl_ord_id() {
     // Client submits an order whose ClOrdId matches the orchestrator's default cancel format!
     let client_ord = v
         .submit_limit(
-            "cxl-g1-1",
+            "cxl-cxl-g1-1",
             Side::Buy,
             1,
             5_000,

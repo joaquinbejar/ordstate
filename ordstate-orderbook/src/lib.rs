@@ -179,6 +179,8 @@ pub struct OrderBookVenue {
     deferred_sell_stops: BTreeMap<u128, BTreeSet<OrderKey>>,
     deferred_buy_checked_to: Option<u128>,
     deferred_sell_checked_from: Option<u128>,
+    deferred_buy_gen: u64,
+    deferred_sell_gen: u64,
     next_stop_arm_seq: u64,
     expiring_orders: BTreeSet<(Timestamp, OrderKey)>,
     order_expiry: HashMap<OrderKey, Timestamp>,
@@ -277,6 +279,8 @@ impl OrderBookVenue {
             deferred_sell_stops: BTreeMap::new(),
             deferred_buy_checked_to: None,
             deferred_sell_checked_from: None,
+            deferred_buy_gen: 0,
+            deferred_sell_gen: 0,
             next_stop_arm_seq: 0,
             expiring_orders: BTreeSet::new(),
             order_expiry: HashMap::new(),
@@ -1668,6 +1672,9 @@ impl OrderBookVenue {
                 continue;
             }
 
+            let buy_gen_before = self.deferred_buy_gen;
+            let sell_gen_before = self.deferred_sell_gen;
+
             let mut to_trigger: Vec<(u128, u64, OrderKey, bool)> = Vec::new();
             if has_active_buy {
                 for (&stop_px, keys) in self.buy_stop_index.range(..=ref_px) {
@@ -1711,10 +1718,6 @@ impl OrderBookVenue {
                         }
                     }
                 }
-                self.deferred_buy_checked_to = Some(
-                    self.deferred_buy_checked_to
-                        .map_or(ref_px, |prev| prev.max(ref_px)),
-                );
             }
             if check_deferred_sell {
                 let bounds = if force_reeval_deferred {
@@ -1740,10 +1743,6 @@ impl OrderBookVenue {
                         }
                     }
                 }
-                self.deferred_sell_checked_from = Some(
-                    self.deferred_sell_checked_from
-                        .map_or(ref_px, |prev| prev.min(ref_px)),
-                );
             }
 
             // Deterministic priority independent of OrderKey / slab slot reuse (#170):
@@ -1754,6 +1753,9 @@ impl OrderBookVenue {
                     (std::cmp::Reverse(stop_px.abs_diff(ref_px)), arm_seq)
                 });
             }
+
+            let mut deferred_any_buy = false;
+            let mut deferred_any_sell = false;
 
             for (_, _, key, was_deferred) in to_trigger {
                 let Some(&stop) = self.stop_orders.get(&key) else {
@@ -1786,18 +1788,8 @@ impl OrderBookVenue {
                     if !was_deferred {
                         self.mark_stop_deferred(stop.key);
                         match stop.side {
-                            Side::Buy => {
-                                self.deferred_buy_checked_to = Some(
-                                    self.deferred_buy_checked_to
-                                        .map_or(ref_px, |prev| prev.max(ref_px)),
-                                );
-                            }
-                            Side::Sell => {
-                                self.deferred_sell_checked_from = Some(
-                                    self.deferred_sell_checked_from
-                                        .map_or(ref_px, |prev| prev.min(ref_px)),
-                                );
-                            }
+                            Side::Buy => deferred_any_buy = true,
+                            Side::Sell => deferred_any_sell = true,
                         }
                     }
                     if (!was_deferred || force_reeval_deferred)
@@ -1817,6 +1809,26 @@ impl OrderBookVenue {
                 };
                 let new_prices = self.activate_triggered_stop(stop, ts, touched_keys)?;
                 price_queue.extend(new_prices);
+            }
+
+            // Advance deferred-stop watermarks only if no invalidation occurred for that side
+            // since this pass began scanning the deferred set. Otherwise an earlier stop in this
+            // pass may have changed the opposing book (e.g., resting a new bid/ask), and previously
+            // deferred stops that were skipped by the old watermark must be re-evaluated on the
+            // next trigger pass.
+            if (check_deferred_buy || deferred_any_buy) && self.deferred_buy_gen == buy_gen_before {
+                self.deferred_buy_checked_to = Some(
+                    self.deferred_buy_checked_to
+                        .map_or(ref_px, |prev| prev.max(ref_px)),
+                );
+            }
+            if (check_deferred_sell || deferred_any_sell)
+                && self.deferred_sell_gen == sell_gen_before
+            {
+                self.deferred_sell_checked_from = Some(
+                    self.deferred_sell_checked_from
+                        .map_or(ref_px, |prev| prev.min(ref_px)),
+                );
             }
         }
         Ok(())
@@ -3026,6 +3038,9 @@ impl OrderBookVenue {
     }
 
     fn apply_trade_to_resting_maker(&mut self, ob_id: ObId, fill_qty: u64) {
+        if fill_qty == 0 {
+            return;
+        }
         let Some((side, price, seq)) = self.resting_index.get(&ob_id).copied() else {
             return;
         };
@@ -3062,15 +3077,9 @@ impl OrderBookVenue {
                 );
             } else {
                 self.remove_resting_maker(ob_id);
-                let now_empty = match side {
-                    Side::Buy => self.bid_levels.is_empty(),
-                    Side::Sell => self.ask_levels.is_empty(),
-                };
-                if now_empty {
-                    self.on_book_side_changed(side);
-                }
             }
         }
+        self.on_book_side_changed(side);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3085,16 +3094,6 @@ impl OrderBookVenue {
         replenish_amount: u64,
     ) {
         if visible > 0 || hidden > 0 {
-            let improves_or_joins_best = match side {
-                Side::Buy => self
-                    .bid_levels
-                    .last_key_value()
-                    .is_none_or(|(&best, _)| price >= best),
-                Side::Sell => self
-                    .ask_levels
-                    .first_key_value()
-                    .is_none_or(|(&best, _)| price <= best),
-            };
             self.insert_resting_maker(
                 ob_id,
                 side,
@@ -3106,9 +3105,7 @@ impl OrderBookVenue {
                     replenish_amount,
                 },
             );
-            if improves_or_joins_best {
-                self.on_book_side_changed(side);
-            }
+            self.on_book_side_changed(side);
         }
     }
 
@@ -3203,14 +3200,22 @@ impl OrderBookVenue {
         // A change on the bid side can unblock deferred sell stops; a change on the ask side
         // can unblock deferred buy stops.
         match book_side {
-            Side::Buy => self.deferred_sell_checked_from = None,
-            Side::Sell => self.deferred_buy_checked_to = None,
+            Side::Buy => {
+                self.deferred_sell_checked_from = None;
+                self.deferred_sell_gen = self.deferred_sell_gen.wrapping_add(1);
+            }
+            Side::Sell => {
+                self.deferred_buy_checked_to = None;
+                self.deferred_buy_gen = self.deferred_buy_gen.wrapping_add(1);
+            }
         }
     }
 
     fn invalidate_all_deferred_stops(&mut self) {
         self.deferred_buy_checked_to = None;
         self.deferred_sell_checked_from = None;
+        self.deferred_buy_gen = self.deferred_buy_gen.wrapping_add(1);
+        self.deferred_sell_gen = self.deferred_sell_gen.wrapping_add(1);
     }
 
     fn drain_pending_expiry(&mut self) -> (Vec<ContingentEvent>, Vec<MultiLegEvent>) {
@@ -3273,7 +3278,9 @@ impl OrderBookVenue {
     fn remove_book_mapping(&mut self, key: OrderKey) {
         if let Some(ob_id) = self.key_to_book.remove(&key) {
             self.book_to_key.remove(&ob_id);
-            self.remove_resting_maker(ob_id);
+            if let Some(side) = self.remove_resting_maker(ob_id) {
+                self.on_book_side_changed(side);
+            }
         }
         self.key_to_cl.remove(&key);
         let _ = self.remove_stop_order(key);
