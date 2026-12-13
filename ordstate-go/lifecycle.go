@@ -785,6 +785,19 @@ type ClientRestated struct {
 	TS                uint64
 }
 
+// ClientCanceled describes a full OnCanceledReport input for ClientRegistry,
+// including optional observation boundary and broker-reported totals.
+type ClientCanceled struct {
+	OrderKey       uint64
+	ClOrdID        string
+	VenueOrderID   string
+	ReportedCum    *Qty
+	ReportedLeaves *Qty
+	ReportedAvgPx  *Price
+	ObsBoundary    *ObsBoundary
+	TS             uint64
+}
+
 // ClientExecution describes a full OnExecutionReport input for ClientRegistry,
 // including optional freshness proof, observation boundary, and broker-reported totals.
 type ClientExecution struct {
@@ -990,17 +1003,18 @@ func (r *ClientRegistry) OnReplaced(req ClientReplaced) (ApplyOutcome, error) {
 	if r.handle == nil {
 		return ApplyOutcome{}, ErrClosed
 	}
-	cl, freeCl := cBytes(req.ClOrdID)
+	cl, freeCl := r.sc.cBytesSlot(0, req.ClOrdID)
 	defer freeCl()
-	vid, freeVid := cBytes(req.VenueOrderID)
+	vid, freeVid := r.sc.cBytesSlot(1, req.VenueOrderID)
 	defer freeVid()
-	reqID, freeReq := cBytes(req.ReqClOrdID)
+	reqID, freeReq := r.sc.cBytesSlot(2, req.ReqClOrdID)
 	defer freeReq()
-	newVid, freeNewVid := cBytes(req.NewVenueOrderID)
+	newVid, freeNewVid := r.sc.cBytesSlot(3, req.NewVenueOrderID)
 	defer freeNewVid()
 
-	var creq C.ordstate_client_replaced_t
-	creq.struct_size = C.uint32_t(unsafe.Sizeof(creq))
+	r.sc.clientReplaced = C.ordstate_client_replaced_t{}
+	creq := &r.sc.clientReplaced
+	creq.struct_size = C.uint32_t(unsafe.Sizeof(*creq))
 	creq.target = keyTarget(req.OrderKey)
 	creq.cl_ord_id = cl
 	creq.venue_order_id = vid
@@ -1023,11 +1037,49 @@ func (r *ClientRegistry) OnReplaced(req ClientReplaced) (ApplyOutcome, error) {
 	r.sc.diag.struct_size = C.uint32_t(unsafe.Sizeof(r.sc.diag))
 
 	st := C.ordstate_client_on_replaced(
-		r.handle, &creq, &r.sc.outBuf[0], C.uintptr_t(len(r.sc.outBuf)),
+		r.handle, creq, &r.sc.outBuf[0], C.uintptr_t(len(r.sc.outBuf)),
 		C.uintptr_t(unsafe.Sizeof(r.sc.outBuf[0])), &r.sc.arena[0], C.uintptr_t(len(r.sc.arena)),
 		&r.sc.outcome, &r.sc.diag,
 	)
 	if err := checkStatus("ordstate_client_on_replaced", st); err != nil {
+		return ApplyOutcome{}, err
+	}
+	return outcomeFromC(r.sc.outcome, &r.sc.outBuf, &r.sc.arena), nil
+}
+
+// OnCanceledReport applies a full counterparty cancellation report, allowing callers
+// to supply broker-reported cumulative quantity, leaves quantity, average price,
+// and an optional observation boundary.
+func (r *ClientRegistry) OnCanceledReport(req ClientCanceled) (ApplyOutcome, error) {
+	if r.handle == nil {
+		return ApplyOutcome{}, ErrClosed
+	}
+	cl, freeCl := r.sc.cBytesSlot(0, req.ClOrdID)
+	defer freeCl()
+	vid, freeVid := r.sc.cBytesSlot(1, req.VenueOrderID)
+	defer freeVid()
+
+	r.sc.clientCanceled = C.ordstate_client_canceled_t{}
+	creq := &r.sc.clientCanceled
+	creq.struct_size = C.uint32_t(unsafe.Sizeof(*creq))
+	creq.target = keyTarget(req.OrderKey)
+	creq.cl_ord_id = cl
+	creq.venue_order_id = vid
+	creq.obs_boundary = optObsBoundaryToC(req.ObsBoundary)
+	creq.reported_cum = optQtyToC(req.ReportedCum)
+	creq.reported_leaves = optQtyToC(req.ReportedLeaves)
+	creq.reported_avg_px = optPriceToC(req.ReportedAvgPx)
+	creq.ts = C.uint64_t(req.TS)
+
+	r.sc.outcome.struct_size = C.uint32_t(unsafe.Sizeof(r.sc.outcome))
+	r.sc.diag.struct_size = C.uint32_t(unsafe.Sizeof(r.sc.diag))
+
+	st := C.ordstate_client_on_canceled(
+		r.handle, creq, &r.sc.outBuf[0], C.uintptr_t(len(r.sc.outBuf)),
+		C.uintptr_t(unsafe.Sizeof(r.sc.outBuf[0])), &r.sc.arena[0], C.uintptr_t(len(r.sc.arena)),
+		&r.sc.outcome, &r.sc.diag,
+	)
+	if err := checkStatus("ordstate_client_on_canceled", st); err != nil {
 		return ApplyOutcome{}, err
 	}
 	return outcomeFromC(r.sc.outcome, &r.sc.outBuf, &r.sc.arena), nil
@@ -1159,17 +1211,18 @@ func (r *ClientRegistry) OnExecutionReport(req ClientExecution) (ApplyOutcome, e
 	if r.handle == nil {
 		return ApplyOutcome{}, ErrClosed
 	}
-	cl, freeCl := cBytes(req.ClOrdID)
+	cl, freeCl := r.sc.cBytesSlot(0, req.ClOrdID)
 	defer freeCl()
-	vid, freeVid := cBytes(req.VenueOrderID)
+	vid, freeVid := r.sc.cBytesSlot(1, req.VenueOrderID)
 	defer freeVid()
-	eid, freeEid := cBytes(req.ExecID)
+	eid, freeEid := r.sc.cBytesSlot(2, req.ExecID)
 	defer freeEid()
-	alias, freeAlias := cBytes(req.AliasSegment)
+	alias, freeAlias := r.sc.cBytesSlot(3, req.AliasSegment)
 	defer freeAlias()
 
-	var creq C.ordstate_client_exec_t
-	creq.struct_size = C.uint32_t(unsafe.Sizeof(creq))
+	r.sc.clientExec = C.ordstate_client_exec_t{}
+	creq := &r.sc.clientExec
+	creq.struct_size = C.uint32_t(unsafe.Sizeof(*creq))
 	creq.target = keyTarget(req.OrderKey)
 	creq.cl_ord_id = cl
 	creq.venue_order_id = vid
@@ -1192,7 +1245,7 @@ func (r *ClientRegistry) OnExecutionReport(req ClientExecution) (ApplyOutcome, e
 	r.sc.diag.struct_size = C.uint32_t(unsafe.Sizeof(r.sc.diag))
 
 	st := C.ordstate_client_on_execution(
-		r.handle, &creq, &r.sc.outBuf[0], C.uintptr_t(len(r.sc.outBuf)),
+		r.handle, creq, &r.sc.outBuf[0], C.uintptr_t(len(r.sc.outBuf)),
 		C.uintptr_t(unsafe.Sizeof(r.sc.outBuf[0])), &r.sc.arena[0], C.uintptr_t(len(r.sc.arena)),
 		&r.sc.outcome, &r.sc.diag,
 	)
@@ -1207,17 +1260,18 @@ func (r *ClientRegistry) OnTradeCancel(req ClientTradeCancel) (ApplyOutcome, err
 	if r.handle == nil {
 		return ApplyOutcome{}, ErrClosed
 	}
-	cl, freeCl := cBytes(req.ClOrdID)
+	cl, freeCl := r.sc.cBytesSlot(0, req.ClOrdID)
 	defer freeCl()
-	vid, freeVid := cBytes(req.VenueOrderID)
+	vid, freeVid := r.sc.cBytesSlot(1, req.VenueOrderID)
 	defer freeVid()
-	eid, freeEid := cBytes(req.ExecID)
+	eid, freeEid := r.sc.cBytesSlot(2, req.ExecID)
 	defer freeEid()
-	ref, freeRef := cBytes(req.ExecRefID)
+	ref, freeRef := r.sc.cBytesSlot(3, req.ExecRefID)
 	defer freeRef()
 
-	var creq C.ordstate_client_trade_cancel_t
-	creq.struct_size = C.uint32_t(unsafe.Sizeof(creq))
+	r.sc.clientTradeCancel = C.ordstate_client_trade_cancel_t{}
+	creq := &r.sc.clientTradeCancel
+	creq.struct_size = C.uint32_t(unsafe.Sizeof(*creq))
 	creq.target = keyTarget(req.OrderKey)
 	creq.cl_ord_id = cl
 	creq.venue_order_id = vid
@@ -1240,7 +1294,7 @@ func (r *ClientRegistry) OnTradeCancel(req ClientTradeCancel) (ApplyOutcome, err
 	r.sc.diag.struct_size = C.uint32_t(unsafe.Sizeof(r.sc.diag))
 
 	st := C.ordstate_client_on_trade_cancel(
-		r.handle, &creq, &r.sc.outBuf[0], C.uintptr_t(len(r.sc.outBuf)),
+		r.handle, creq, &r.sc.outBuf[0], C.uintptr_t(len(r.sc.outBuf)),
 		C.uintptr_t(unsafe.Sizeof(r.sc.outBuf[0])), &r.sc.arena[0], C.uintptr_t(len(r.sc.arena)),
 		&r.sc.outcome, &r.sc.diag,
 	)
@@ -1255,17 +1309,18 @@ func (r *ClientRegistry) OnTradeCorrect(req ClientTradeCorrect) (ApplyOutcome, e
 	if r.handle == nil {
 		return ApplyOutcome{}, ErrClosed
 	}
-	cl, freeCl := cBytes(req.ClOrdID)
+	cl, freeCl := r.sc.cBytesSlot(0, req.ClOrdID)
 	defer freeCl()
-	vid, freeVid := cBytes(req.VenueOrderID)
+	vid, freeVid := r.sc.cBytesSlot(1, req.VenueOrderID)
 	defer freeVid()
-	eid, freeEid := cBytes(req.ExecID)
+	eid, freeEid := r.sc.cBytesSlot(2, req.ExecID)
 	defer freeEid()
-	ref, freeRef := cBytes(req.ExecRefID)
+	ref, freeRef := r.sc.cBytesSlot(3, req.ExecRefID)
 	defer freeRef()
 
-	var creq C.ordstate_client_trade_correct_t
-	creq.struct_size = C.uint32_t(unsafe.Sizeof(creq))
+	r.sc.clientTradeCorrect = C.ordstate_client_trade_correct_t{}
+	creq := &r.sc.clientTradeCorrect
+	creq.struct_size = C.uint32_t(unsafe.Sizeof(*creq))
 	creq.target = keyTarget(req.OrderKey)
 	creq.cl_ord_id = cl
 	creq.venue_order_id = vid
@@ -1292,7 +1347,7 @@ func (r *ClientRegistry) OnTradeCorrect(req ClientTradeCorrect) (ApplyOutcome, e
 	r.sc.diag.struct_size = C.uint32_t(unsafe.Sizeof(r.sc.diag))
 
 	st := C.ordstate_client_on_trade_correct(
-		r.handle, &creq, &r.sc.outBuf[0], C.uintptr_t(len(r.sc.outBuf)),
+		r.handle, creq, &r.sc.outBuf[0], C.uintptr_t(len(r.sc.outBuf)),
 		C.uintptr_t(unsafe.Sizeof(r.sc.outBuf[0])), &r.sc.arena[0], C.uintptr_t(len(r.sc.arena)),
 		&r.sc.outcome, &r.sc.diag,
 	)
@@ -1422,17 +1477,18 @@ func (r *ClientRegistry) OnOrderSnapshot(req ClientOrderSnapshot) (ApplyOutcome,
 	if r.handle == nil {
 		return ApplyOutcome{}, ErrClosed
 	}
-	cl, freeCl := cBytes(req.ClOrdID)
+	cl, freeCl := r.sc.cBytesSlot(0, req.ClOrdID)
 	defer freeCl()
-	vid, freeVid := cBytes(req.VenueOrderID)
+	vid, freeVid := r.sc.cBytesSlot(1, req.VenueOrderID)
 	defer freeVid()
-	cxlID, freeCxl := cBytes(req.ResolvedCancelReqID)
+	cxlID, freeCxl := r.sc.cBytesSlot(2, req.ResolvedCancelReqID)
 	defer freeCxl()
-	rplID, freeRpl := cBytes(req.ResolvedReplaceReqID)
+	rplID, freeRpl := r.sc.cBytesSlot(3, req.ResolvedReplaceReqID)
 	defer freeRpl()
 
-	var creq C.ordstate_client_snapshot_t
-	creq.struct_size = C.uint32_t(unsafe.Sizeof(creq))
+	r.sc.clientSnapshot = C.ordstate_client_snapshot_t{}
+	creq := &r.sc.clientSnapshot
+	creq.struct_size = C.uint32_t(unsafe.Sizeof(*creq))
 	creq.target = keyTarget(req.OrderKey)
 	creq.cl_ord_id = cl
 	creq.venue_order_id = vid
@@ -1447,7 +1503,7 @@ func (r *ClientRegistry) OnOrderSnapshot(req ClientOrderSnapshot) (ApplyOutcome,
 	r.sc.diag.struct_size = C.uint32_t(unsafe.Sizeof(r.sc.diag))
 
 	st := C.ordstate_client_on_order_snapshot(
-		r.handle, &creq, &r.sc.outBuf[0], C.uintptr_t(len(r.sc.outBuf)),
+		r.handle, creq, &r.sc.outBuf[0], C.uintptr_t(len(r.sc.outBuf)),
 		C.uintptr_t(unsafe.Sizeof(r.sc.outBuf[0])), &r.sc.arena[0], C.uintptr_t(len(r.sc.arena)),
 		&r.sc.outcome, &r.sc.diag,
 	)

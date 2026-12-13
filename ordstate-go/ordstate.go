@@ -946,25 +946,30 @@ type VenueNewOrder struct {
 
 // scratch holds reusable CGo call buffers so hot-path transitions avoid per-call
 // heap allocations for output arrays, byte arenas, request structs, and <= 64-byte external IDs.
-// idMem is a single 192-byte C-heap allocation (3 x 64-byte slots) freed in Close(),
+// idMem is a single 256-byte C-heap allocation (4 x 64-byte slots) freed in Close(),
 // keeping embedded ordstate_bytes_t pointers C-allocated per cgo pointer-passing rules.
 type scratch struct {
-	outBuf      [C.ORDSTATE_MAX_OUTPUTS_PER_CALL]C.ordstate_output_t
-	arena       [C.ORDSTATE_MAX_ARENA_BYTES_PER_CALL]C.uint8_t
-	idMem       unsafe.Pointer
-	outcome     C.ordstate_outcome_t
-	diag        C.ordstate_diag_t
-	purgeReq    C.ordstate_purge_t
-	venueNew    C.ordstate_venue_client_new_t
-	venueAccept C.ordstate_venue_accept_new_t
-	venueFill   C.ordstate_venue_fill_t
-	clientNew   C.ordstate_client_send_new_t
-	clientAck   C.ordstate_client_ack_new_t
-	clientExec  C.ordstate_client_exec_t
+	outBuf             [C.ORDSTATE_MAX_OUTPUTS_PER_CALL]C.ordstate_output_t
+	arena              [C.ORDSTATE_MAX_ARENA_BYTES_PER_CALL]C.uint8_t
+	idMem              unsafe.Pointer
+	outcome            C.ordstate_outcome_t
+	diag               C.ordstate_diag_t
+	purgeReq           C.ordstate_purge_t
+	venueNew           C.ordstate_venue_client_new_t
+	venueAccept        C.ordstate_venue_accept_new_t
+	venueFill          C.ordstate_venue_fill_t
+	clientNew          C.ordstate_client_send_new_t
+	clientAck          C.ordstate_client_ack_new_t
+	clientExec         C.ordstate_client_exec_t
+	clientCanceled     C.ordstate_client_canceled_t
+	clientReplaced     C.ordstate_client_replaced_t
+	clientTradeCancel  C.ordstate_client_trade_cancel_t
+	clientTradeCorrect C.ordstate_client_trade_correct_t
+	clientSnapshot     C.ordstate_client_snapshot_t
 }
 
 func (sc *scratch) init() {
-	sc.idMem = C.malloc(3 * 64)
+	sc.idMem = C.malloc(4 * 64)
 }
 
 func (sc *scratch) free() {
@@ -1697,34 +1702,13 @@ func (r *ClientRegistry) OnCanceled(orderKey uint64, clOrdID, venueOrderID strin
 
 // OnCanceledWithObs applies a counterparty cancellation report with an optional observation boundary.
 func (r *ClientRegistry) OnCanceledWithObs(orderKey uint64, clOrdID, venueOrderID string, obs *ObsBoundary, ts uint64) (ApplyOutcome, error) {
-	if r.handle == nil {
-		return ApplyOutcome{}, ErrClosed
-	}
-	cl, freeCl := r.sc.cBytesSlot(0, clOrdID)
-	defer freeCl()
-	vid, freeVid := r.sc.cBytesSlot(1, venueOrderID)
-	defer freeVid()
-
-	var creq C.ordstate_client_canceled_t
-	creq.struct_size = C.uint32_t(unsafe.Sizeof(creq))
-	creq.target = keyTarget(orderKey)
-	creq.cl_ord_id = cl
-	creq.venue_order_id = vid
-	creq.obs_boundary = optObsBoundaryToC(obs)
-	creq.ts = C.uint64_t(ts)
-
-	r.sc.outcome.struct_size = C.uint32_t(unsafe.Sizeof(r.sc.outcome))
-	r.sc.diag.struct_size = C.uint32_t(unsafe.Sizeof(r.sc.diag))
-
-	st := C.ordstate_client_on_canceled(
-		r.handle, &creq, &r.sc.outBuf[0], C.uintptr_t(len(r.sc.outBuf)),
-		C.uintptr_t(unsafe.Sizeof(r.sc.outBuf[0])), &r.sc.arena[0], C.uintptr_t(len(r.sc.arena)),
-		&r.sc.outcome, &r.sc.diag,
-	)
-	if err := checkStatus("ordstate_client_on_canceled", st); err != nil {
-		return ApplyOutcome{}, err
-	}
-	return outcomeFromC(r.sc.outcome, &r.sc.outBuf, &r.sc.arena), nil
+	return r.OnCanceledReport(ClientCanceled{
+		OrderKey:     orderKey,
+		ClOrdID:      clOrdID,
+		VenueOrderID: venueOrderID,
+		ObsBoundary:  obs,
+		TS:           ts,
+	})
 }
 
 // PurgeOrder purges a terminal order and releases its slot and history.
