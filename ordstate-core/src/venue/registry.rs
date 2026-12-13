@@ -1964,6 +1964,17 @@ impl VenueRegistry {
         let new_cum = next.cum_executed.checked_sub(entry.qty)?;
         let new_notional = next.notional.checked_sub(old_notional)?;
 
+        // A FOK or AON order cannot be reopened into an open partially-filled state (it would
+        // violate all-or-nothing semantics and could never be canceled or expired).
+        if was_filled && new_cum < next.order_qty && reopen && new_cum.get() > 0 {
+            if next.tif == TimeInForce::Fok {
+                return Err(TransitionError::FokPartialClosure.into());
+            }
+            if next.exec_inst.is_all_or_none() {
+                return Err(TransitionError::AllOrNonePartialClosure.into());
+            }
+        }
+
         next.cum_executed = new_cum;
         next.cum_accounted = new_cum;
         next.notional = new_notional;
@@ -2136,6 +2147,15 @@ impl VenueRegistry {
             }
         } else if was_filled && new_cum < next.order_qty {
             if reopen {
+                // A FOK or AON order cannot be reopened into an open partially-filled state.
+                if new_cum.get() > 0 {
+                    if next.tif == TimeInForce::Fok {
+                        return Err(TransitionError::FokPartialClosure.into());
+                    }
+                    if next.exec_inst.is_all_or_none() {
+                        return Err(TransitionError::AllOrNonePartialClosure.into());
+                    }
+                }
                 if let Some(exp) = next.expire_at {
                     next.deadline_rev = next.deadline_rev.checked_next()?;
                     if ts < exp {
@@ -2420,6 +2440,7 @@ impl VenueRegistry {
             });
         }
 
+        let was_armed = next.ack == AckState::Acknowledged && next.expire_at.is_some();
         let prev_pc = next.pending_cancel.take();
         let prev_pr = next.pending_replace.take();
         next.closure = ClosureState::Expired;
@@ -2448,6 +2469,12 @@ impl VenueRegistry {
                 venue_order_id: next.active_venue_order_id,
                 response_to: CxlRejResponseTo::CancelReplace,
                 cxl_rej_reason: CxlRejReason::TooLateToCancel,
+            })?;
+        }
+        if expected_deadline_rev.is_none() && was_armed {
+            staged.push(VenueOutput::CancelTimer {
+                order_key: key,
+                deadline_rev: next.deadline_rev,
             })?;
         }
         staged.push(build_exec_report(
@@ -2597,7 +2624,7 @@ impl VenueRegistry {
             cum_adjustments: 0,
             cum_accounted: raw_cum,
             notional: snap.notional,
-            cum_reported: raw_cum,
+            cum_reported: RawQty::ZERO,
             reported_leaves: None,
             reported_avg_px: None,
             pending_cancel: snap.pending_cancel,
@@ -2620,6 +2647,9 @@ impl VenueRegistry {
             user_data: snap.user_data,
         };
         check_venue_order_invariants(&order)?;
+        if let Some(ref pr) = order.pending_replace {
+            validate_pending_replace_against_live(&order, pr)?;
+        }
         let _ = order.avg_px()?;
 
         // Check duplicate aliases (including intra-snapshot duplicates).

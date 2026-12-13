@@ -444,6 +444,13 @@ pub enum ClientInput {
     /// `OrderSnapshot.cum_qty` values by adding `B` before feeding them to the adopting
     /// registry, or adopt the post-replace segment with the venue's post-replace
     /// `order_qty` and `cum_qty` (excluding `B`).
+    /// # Pending Requests and Reconciliation State
+    /// Under C ABI `1.0` and Replay Schema `v4`, [`OrderSnapshot`] does not carry in-flight
+    /// `pending_cancel` / `pending_replace` slots or the `needs_reconciliation` flag.
+    /// `AdoptOrder` initializes `pending_cancel = None`, `pending_replace = None`, and
+    /// `needs_reconciliation = false` (unless the snapshot itself has a zero-leaves
+    /// contradiction). When handing over an order via [`crate::client::ClientRegistry::export_order`],
+    /// resolve any pending requests and open reconciliations first (or re-query after adoption).
     AdoptOrder {
         /// Optional `ClOrdId` (at least one of `cl_ord_id` or `venue_order_id` must be `Some`).
         cl_ord_id: Option<ClOrdId>,

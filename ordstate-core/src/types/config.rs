@@ -41,14 +41,31 @@ pub struct RegistryConfig {
 
 impl RegistryConfig {
     /// Returns a sensible default configuration sized for `max_orders` orders.
+    ///
+    /// Sizes `max_aliases` to `max_orders * (3 + max_aliases_per_order)` (capped at
+    /// [`MAX_CONFIG_ALIASES`]) so all `max_orders` live orders can sustain continuous
+    /// replace churn and concurrent pending cancel/replace requests without exhausting
+    /// the alias index.
     #[must_use]
     pub const fn for_orders(max_orders: u32, hash_seed: [u8; 16]) -> Self {
-        let aliases = max_orders.saturating_mul(4);
-        let ledger = max_orders.saturating_mul(4);
+        let max_aliases_per_order: u32 = 4;
+        // 1 active + 1 pending cancel + 1 pending replace + retired horizon per order.
+        let desired_aliases = max_orders.saturating_mul(3 + max_aliases_per_order);
+        let aliases = if desired_aliases > MAX_CONFIG_ALIASES {
+            MAX_CONFIG_ALIASES
+        } else {
+            desired_aliases
+        };
+        let desired_ledger = max_orders.saturating_mul(4);
+        let ledger = if desired_ledger > MAX_CONFIG_LEDGER_ENTRIES {
+            MAX_CONFIG_LEDGER_ENTRIES
+        } else {
+            desired_ledger
+        };
         Self {
             max_orders,
             max_aliases: aliases,
-            max_aliases_per_order: 4,
+            max_aliases_per_order,
             max_ledger_entries: ledger,
             max_execs_per_order: 16,
             max_seen_reports: ledger,

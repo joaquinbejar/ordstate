@@ -1,4 +1,4 @@
-# Benchmark Results (`ordstate` v1.1.0)
+# Benchmark Results (`ordstate` v1.3.0)
 
 Single-threaded latency percentiles (`p50`, `p95`, `p99`, `p99.9`) and sustained throughput (`ops/sec`) for `ordstate` across **Rust core (`ordstate-core`)**, **C11 FFI (`ordstate-ffi`)**, **Go (`ordstate-go`)**, and **Python (`ordstate-py`)**.
 

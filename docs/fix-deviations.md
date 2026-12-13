@@ -111,3 +111,14 @@ The first matching guard determines the projected status:
      *not reported* and preserves the stored order values rather than erasing them.
    - `exec_inst` is immutable for the lifetime of an order; adapters using `AdoptOrder`
      should populate any known `exec_inst` flags at adoption time.
+7. **Venue down-replace below `cum_executed` and subsequent reopening bust:**
+   - When `VenueRegistry` accepts a replace whose `new_qty <= cum_executed`
+     (`EngineAcceptReplace`), `order_qty` is clamped to `cum_executed` and the order
+     immediately transitions to `Filled` (`leaves_qty = 0`), matching standard FIX 4.4
+     Appendix D practice (scenarios D24/D25).
+   - The pre-clamp requested quantity is not retained separately in `OrderState`.
+     Consequently, a subsequent `EngineBust` or `EngineCorrect` with
+     `reopen: true` reopens the order up to the clamped `order_qty` (`cum_executed` at
+     replace time), not the discarded lower requested quantity. Matching engines that do
+     not wish to re-expose quantity after a down-replace should pass `reopen: false` on
+     post-fill busts or corrections.
