@@ -1204,6 +1204,7 @@ impl ClientRegistry {
             active_cl_ord_id: cl_ord_id,
             active_venue_order_id: None,
             cum_baseline: RawQty::ZERO,
+            cum_baseline_reset_boundary: None,
             user_data,
         };
 
@@ -2257,6 +2258,9 @@ impl ClientRegistry {
                 order_key: key,
                 exec_id,
             })?;
+            if self.ledger.will_latch_history_incomplete_on_exec(key) {
+                next.history_incomplete = true;
+            }
             let (new_eff_cum, _) = next.client_effective_quantities();
             if scaled_cmp_i64(
                 prev_eff_cum.get(),
@@ -2323,17 +2327,24 @@ impl ClientRegistry {
                             next.history_incomplete = true;
                         }
                         // Attribute a fill arriving after `OnReplaced { resets_cum_baseline: true }`
-                        // to the pre-reset cumulative baseline only when its observation boundary
-                        // proves it occurred strictly before the reset's terms watermark, it still
-                        // fits within the pre-reset baseline deficit, and it does not report a
-                        // post-reset cumulative total above the baseline (#155, #158, #161).
-                        // Without comparable boundaries, we conservatively leave the fill outside
-                        // the baseline so a subsequent bust cannot understate a pre-reset Gap.
-                        let provably_pre_reset = matches!(
-                            (next.last_terms_boundary, obs_boundary),
-                            (Some(tb), Some(ob)) if ob.cmp_in_epoch(tb) == Some(Ordering::Less)
+                        // to the pre-reset cumulative baseline when it is NOT provably post-reset
+                        // relative to the dedicated `cum_baseline_reset_boundary` (independent of
+                        // later non-reset restatements/replaces), still fits within the pre-reset
+                        // baseline deficit, and does not report a post-reset cumulative total above
+                        // the baseline (#155, #158, #161).
+                        // Without comparable observation boundaries, boundaryless late pre-reset
+                        // fills and post-reset fills without `reported_cum` are indistinguishable;
+                        // we keep the `#155` default so boundaryless late pre-reset busts do not
+                        // leave a permanent un-clearable `Gap`.
+                        let provably_post_reset = matches!(
+                            (next.cum_baseline_reset_boundary, obs_boundary),
+                            (Some(rb), Some(ob))
+                                if matches!(
+                                    ob.cmp_in_epoch(rb),
+                                    Some(Ordering::Greater | Ordering::Equal)
+                                )
                         );
-                        if provably_pre_reset
+                        if !provably_post_reset
                             && next.cum_baseline.get() > 0
                             && next.cum_accounted <= next.cum_baseline
                             && rescaled_rc.is_none_or(|rc| rc <= next.cum_baseline)
@@ -2826,6 +2837,7 @@ impl ClientRegistry {
                     }
                     if resets_cum_baseline {
                         next.cum_baseline = next.cum_reported.max(next.cum_accounted);
+                        next.cum_baseline_reset_boundary = obs_boundary;
                         baseline_reset = true;
                     }
                     if res_expire != next.expire_at {
@@ -5084,6 +5096,7 @@ impl ClientRegistry {
             active_cl_ord_id: active_cl,
             active_venue_order_id: venue_order_id,
             cum_baseline: RawQty::ZERO,
+            cum_baseline_reset_boundary: None,
             user_data,
         };
 

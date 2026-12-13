@@ -741,13 +741,24 @@ impl ContingentOrchestrator {
 
     /// Purges a terminal group and releases all its order-key bindings.
     ///
+    /// For [`GroupStatus::DualFillAnomaly`], purge is rejected with
+    /// [`ContingentError::GroupNotTerminal`] while any bound leg is still open (non-terminal),
+    /// ensuring cancel-rejection follow-up and late-fill reporting remain active until every
+    /// bound leg closes (#160).
+    ///
     /// # Errors
     /// Returns [`ContingentError::UnknownGroup`] or [`ContingentError::GroupNotTerminal`].
     pub fn purge_terminal_group(&mut self, group_id: GroupId) -> Result<(), ContingentError> {
         let Some(group) = self.groups.get(&group_id) else {
             return Err(ContingentError::UnknownGroup(group_id));
         };
-        if !group.status.is_terminal() {
+        if !group.status.is_terminal()
+            || (group.status == GroupStatus::DualFillAnomaly
+                && group
+                    .legs
+                    .iter()
+                    .any(|leg| leg.order_key.is_some() && !leg.is_terminal()))
+        {
             return Err(ContingentError::GroupNotTerminal(group_id));
         }
         if let Some(removed) = self.groups.remove(&group_id) {
@@ -1507,16 +1518,18 @@ impl ContingentOrchestrator {
                 && sl.has_fill
                 && (oco_policy == OcoCancelPolicy::OnFirstFill
                     || bracket_exits_exceed_entry(&entry, &tp, &sl));
-            // Suppress the interim `UnprotectedPosition` alert while a sibling cancel is actively
-            // in flight on a `CancelingSibling` or `Degraded` bracket (including when an
-            // `OnFirstFill` entry is still working), as long as the entry has not been busted to
-            // zero and no exit cancel has failed (#147, #154, #160).
+            // Suppress the interim `UnprotectedPosition` alert while the bracket is in
+            // `CancelingSibling` or `Degraded` (including when an `OnFirstFill` entry is still
+            // working), as long as the entry has not been busted to zero and no leg cancel has
+            // failed, so teardown resolves cleanly into `DualFillAnomaly` or `GroupCompleted`
+            // without a premature alert (#147, #154, #160).
             let pending_terminal_dual_fill = will_be_dual_fill
                 && entry.cum_executed.mantissa() > 0
                 && matches!(
                     group.status,
                     GroupStatus::CancelingSibling | GroupStatus::Degraded
                 )
+                && !entry.cancel_failed
                 && !tp.cancel_failed
                 && !sl.cancel_failed;
             let covers_entry = bracket_exits_cover_entry(trigger_policy, &entry, &tp, &sl);
@@ -1657,6 +1670,19 @@ impl ContingentOrchestrator {
                         ts,
                     });
                 }
+            }
+            // If both exits are already terminal (skipped by the resize loop above) while a
+            // working `OnFirstFill` entry's cancel has reached `CancelFailed` and aggregate exits
+            // exceed the entry, report over-execution immediately instead of waiting indefinitely
+            // for finalization (#160).
+            if !group_still_over_executed
+                && entry.cancel_failed
+                && !entry.is_terminal()
+                && tp.is_terminal()
+                && sl.is_terminal()
+                && bracket_exits_exceed_entry(&entry, &tp, &sl)
+            {
+                group_still_over_executed = true;
             }
             if group_still_over_executed {
                 if let Some(entry_key) = entry.order_key

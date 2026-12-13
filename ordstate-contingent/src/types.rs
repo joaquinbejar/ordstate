@@ -361,6 +361,9 @@ pub enum ContingentEvent {
     },
     /// Both legs of an OCO pair (standalone or Bracket exits) recorded fills before
     /// sibling cancellation could take effect. The host/risk engine must intervene.
+    ///
+    /// May be emitted again if a still-working OCO leg records additional executions while
+    /// post-anomaly cancellation cleanup is in flight (#160).
     DualFillAnomaly {
         /// Affected group.
         group_id: GroupId,

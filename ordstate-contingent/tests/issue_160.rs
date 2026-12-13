@@ -12,8 +12,8 @@
 //!    reached `CancelFailed`.
 
 use ordstate_contingent::{
-    ChildOrderSpec, ContingentAction, ContingentEvent, ContingentOrchestrator, GroupStatus,
-    LegRole, OcoCancelPolicy, OrchestratorConfig, StepOutput, TriggerPolicy,
+    ChildOrderSpec, ContingentAction, ContingentError, ContingentEvent, ContingentOrchestrator,
+    GroupStatus, LegRole, OcoCancelPolicy, OrchestratorConfig, StepOutput, TriggerPolicy,
 };
 use ordstate_core::client::inputs::ClientInput;
 use ordstate_core::client::registry::ClientRegistry;
@@ -322,6 +322,12 @@ fn issue_160_1_dual_fill_cancels_follow_up_and_report_later_fills_bracket_exit()
     );
     let sl_cxl_1 = find_cancel_id(&df.actions, LegRole::StopLoss).expect("SL cancel 1");
 
+    // Purge must be rejected while SL is still working and requires cancel cleanup (#160).
+    assert_eq!(
+        orch.purge_terminal_group(g),
+        Err(ContingentError::GroupNotTerminal(g))
+    );
+
     // First SL cancel rejected via on_order_update (PendingCancel -> CancelReject) ->
     // CancelRejected + retry CancelOrder(SL).
     let mut buf = [None; MAX_OUTPUTS_PER_CALL];
@@ -403,6 +409,10 @@ fn issue_160_1_dual_fill_cancels_follow_up_and_report_later_fills_bracket_exit()
         "expected DualFillAnomaly on post-terminal SL fill: {:?}",
         late.events
     );
+
+    // Once SL is terminal (Filled 27/27), all bound legs are closed and purge succeeds.
+    assert_eq!(orch.purge_terminal_group(g), Ok(()));
+    assert_eq!(orch.active_group_count(), 0);
 }
 
 #[test]
@@ -951,5 +961,84 @@ fn issue_160_4_dual_fill_reemits_cancel_for_leg_after_prior_cancel_failed() {
         find_cancel_id(&df.actions, LegRole::StopLoss).is_some(),
         "expected fresh CancelOrder(StopLoss) on DualFillAnomaly after prior CancelFailed: {:?}",
         df.actions
+    );
+}
+
+#[test]
+fn issue_160_3_working_entry_cancel_failed_with_terminal_over_executed_exits_reports_unprotected() {
+    let mut reg = new_reg();
+    let mut orch = ContingentOrchestrator::with_config(OrchestratorConfig {
+        id_prefix: String::from("c160-3d"),
+        next_group_id: 1,
+        next_cancel_seq: 1,
+        max_cancel_retries: 0,
+    })
+    .expect("orch");
+
+    let e = send_and_ack(
+        &mut reg,
+        &limit_spec("E3D", Side::Buy, 20, 10_000),
+        "VE3D",
+        1,
+        2,
+    );
+    let g = orch
+        .register_bracket(
+            e,
+            limit_spec("TP3D", Side::Sell, 20, 10_500),
+            limit_spec("SL3D", Side::Sell, 20, 9_500),
+            TriggerPolicy::OnFirstFill,
+            OcoCancelPolicy::OnFullFill,
+        )
+        .expect("register");
+
+    fill(&mut reg, e, "FE3D", 15, 10_000, 3);
+    let trig = step(&mut orch, &reg, e, 3);
+    let tp_spec = match &trig.actions[0] {
+        ContingentAction::SubmitOrder { spec, .. } => **spec,
+        other => panic!("expected TP submit, got {other:?}"),
+    };
+    let sl_spec = match &trig.actions[1] {
+        ContingentAction::SubmitOrder { spec, .. } => **spec,
+        other => panic!("expected SL submit, got {other:?}"),
+    };
+    let tp = send_and_ack(&mut reg, &tp_spec, "VTP3D", 4, 5);
+    let sl = send_and_ack(&mut reg, &sl_spec, "VSL3D", 6, 7);
+    orch.bind_triggered_leg(g, LegRole::TakeProfit, tp)
+        .expect("bind tp");
+    orch.bind_triggered_leg(g, LegRole::StopLoss, sl)
+        .expect("bind sl");
+
+    // TP fills 5 and is canceled by venue; SL fills 15/15 -> both exits terminal (20 > entry 15),
+    // orchestrator emits CancelOrder(Entry).
+    fill(&mut reg, tp, "FTP3D", 5, 10_500, 8);
+    venue_cancel(&mut reg, tp, 9);
+    let _ = step(&mut orch, &reg, tp, 9);
+    fill(&mut reg, sl, "FSL3D", 15, 9_500, 10);
+    let sl_step = step(&mut orch, &reg, sl, 10);
+    assert!(find_cancel_id(&sl_step.actions, LegRole::Entry).is_some());
+
+    // Entry cancel fails -> must report CancelFailed(Entry) AND UnprotectedPosition(15)!
+    let rej = orch
+        .on_cancel_rejected(e, Timestamp(11))
+        .expect("entry reject");
+    assert!(rej.events.iter().any(|ev| matches!(
+        ev,
+        ContingentEvent::CancelFailed {
+            role: LegRole::Entry,
+            ..
+        }
+    )));
+    assert!(
+        rej.events.iter().any(|ev| matches!(
+            ev,
+            ContingentEvent::UnprotectedPosition {
+                group_id,
+                entry_key,
+                executed_qty,
+            } if *group_id == g && *entry_key == e && *executed_qty == Qty::try_new(15, 0).unwrap()
+        )),
+        "expected UnprotectedPosition(15) when entry cancel fails with terminal over-executed exits: {:?}",
+        rej.events
     );
 }

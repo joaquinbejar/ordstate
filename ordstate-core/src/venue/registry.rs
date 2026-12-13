@@ -839,6 +839,7 @@ impl VenueRegistry {
             active_cl_ord_id: cl_ord_id,
             active_venue_order_id: None,
             cum_baseline: RawQty::ZERO,
+            cum_baseline_reset_boundary: None,
             user_data,
         };
 
@@ -2615,6 +2616,7 @@ impl VenueRegistry {
             active_cl_ord_id: snap.active_cl_ord_id,
             active_venue_order_id: snap.active_venue_order_id,
             cum_baseline: RawQty::ZERO,
+            cum_baseline_reset_boundary: None,
             user_data: snap.user_data,
         };
         check_venue_order_invariants(&order)?;

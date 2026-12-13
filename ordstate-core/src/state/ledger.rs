@@ -734,6 +734,31 @@ impl LedgerPool {
         self.alloc_seen_report_hashed(entry, allow_eviction, hash)
     }
 
+    /// Returns `true` if allocating a seen-report + execution entry for `order_key` with
+    /// `allow_eviction = true` will evict one of `order_key`'s own entries or fail capacity
+    /// checks and therefore latch `history_incomplete = true` on `order_key` (#161).
+    #[must_use]
+    pub fn will_latch_history_incomplete_on_exec(&self, order_key: OrderKey) -> bool {
+        if self.seen_free.is_empty() {
+            if self.evict_head == NONE_IDX {
+                return true;
+            }
+            if self
+                .seen_slots
+                .get(self.evict_head as usize)
+                .and_then(|s| s.entry.as_ref())
+                .is_some_and(|e| e.order_key == order_key)
+            {
+                return true;
+            }
+        }
+        let order_count = self
+            .per_order
+            .get(order_key.slot_index() as usize)
+            .map_or(0, |h| h.exec_count);
+        order_count >= self.max_execs_per_order || self.exec_free.is_empty()
+    }
+
     /// Allocates and indexes a [`SeenReportEntry`] using a precomputed `hash` from
     /// [`Self::hash_seen_key`], avoiding redundant SipHash computation.
     ///
@@ -1504,6 +1529,7 @@ mod tests {
             active_cl_ord_id: ClOrdId::try_new(b"O1").expect("id"),
             active_venue_order_id: None,
             cum_baseline: RawQty::ZERO,
+            cum_baseline_reset_boundary: None,
             user_data: UserData(0),
         }
     }

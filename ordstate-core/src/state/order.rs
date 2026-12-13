@@ -144,6 +144,8 @@ pub struct OrderState {
     pub last_terms_boundary: Option<ObsBoundary>,
     /// Watermark of the latest snapshot.
     pub last_snapshot_boundary: Option<ObsBoundary>,
+    /// Observation boundary of the latest `OnReplaced { resets_cum_baseline: true }` (#161).
+    pub cum_baseline_reset_boundary: Option<ObsBoundary>,
 
     // --- Identity & caller metadata ---
     /// Currently active `ClOrdId`.
@@ -668,6 +670,6 @@ mod tests {
     fn test_order_state_exact_size() {
         // Pin exact `OrderState` size so any accidental growth is caught immediately.
         let sz = core::mem::size_of::<OrderState>();
-        assert_eq!(sz, 832, "unexpected OrderState size: {sz} bytes");
+        assert_eq!(sz, 848, "unexpected OrderState size: {sz} bytes");
     }
 }

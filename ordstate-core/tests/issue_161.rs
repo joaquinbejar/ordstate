@@ -21,7 +21,8 @@ use ordstate_core::client::registry::ClientRegistry;
 use ordstate_core::error::{OrdstateError, TransitionError};
 use ordstate_core::types::config::RegistryConfig;
 use ordstate_core::types::enums::{
-    AckState, ClosureState, OrdStatus, OrdType, ReconcileReason, ReportedStatus, Side, TimeInForce,
+    AckState, ClosureState, ExecRestatementReason, OrdStatus, OrdType, ReconcileReason,
+    ReportedStatus, Side, TimeInForce,
 };
 use ordstate_core::types::fixed::{NonZeroQty, Price, Qty};
 use ordstate_core::types::ids::{
@@ -647,34 +648,35 @@ fn issue_161_4_leaves_qty_keeps_single_scale_across_reported_leaves_and_close() 
 }
 
 // ============================================================================
-// Item 5: Without boundaries, ambiguous post-reset fill without reported_cum
-//         errs conservatively towards reporting the full Gap
+// Item 3b: Late fill causing ledger eviction latches history_incomplete before AON check
 // ============================================================================
 
 #[test]
-fn issue_161_5_boundaryless_fill_after_reset_errs_towards_reporting_gap() {
-    let mut reg = new_reg();
+fn issue_161_3_late_fill_ledger_eviction_updates_effective_cum_and_emits_aon() {
+    let mut cfg = RegistryConfig::for_orders(16, [24u8; 16]);
+    cfg.max_execs_per_order = 1;
+    let mut reg = ClientRegistry::try_new(cfg).expect("reg");
     let mut out = [None; MAX_OUTPUTS_PER_CALL];
     let key = submit_and_ack(
         &mut reg,
-        "C161-5",
-        "V161-5",
+        "C161-3B",
+        "V161-3B",
         nz_qty(100, 0),
-        ExecInstFlags::NONE,
+        ExecInstFlags::from_bits(ExecInstFlags::ALL_OR_NONE),
     );
 
-    // Fill 30 with reported_cum 50 -> Gap(20).
+    // Fill 30 (fills the 1 per-order exec slot).
     let f1 = reg
         .apply(
             ClientInput::OnExecution {
                 target: OrderRef::Key(key),
-                cl_ord_id: Some(cid("C161-5")),
-                venue_order_id: Some(vid("V161-5")),
+                cl_ord_id: Some(cid("C161-3B")),
+                venue_order_id: Some(vid("V161-3B")),
                 obs_boundary: None,
                 exec_id: eid("E1"),
                 last_qty: nz_qty(30, 0),
                 last_px: px(10_000, 2),
-                reported_cum: Some(qty(50, 0)),
+                reported_cum: Some(qty(30, 0)),
                 reported_leaves: None,
                 reported_avg_px: None,
                 reported_status: None,
@@ -686,50 +688,43 @@ fn issue_161_5_boundaryless_fill_after_reset_errs_towards_reporting_gap() {
         )
         .expect("fill 30");
     assert_eq!(f1.outcome, Outcome::Applied);
-    assert!(
-        collect_outputs(&out, f1.outputs_written)
-            .iter()
-            .any(|o| matches!(
-                o,
-                ClientOutput::Gap { missing_qty, .. } if *missing_qty == qty(20, 0)
-            ))
-    );
 
-    // OnReplaced { resets_cum_baseline: true } without boundaries -> baseline = 50.
-    let rep = reg
+    // Cancel with reported_cum = 40 -> Gap(10) and AON(40).
+    let cxl = reg
         .apply(
-            ClientInput::OnReplaced {
+            ClientInput::OnCanceled {
                 target: OrderRef::Key(key),
-                cl_ord_id: Some(cid("C161-5-R")),
-                req_cl_ord_id: None,
-                unsolicited: true,
-                venue_order_id: Some(vid("V161-5")),
-                new_venue_order_id: None,
-                new_qty: nz_qty(100, 0),
-                new_limit_px: FieldUpdate::Keep,
-                new_stop_px: FieldUpdate::Keep,
-                new_display_qty: FieldUpdate::Keep,
-                new_min_qty: FieldUpdate::Keep,
-                new_price_spec: FieldUpdate::Keep,
-                new_expire_at: FieldUpdate::Keep,
-                resets_cum_baseline: true,
+                cl_ord_id: Some(cid("C161-3B")),
+                venue_order_id: Some(vid("V161-3B")),
+                reported_cum: Some(qty(40, 0)),
+                reported_leaves: Some(qty(0, 0)),
+                reported_avg_px: None,
                 obs_boundary: None,
                 ts: Timestamp(4),
             },
             &mut out,
         )
-        .expect("replace");
-    assert_eq!(rep.outcome, Outcome::Applied);
+        .expect("canceled");
+    assert_eq!(cxl.outcome, Outcome::Applied);
+    assert!(
+        collect_outputs(&out, cxl.outputs_written)
+            .iter()
+            .any(|o| matches!(
+                o,
+                ClientOutput::AllOrNonePartialClosure { cum_qty, .. } if *cum_qty == qty(40, 0)
+            ))
+    );
 
-    // New fill of 5 without reported_cum or boundaries.
-    let f2 = reg
+    // Late fill of 5 without totals triggers per-order eviction -> history_incomplete = true,
+    // so committed effective cum changes from 40 to 35 and AON(35) MUST be emitted.
+    let late = reg
         .apply(
             ClientInput::OnExecution {
                 target: OrderRef::Key(key),
-                cl_ord_id: Some(cid("C161-5-R")),
-                venue_order_id: Some(vid("V161-5")),
+                cl_ord_id: Some(cid("C161-3B")),
+                venue_order_id: Some(vid("V161-3B")),
                 obs_boundary: None,
-                exec_id: eid("E2"),
+                exec_id: eid("E2-LATE"),
                 last_qty: nz_qty(5, 0),
                 last_px: px(10_000, 2),
                 reported_cum: None,
@@ -742,19 +737,325 @@ fn issue_161_5_boundaryless_fill_after_reset_errs_towards_reporting_gap() {
             },
             &mut out,
         )
-        .expect("fill 5");
-    assert_eq!(f2.outcome, Outcome::Applied);
+        .expect("late fill 5");
+    assert_eq!(late.outcome, Outcome::Applied);
+    let late_outs = collect_outputs(&out, late.outputs_written);
+    assert!(
+        late_outs.iter().any(|o| matches!(
+            o,
+            ClientOutput::AllOrNonePartialClosure { cum_qty, .. } if *cum_qty == qty(35, 0)
+        )),
+        "expected AON(35) after eviction-induced history_incomplete: {late_outs:?}"
+    );
+    let view = reg.get_order(key).expect("view");
+    assert!(view.history_incomplete);
+    assert_eq!(view.cum_accounted, qty(35, 0));
+    reg.check_invariants().expect("invariants");
+}
 
-    // Bust of E2 -> must NOT reduce cum_baseline from 50 to 45.
-    let bust = reg
+// ============================================================================
+// Item 5: Dedicated cum_baseline_reset_boundary survives later restatements /
+//         non-reset replaces, and bounded pre-reset fills still clear cleanly.
+// ============================================================================
+
+#[test]
+fn issue_161_5_delayed_post_reset_fill_after_restatement_preserves_baseline_and_gap() {
+    for (label, use_restatement) in [("restatement", true), ("non_reset_replace", false)] {
+        let mut reg = new_reg();
+        let mut out = [None; MAX_OUTPUTS_PER_CALL];
+        let cl = format!("C161-5-{label}");
+        let vn = format!("V161-5-{label}");
+        let key = submit_and_ack(&mut reg, &cl, &vn, nz_qty(100, 0), ExecInstFlags::NONE);
+
+        // Fill 30 with reported_cum 50 at seq 5 -> Gap(20).
+        let f1 = reg
+            .apply(
+                ClientInput::OnExecution {
+                    target: OrderRef::Key(key),
+                    cl_ord_id: Some(cid(&cl)),
+                    venue_order_id: Some(vid(&vn)),
+                    obs_boundary: Some(ob(1, 5)),
+                    exec_id: eid("E1"),
+                    last_qty: nz_qty(30, 0),
+                    last_px: px(10_000, 2),
+                    reported_cum: Some(qty(50, 0)),
+                    reported_leaves: None,
+                    reported_avg_px: None,
+                    reported_status: None,
+                    alias_segment: None,
+                    freshness_proven: true,
+                    ts: Timestamp(3),
+                },
+                &mut out,
+            )
+            .expect("fill 30");
+        assert_eq!(f1.outcome, Outcome::Applied);
+        assert!(
+            collect_outputs(&out, f1.outputs_written)
+                .iter()
+                .any(|o| matches!(
+                    o,
+                    ClientOutput::Gap { missing_qty, .. } if *missing_qty == qty(20, 0)
+                ))
+        );
+
+        // OnReplaced { resets_cum_baseline: true } at seq 10 -> baseline = 50, reset boundary = 10.
+        let rep = reg
+            .apply(
+                ClientInput::OnReplaced {
+                    target: OrderRef::Key(key),
+                    cl_ord_id: Some(cid(&format!("{cl}-R1"))),
+                    req_cl_ord_id: None,
+                    unsolicited: true,
+                    venue_order_id: Some(vid(&vn)),
+                    new_venue_order_id: None,
+                    new_qty: nz_qty(100, 0),
+                    new_limit_px: FieldUpdate::Keep,
+                    new_stop_px: FieldUpdate::Keep,
+                    new_display_qty: FieldUpdate::Keep,
+                    new_min_qty: FieldUpdate::Keep,
+                    new_price_spec: FieldUpdate::Keep,
+                    new_expire_at: FieldUpdate::Keep,
+                    resets_cum_baseline: true,
+                    obs_boundary: Some(ob(1, 10)),
+                    ts: Timestamp(4),
+                },
+                &mut out,
+            )
+            .expect("reset replace");
+        assert_eq!(rep.outcome, Outcome::Applied);
+
+        // Ordinary restatement or non-reset replace at seq 30 advances last_terms_boundary to 30,
+        // but must NOT advance cum_baseline_reset_boundary past 10.
+        if use_restatement {
+            let rst = reg
+                .apply(
+                    ClientInput::OnRestated {
+                        target: OrderRef::Key(key),
+                        cl_ord_id: Some(cid(&format!("{cl}-R1"))),
+                        venue_order_id: Some(vid(&vn)),
+                        obs_boundary: Some(ob(1, 30)),
+                        restatement_reason: ExecRestatementReason::BrokerOption,
+                        triggered: false,
+                        new_qty: None,
+                        new_limit_px: None,
+                        new_stop_px: None,
+                        new_display_qty: FieldUpdate::Keep,
+                        new_min_qty: FieldUpdate::Keep,
+                        new_price_spec: FieldUpdate::Keep,
+                        reported_status: None,
+                        ts: Timestamp(5),
+                    },
+                    &mut out,
+                )
+                .expect("restatement");
+            assert_eq!(rst.outcome, Outcome::Applied);
+        } else {
+            let rep2 = reg
+                .apply(
+                    ClientInput::OnReplaced {
+                        target: OrderRef::Key(key),
+                        cl_ord_id: Some(cid(&format!("{cl}-R2"))),
+                        req_cl_ord_id: None,
+                        unsolicited: true,
+                        venue_order_id: Some(vid(&vn)),
+                        new_venue_order_id: None,
+                        new_qty: nz_qty(100, 0),
+                        new_limit_px: FieldUpdate::Keep,
+                        new_stop_px: FieldUpdate::Keep,
+                        new_display_qty: FieldUpdate::Keep,
+                        new_min_qty: FieldUpdate::Keep,
+                        new_price_spec: FieldUpdate::Keep,
+                        new_expire_at: FieldUpdate::Keep,
+                        resets_cum_baseline: false,
+                        obs_boundary: Some(ob(1, 30)),
+                        ts: Timestamp(5),
+                    },
+                    &mut out,
+                )
+                .expect("non-reset replace");
+            assert_eq!(rep2.outcome, Outcome::Applied);
+        }
+
+        // Delayed post-reset fill of 5 at seq 20 (20 > reset seq 10, though 20 < terms seq 30).
+        let f2 = reg
+            .apply(
+                ClientInput::OnExecution {
+                    target: OrderRef::Key(key),
+                    cl_ord_id: None,
+                    venue_order_id: Some(vid(&vn)),
+                    obs_boundary: Some(ob(1, 20)),
+                    exec_id: eid("E2"),
+                    last_qty: nz_qty(5, 0),
+                    last_px: px(10_000, 2),
+                    reported_cum: None,
+                    reported_leaves: None,
+                    reported_avg_px: None,
+                    reported_status: None,
+                    alias_segment: None,
+                    freshness_proven: false,
+                    ts: Timestamp(6),
+                },
+                &mut out,
+            )
+            .expect("delayed fill 5 at seq 20");
+        assert_eq!(f2.outcome, Outcome::Applied);
+
+        // Bust of E2 at seq 40 -> must NOT lower cum_baseline from 50 to 45.
+        let bust = reg
+            .apply(
+                ClientInput::OnTradeCancel {
+                    target: OrderRef::Key(key),
+                    cl_ord_id: None,
+                    venue_order_id: Some(vid(&vn)),
+                    obs_boundary: Some(ob(1, 40)),
+                    exec_id: eid("E2-BUST"),
+                    exec_ref_id: eid("E2"),
+                    rev_num: Some(1),
+                    reported_cum: None,
+                    reported_leaves: None,
+                    reported_status: None,
+                    predecessor_proven: false,
+                    freshness_proven: false,
+                    ts: Timestamp(7),
+                },
+                &mut out,
+            )
+            .expect("bust E2");
+        assert_eq!(bust.outcome, Outcome::Applied);
+
+        // Fill of 10 with segment-relative reported_cum = 10 at seq 50 -> reported 60 vs accounted 40, Gap(20).
+        let f3 = reg
+            .apply(
+                ClientInput::OnExecution {
+                    target: OrderRef::Key(key),
+                    cl_ord_id: None,
+                    venue_order_id: Some(vid(&vn)),
+                    obs_boundary: Some(ob(1, 50)),
+                    exec_id: eid("E3"),
+                    last_qty: nz_qty(10, 0),
+                    last_px: px(10_000, 2),
+                    reported_cum: Some(qty(10, 0)),
+                    reported_leaves: None,
+                    reported_avg_px: None,
+                    reported_status: None,
+                    alias_segment: None,
+                    freshness_proven: true,
+                    ts: Timestamp(8),
+                },
+                &mut out,
+            )
+            .expect("fill 10");
+        assert_eq!(f3.outcome, Outcome::Applied);
+        let outs = collect_outputs(&out, f3.outputs_written);
+
+        assert!(
+            outs.iter().any(|o| matches!(
+                o,
+                ClientOutput::Gap { missing_qty, .. } if *missing_qty == qty(20, 0)
+            )),
+            "{label}: expected Gap(20), got {outs:?}"
+        );
+        let view = reg.get_order(key).expect("view");
+        assert_eq!(view.cum_reported, qty(60, 0), "{label}");
+        assert_eq!(view.cum_accounted, qty(40, 0), "{label}");
+        reg.check_invariants().expect("invariants");
+    }
+}
+
+#[test]
+fn issue_161_5_bounded_late_pre_reset_fill_still_lowers_baseline_without_gap() {
+    let mut reg = new_reg();
+    let mut out = [None; MAX_OUTPUTS_PER_CALL];
+    let key = submit_and_ack(
+        &mut reg,
+        "C161-5-PRE",
+        "V161-5-PRE",
+        nz_qty(100, 0),
+        ExecInstFlags::NONE,
+    );
+
+    // Fill 30 with reported_cum 50 at seq 5 -> Gap(20).
+    let _ = reg
+        .apply(
+            ClientInput::OnExecution {
+                target: OrderRef::Key(key),
+                cl_ord_id: Some(cid("C161-5-PRE")),
+                venue_order_id: Some(vid("V161-5-PRE")),
+                obs_boundary: Some(ob(1, 5)),
+                exec_id: eid("E1"),
+                last_qty: nz_qty(30, 0),
+                last_px: px(10_000, 2),
+                reported_cum: Some(qty(50, 0)),
+                reported_leaves: None,
+                reported_avg_px: None,
+                reported_status: None,
+                alias_segment: None,
+                freshness_proven: true,
+                ts: Timestamp(3),
+            },
+            &mut out,
+        )
+        .expect("fill 30");
+
+    // Reset baseline at seq 10 -> baseline = 50.
+    let _ = reg
+        .apply(
+            ClientInput::OnReplaced {
+                target: OrderRef::Key(key),
+                cl_ord_id: Some(cid("C161-5-PRE-R")),
+                req_cl_ord_id: None,
+                unsolicited: true,
+                venue_order_id: Some(vid("V161-5-PRE")),
+                new_venue_order_id: None,
+                new_qty: nz_qty(100, 0),
+                new_limit_px: FieldUpdate::Keep,
+                new_stop_px: FieldUpdate::Keep,
+                new_display_qty: FieldUpdate::Keep,
+                new_min_qty: FieldUpdate::Keep,
+                new_price_spec: FieldUpdate::Keep,
+                new_expire_at: FieldUpdate::Keep,
+                resets_cum_baseline: true,
+                obs_boundary: Some(ob(1, 10)),
+                ts: Timestamp(4),
+            },
+            &mut out,
+        )
+        .expect("reset replace");
+
+    // Genuine late pre-reset fill of 20 at seq 8 (< 10) -> attributed to baseline.
+    let _ = reg
+        .apply(
+            ClientInput::OnExecution {
+                target: OrderRef::Key(key),
+                cl_ord_id: Some(cid("C161-5-PRE")),
+                venue_order_id: Some(vid("V161-5-PRE")),
+                obs_boundary: Some(ob(1, 8)),
+                exec_id: eid("E-PRE-LATE"),
+                last_qty: nz_qty(20, 0),
+                last_px: px(10_000, 2),
+                reported_cum: None,
+                reported_leaves: None,
+                reported_avg_px: None,
+                reported_status: None,
+                alias_segment: None,
+                freshness_proven: false,
+                ts: Timestamp(5),
+            },
+            &mut out,
+        )
+        .expect("late pre-reset fill");
+
+    // Bust at seq 15 -> lowers baseline 50 -> 30.
+    let _ = reg
         .apply(
             ClientInput::OnTradeCancel {
                 target: OrderRef::Key(key),
-                cl_ord_id: Some(cid("C161-5-R")),
-                venue_order_id: Some(vid("V161-5")),
-                obs_boundary: None,
-                exec_id: eid("E2-BUST"),
-                exec_ref_id: eid("E2"),
+                cl_ord_id: None,
+                venue_order_id: Some(vid("V161-5-PRE")),
+                obs_boundary: Some(ob(1, 15)),
+                exec_id: eid("E-PRE-LATE-BUST"),
+                exec_ref_id: eid("E-PRE-LATE"),
                 rev_num: Some(1),
                 reported_cum: None,
                 reported_leaves: None,
@@ -765,43 +1066,37 @@ fn issue_161_5_boundaryless_fill_after_reset_errs_towards_reporting_gap() {
             },
             &mut out,
         )
-        .expect("bust E2");
-    assert_eq!(bust.outcome, Outcome::Applied);
+        .expect("bust late pre-reset fill");
 
-    // Fill of 10 with segment-relative reported_cum = 10 -> reported 60 vs accounted 40, Gap(20).
+    // Post-reset fill of 5 with reported_cum 5 at seq 20 -> total 35 == accounted 35, no Gap.
     let f3 = reg
         .apply(
             ClientInput::OnExecution {
                 target: OrderRef::Key(key),
-                cl_ord_id: Some(cid("C161-5-R")),
-                venue_order_id: Some(vid("V161-5")),
-                obs_boundary: None,
-                exec_id: eid("E3"),
-                last_qty: nz_qty(10, 0),
+                cl_ord_id: Some(cid("C161-5-PRE-R")),
+                venue_order_id: Some(vid("V161-5-PRE")),
+                obs_boundary: Some(ob(1, 20)),
+                exec_id: eid("E-POST"),
+                last_qty: nz_qty(5, 0),
                 last_px: px(10_000, 2),
-                reported_cum: Some(qty(10, 0)),
+                reported_cum: Some(qty(5, 0)),
                 reported_leaves: None,
                 reported_avg_px: None,
                 reported_status: None,
                 alias_segment: None,
-                freshness_proven: false,
+                freshness_proven: true,
                 ts: Timestamp(7),
             },
             &mut out,
         )
-        .expect("fill 10");
-    assert_eq!(f3.outcome, Outcome::Applied);
+        .expect("post-reset fill");
     let outs = collect_outputs(&out, f3.outputs_written);
-
     assert!(
-        outs.iter().any(|o| matches!(
-            o,
-            ClientOutput::Gap { missing_qty, .. } if *missing_qty == qty(20, 0)
-        )),
-        "expected conservative Gap(20), got {outs:?}"
+        !outs.iter().any(|o| matches!(o, ClientOutput::Gap { .. })),
+        "unexpected Gap after busting bounded late pre-reset fill: {outs:?}"
     );
     let view = reg.get_order(key).expect("view");
-    assert_eq!(view.cum_reported, qty(60, 0));
-    assert_eq!(view.cum_accounted, qty(40, 0));
+    assert_eq!(view.cum_accounted, qty(35, 0));
+    assert_eq!(view.cum_reported, qty(35, 0));
     reg.check_invariants().expect("invariants");
 }
