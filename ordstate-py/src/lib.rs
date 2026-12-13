@@ -1134,10 +1134,13 @@ impl RegistryConfig {
             seed.copy_from_slice(bytes);
         }
         let mut cfg = ordstate_core::types::config::RegistryConfig::for_orders(max_orders, seed);
-        if let Some(v) = max_aliases {
-            cfg.max_aliases = v;
-        }
         cfg.max_aliases_per_order = max_aliases_per_order;
+        cfg.max_aliases = match max_aliases {
+            Some(v) => v,
+            None => max_orders
+                .saturating_mul(3u32.saturating_add(max_aliases_per_order))
+                .min(ordstate_core::types::config::MAX_CONFIG_ALIASES),
+        };
         if let Some(v) = max_ledger_entries {
             cfg.max_ledger_entries = v;
         }
@@ -1604,11 +1607,14 @@ impl OrderSnapshot {
         self.inner.obs_boundary.map(|inner| PyObsBoundary { inner })
     }
 
-    fn __eq__(&self, other: &Bound<'_, PyAny>) -> bool {
-        other
-            .extract::<PyRef<'_, OrderSnapshot>>()
-            .map(|o| self.inner == o.inner)
-            .unwrap_or(false)
+    fn __eq__(&self, py: Python<'_>, other: &Bound<'_, PyAny>) -> Py<PyAny> {
+        match other.extract::<PyRef<'_, OrderSnapshot>>() {
+            Ok(o) => PyBool::new(py, self.inner == o.inner)
+                .to_owned()
+                .into_any()
+                .unbind(),
+            Err(_) => py.NotImplemented(),
+        }
     }
 
     fn __copy__(&self) -> Self {
@@ -1679,6 +1685,31 @@ fn parse_pending_cancel(v: Option<&Bound<'_, PyAny>>) -> PyResult<Option<Pending
     ))
 }
 
+const PENDING_REPLACE_KEYS: &[&str] = &[
+    "req_cl_ord_id",
+    "new_qty",
+    "new_limit_px",
+    "new_stop_px",
+    "new_expire_at",
+    "new_display_qty",
+    "new_min_qty",
+    "new_price_spec",
+];
+
+fn check_pending_replace_keys(dict: &Bound<'_, PyDict>) -> PyResult<()> {
+    for (k, _) in dict.iter() {
+        let key: String = k
+            .extract()
+            .map_err(|_| PyValueError::new_err("pending_replace keys must be strings"))?;
+        if !PENDING_REPLACE_KEYS.contains(&key.as_str()) {
+            return Err(PyValueError::new_err(format!(
+                "unknown key '{key}' in pending_replace"
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn parse_pending_replace(
     v: Option<&Bound<'_, PyDict>>,
     term_price_scale: u8,
@@ -1687,6 +1718,7 @@ fn parse_pending_replace(
     let Some(d) = v else {
         return Ok(None);
     };
+    check_pending_replace_keys(d)?;
     let req_id: String = d
         .get_item("req_cl_ord_id")?
         .ok_or_else(|| PyValueError::new_err("pending_replace dict must contain 'req_cl_ord_id'"))?
@@ -2104,20 +2136,28 @@ impl VenueOrderSnapshot {
         d.set_item(
             intern!(py, "new_price_spec"),
             field_update_to_py_value(py, pr.new_price_spec, |py, spec| {
-                Ok(price_spec_to_py(py, spec)?
-                    .into_pyobject(py)?
-                    .into_any()
-                    .unbind())
+                let dict = match price_spec_to_py(py, spec)? {
+                    Some(dict) => dict,
+                    None => {
+                        let none_dict = PyDict::new(py);
+                        none_dict.set_item(intern!(py, "kind"), intern!(py, "none"))?;
+                        none_dict
+                    }
+                };
+                Ok(dict.into_any().unbind())
             })?,
         )?;
         Ok(Some(d))
     }
 
-    fn __eq__(&self, other: &Bound<'_, PyAny>) -> bool {
-        other
-            .extract::<PyRef<'_, VenueOrderSnapshot>>()
-            .map(|o| self.inner == o.inner)
-            .unwrap_or(false)
+    fn __eq__(&self, py: Python<'_>, other: &Bound<'_, PyAny>) -> Py<PyAny> {
+        match other.extract::<PyRef<'_, VenueOrderSnapshot>>() {
+            Ok(o) => PyBool::new(py, self.inner == o.inner)
+                .to_owned()
+                .into_any()
+                .unbind(),
+            Err(_) => py.NotImplemented(),
+        }
     }
 
     fn __copy__(&self) -> Self {

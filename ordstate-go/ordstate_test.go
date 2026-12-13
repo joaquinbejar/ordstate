@@ -3,6 +3,7 @@ package ordstate
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"reflect"
 	"testing"
 )
@@ -2105,5 +2106,94 @@ func TestIssue169ZeroAllocFullReportPaths(t *testing.T) {
 		TS:                   350,
 	}); err != nil {
 		t.Fatalf("OnOrderSnapshot: %v", err)
+	}
+}
+
+func TestIssue167DefaultConfigReplaceChurn(t *testing.T) {
+	const maxOrders = 64
+	cfg := DefaultConfig(maxOrders)
+	if cfg.MaxAliases != maxOrders*7 {
+		t.Fatalf("expected DefaultConfig(%d).MaxAliases=%d, got %d", maxOrders, maxOrders*7, cfg.MaxAliases)
+	}
+	capped := DefaultConfig(16_777_216)
+	if capped.MaxAliases != 67_108_864 {
+		t.Fatalf("expected capped MaxAliases=67108864, got %d", capped.MaxAliases)
+	}
+
+	reg, err := NewVenueRegistry(cfg)
+	if err != nil {
+		t.Fatalf("NewVenueRegistry: %v", err)
+	}
+	defer reg.Close()
+
+	keys := make([]uint64, maxOrders)
+	activeCl := make([]string, maxOrders)
+	px := Price{Mantissa: 10000, Scale: 2}
+	var ts uint64 = 1
+
+	for i := 0; i < maxOrders; i++ {
+		clID := fmt.Sprintf("CHURN-%d-0", i)
+		out, err := reg.ClientNewOrder(VenueNewOrder{
+			ClOrdID:        clID,
+			ReportExecID:   fmt.Sprintf("R-NEW-%d", i),
+			InstrumentID:   "AAPL",
+			Side:           SideBuy,
+			OrdType:        OrdTypeLimit,
+			TIF:            TIFGtc,
+			TermPriceScale: 2,
+			TermQtyScale:   0,
+			Qty:            Qty{Mantissa: 100, Scale: 0},
+			LimitPx:        &px,
+			TS:             ts,
+		})
+		if err != nil {
+			t.Fatalf("ClientNewOrder[%d]: %v", i, err)
+		}
+		if out.Kind != OutcomeApplied {
+			t.Fatalf("ClientNewOrder[%d] expected Applied, got %v", i, out.Kind)
+		}
+		ts++
+		keys[i] = out.OrderKey
+		activeCl[i] = clID
+
+		acc, err := reg.EngineAcceptNew(keys[i], fmt.Sprintf("E-ACC-%d", i), fmt.Sprintf("VO-%d", i), ts)
+		if err != nil {
+			t.Fatalf("EngineAcceptNew[%d]: %v", i, err)
+		}
+		if acc.Kind != OutcomeApplied {
+			t.Fatalf("EngineAcceptNew[%d] expected Applied, got %v", i, acc.Kind)
+		}
+		ts++
+	}
+
+	// Run 8 full replace cycles across all maxOrders live orders without exhausting the alias index.
+	for cycle := 1; cycle <= 8; cycle++ {
+		for i := 0; i < maxOrders; i++ {
+			nextCl := fmt.Sprintf("CHURN-%d-%d", i, cycle)
+			rep, err := reg.ClientReplaceRequest(VenueReplaceRequest{
+				ClOrdID:      nextCl,
+				OrigClOrdID:  activeCl[i],
+				ReportExecID: fmt.Sprintf("R-REP-%d-%d", i, cycle),
+				NewQty:       Qty{Mantissa: int64(100 + cycle), Scale: 0},
+				TS:           ts,
+			})
+			if err != nil {
+				t.Fatalf("cycle %d order %d ClientReplaceRequest: %v", cycle, i, err)
+			}
+			if rep.Kind != OutcomeApplied {
+				t.Fatalf("cycle %d order %d ClientReplaceRequest expected Applied, got %v", cycle, i, rep.Kind)
+			}
+			ts++
+
+			acc, err := reg.EngineAcceptReplace(keys[i], fmt.Sprintf("E-REP-%d-%d", i, cycle), nextCl, "", ts)
+			if err != nil {
+				t.Fatalf("cycle %d order %d EngineAcceptReplace: %v", cycle, i, err)
+			}
+			if acc.Kind != OutcomeApplied {
+				t.Fatalf("cycle %d order %d EngineAcceptReplace expected Applied, got %v", cycle, i, acc.Kind)
+			}
+			ts++
+			activeCl[i] = nextCl
+		}
 	}
 }

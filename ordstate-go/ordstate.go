@@ -222,10 +222,25 @@ type Config struct {
 	HashSeed                 [16]byte
 }
 
+const (
+	maxConfigAliases       uint64 = 67_108_864
+	maxConfigLedgerEntries uint64 = 67_108_864
+)
+
 // DefaultConfig returns a valid configuration sized for maxOrders concurrent orders.
+// Sizes MaxAliases to maxOrders * 7 (capped at 67_108_864) to match RegistryConfig::for_orders
+// (1 active + 1 pending cancel + 1 pending replace + 4 retired horizon aliases per order).
 func DefaultConfig(maxOrders uint32) Config {
-	aliases := maxOrders * 4
-	ledger := maxOrders * 4
+	desiredAliases := uint64(maxOrders) * 7
+	if desiredAliases > maxConfigAliases {
+		desiredAliases = maxConfigAliases
+	}
+	desiredLedger := uint64(maxOrders) * 4
+	if desiredLedger > maxConfigLedgerEntries {
+		desiredLedger = maxConfigLedgerEntries
+	}
+	aliases := uint32(desiredAliases)
+	ledger := uint32(desiredLedger)
 	return Config{
 		MaxOrders:          maxOrders,
 		MaxAliases:         aliases,
