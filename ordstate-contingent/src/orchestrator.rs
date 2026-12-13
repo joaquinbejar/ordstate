@@ -744,7 +744,10 @@ impl ContingentOrchestrator {
     /// For [`GroupStatus::DualFillAnomaly`], purge is rejected with
     /// [`ContingentError::GroupNotTerminal`] while any bound leg is still open (non-terminal),
     /// ensuring cancel-rejection follow-up and late-fill reporting remain active until every
-    /// bound leg closes (#160).
+    /// bound leg closes (#160). If a leg's cancel reaches [`ContingentEvent::CancelFailed`]
+    /// during cleanup, the orchestrator will not emit further cancel requests (and
+    /// [`Self::cancel_group`] is a no-op on terminal groups), so the host must cancel or close
+    /// that leg directly before `purge_terminal_group` will succeed.
     ///
     /// # Errors
     /// Returns [`ContingentError::UnknownGroup`] or [`ContingentError::GroupNotTerminal`].

@@ -362,6 +362,7 @@ struct ExecSlot {
     entry: Option<ExecEntry>,
     anchor_epoch: u64,
     baseline_epoch: u64,
+    baseline_ambiguous: bool,
     order_prev: u32,
     order_next: u32,
 }
@@ -372,6 +373,7 @@ impl Default for ExecSlot {
             entry: None,
             anchor_epoch: 0,
             baseline_epoch: 0,
+            baseline_ambiguous: false,
             order_prev: NONE_IDX,
             order_next: NONE_IDX,
         }
@@ -666,6 +668,18 @@ impl LedgerPool {
         slot.baseline_epoch < cur_epoch
     }
 
+    /// Returns `true` if the active [`ExecEntry`] at `exec_slot` was attributed to
+    /// `OrderState::cum_baseline` without a proving pre-reset observation boundary (#161).
+    #[inline]
+    #[must_use]
+    pub fn is_exec_baseline_ambiguous(&self, exec_slot: u32) -> bool {
+        self.is_exec_in_baseline(exec_slot)
+            && self
+                .exec_slots
+                .get(exec_slot as usize)
+                .is_some_and(|s| s.baseline_ambiguous)
+    }
+
     /// Returns a shared reference to a seen report by slot index.
     #[inline]
     #[must_use]
@@ -918,6 +932,7 @@ impl LedgerPool {
                 entry: Some(entry),
                 anchor_epoch: cur_epoch,
                 baseline_epoch: cur_baseline_epoch,
+                baseline_ambiguous: false,
                 order_prev: NONE_IDX,
                 order_next: NONE_IDX,
             };
@@ -989,6 +1004,23 @@ impl LedgerPool {
             && h.baseline_epoch > 0
         {
             s.baseline_epoch = h.baseline_epoch - 1;
+            s.baseline_ambiguous = false;
+        }
+    }
+
+    /// Marks a single active [`ExecEntry`] as ambiguously covered by `cum_baseline` in `O(1)` time.
+    ///
+    /// Used when a boundaryless fill arrives after `OnReplaced { resets_cum_baseline: true }`
+    /// within the baseline deficit and cannot be distinguished from a post-reset fill (#161).
+    #[inline]
+    pub fn mark_exec_in_baseline_ambiguous(&mut self, exec_slot: u32) {
+        if let Some(s) = self.exec_slots.get_mut(exec_slot as usize)
+            && let Some(entry) = s.entry.as_ref()
+            && let Some(h) = self.per_order.get(entry.order_key.slot_index() as usize)
+            && h.baseline_epoch > 0
+        {
+            s.baseline_epoch = h.baseline_epoch - 1;
+            s.baseline_ambiguous = true;
         }
     }
 

@@ -2349,7 +2349,15 @@ impl ClientRegistry {
                             && next.cum_accounted <= next.cum_baseline
                             && rescaled_rc.is_none_or(|rc| rc <= next.cum_baseline)
                         {
-                            self.ledger.mark_exec_in_baseline(er.slot);
+                            let provably_pre_reset = matches!(
+                                (next.cum_baseline_reset_boundary, obs_boundary),
+                                (Some(rb), Some(ob)) if ob.cmp_in_epoch(rb) == Some(Ordering::Less)
+                            );
+                            if provably_pre_reset {
+                                self.ledger.mark_exec_in_baseline(er.slot);
+                            } else {
+                                self.ledger.mark_exec_in_baseline_ambiguous(er.slot);
+                            }
                         }
                     }
                     Err(_) => {
@@ -3631,6 +3639,8 @@ impl ClientRegistry {
         let was_closed = next.closure.is_closed();
         let prev_missing_orig = missing_qty_raw(next.cum_reported, next.cum_accounted);
         let in_baseline = self.ledger.is_exec_in_baseline(exec_slot);
+        let ambiguous_baseline = self.ledger.is_exec_baseline_ambiguous(exec_slot);
+        let prev_cum_baseline_orig = next.cum_baseline;
 
         let wm = compare_watermark(next.last_lifecycle_boundary, obs_boundary);
         let terms_wm = compare_watermark(next.last_terms_boundary, obs_boundary);
@@ -3785,6 +3795,25 @@ impl ClientRegistry {
             reported_leaves,
             &mut staged,
         )?;
+        let prev_cum_baseline = prev_cum_baseline_orig.checked_widen(q_delta)?;
+        if ambiguous_baseline && in_baseline && next.cum_baseline < prev_cum_baseline {
+            next.needs_reconciliation = true;
+            let already_flagged = staged.iter().any(|o| {
+                matches!(
+                    o,
+                    ClientOutput::ReconciliationRequired {
+                        reason: ReconcileReason::ConflictingCorrection,
+                        ..
+                    }
+                )
+            });
+            if !already_flagged {
+                staged.push(ClientOutput::ReconciliationRequired {
+                    order_key: key,
+                    reason: ReconcileReason::ConflictingCorrection,
+                })?;
+            }
+        }
         let (new_eff_cum, _) = next.client_effective_quantities();
         let eff_cum_changed = scaled_cmp_i64(
             prev_eff_cum.get(),
@@ -4001,6 +4030,8 @@ impl ClientRegistry {
 
         let prev_missing_orig = missing_qty_raw(next_orig.cum_reported, next_orig.cum_accounted);
         let in_baseline = self.ledger.is_exec_in_baseline(exec_slot);
+        let ambiguous_baseline = self.ledger.is_exec_baseline_ambiguous(exec_slot);
+        let prev_cum_baseline_orig = next_orig.cum_baseline;
 
         let apply_delta_to_cum_reported = (wm == WatermarkOrder::ApplyFull
             && reported_cum.is_none())
@@ -4186,6 +4217,25 @@ impl ClientRegistry {
             reported_leaves,
             &mut staged,
         )?;
+        let prev_cum_baseline = prev_cum_baseline_orig.checked_widen(q_delta)?;
+        if ambiguous_baseline && in_baseline && next.cum_baseline < prev_cum_baseline {
+            next.needs_reconciliation = true;
+            let already_flagged = staged.iter().any(|o| {
+                matches!(
+                    o,
+                    ClientOutput::ReconciliationRequired {
+                        reason: ReconcileReason::ConflictingCorrection,
+                        ..
+                    }
+                )
+            });
+            if !already_flagged {
+                staged.push(ClientOutput::ReconciliationRequired {
+                    order_key: key,
+                    reason: ReconcileReason::ConflictingCorrection,
+                })?;
+            }
+        }
         let (new_eff_cum, _) = next.client_effective_quantities();
         let eff_cum_changed = scaled_cmp_i64(
             prev_eff_cum.get(),

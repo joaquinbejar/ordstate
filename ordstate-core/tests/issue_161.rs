@@ -1098,5 +1098,174 @@ fn issue_161_5_bounded_late_pre_reset_fill_still_lowers_baseline_without_gap() {
     let view = reg.get_order(key).expect("view");
     assert_eq!(view.cum_accounted, qty(35, 0));
     assert_eq!(view.cum_reported, qty(35, 0));
+    assert!(!view.needs_reconciliation);
+    reg.check_invariants().expect("invariants");
+}
+
+#[test]
+fn issue_161_5_boundaryless_ambiguous_baseline_bust_emits_reconciliation_required() {
+    let mut reg = new_reg();
+    let mut out = [None; MAX_OUTPUTS_PER_CALL];
+    let key = submit_and_ack(
+        &mut reg,
+        "C161-5-AMB",
+        "V161-5-AMB",
+        nz_qty(100, 0),
+        ExecInstFlags::NONE,
+    );
+
+    // Fill 30 with reported_cum 50 -> Gap(20).
+    let f1 = reg
+        .apply(
+            ClientInput::OnExecution {
+                target: OrderRef::Key(key),
+                cl_ord_id: Some(cid("C161-5-AMB")),
+                venue_order_id: Some(vid("V161-5-AMB")),
+                obs_boundary: None,
+                exec_id: eid("E1"),
+                last_qty: nz_qty(30, 0),
+                last_px: px(10_000, 2),
+                reported_cum: Some(qty(50, 0)),
+                reported_leaves: None,
+                reported_avg_px: None,
+                reported_status: None,
+                alias_segment: None,
+                freshness_proven: false,
+                ts: Timestamp(3),
+            },
+            &mut out,
+        )
+        .expect("fill 30");
+    assert_eq!(f1.outcome, Outcome::Applied);
+    assert!(
+        collect_outputs(&out, f1.outputs_written)
+            .iter()
+            .any(|o| matches!(
+                o,
+                ClientOutput::Gap { missing_qty, .. } if *missing_qty == qty(20, 0)
+            ))
+    );
+
+    // Reset baseline without boundaries -> baseline = 50.
+    let rep = reg
+        .apply(
+            ClientInput::OnReplaced {
+                target: OrderRef::Key(key),
+                cl_ord_id: Some(cid("C161-5-AMB-R")),
+                req_cl_ord_id: None,
+                unsolicited: true,
+                venue_order_id: Some(vid("V161-5-AMB")),
+                new_venue_order_id: None,
+                new_qty: nz_qty(100, 0),
+                new_limit_px: FieldUpdate::Keep,
+                new_stop_px: FieldUpdate::Keep,
+                new_display_qty: FieldUpdate::Keep,
+                new_min_qty: FieldUpdate::Keep,
+                new_price_spec: FieldUpdate::Keep,
+                new_expire_at: FieldUpdate::Keep,
+                resets_cum_baseline: true,
+                obs_boundary: None,
+                ts: Timestamp(4),
+            },
+            &mut out,
+        )
+        .expect("reset replace");
+    assert_eq!(rep.outcome, Outcome::Applied);
+
+    // Boundaryless fill of 5 without reported_cum -> ambiguously attributed to baseline.
+    let f2 = reg
+        .apply(
+            ClientInput::OnExecution {
+                target: OrderRef::Key(key),
+                cl_ord_id: Some(cid("C161-5-AMB-R")),
+                venue_order_id: Some(vid("V161-5-AMB")),
+                obs_boundary: None,
+                exec_id: eid("E2"),
+                last_qty: nz_qty(5, 0),
+                last_px: px(10_000, 2),
+                reported_cum: None,
+                reported_leaves: None,
+                reported_avg_px: None,
+                reported_status: None,
+                alias_segment: None,
+                freshness_proven: false,
+                ts: Timestamp(5),
+            },
+            &mut out,
+        )
+        .expect("fill 5");
+    assert_eq!(f2.outcome, Outcome::Applied);
+
+    // Bust of E2 shrinks cum_baseline from 50 to 45 -> must surface ReconciliationRequired!
+    let bust = reg
+        .apply(
+            ClientInput::OnTradeCancel {
+                target: OrderRef::Key(key),
+                cl_ord_id: Some(cid("C161-5-AMB-R")),
+                venue_order_id: Some(vid("V161-5-AMB")),
+                obs_boundary: None,
+                exec_id: eid("E2-BUST"),
+                exec_ref_id: eid("E2"),
+                rev_num: Some(1),
+                reported_cum: None,
+                reported_leaves: None,
+                reported_status: None,
+                predecessor_proven: false,
+                freshness_proven: false,
+                ts: Timestamp(6),
+            },
+            &mut out,
+        )
+        .expect("bust E2");
+    assert_eq!(bust.outcome, Outcome::Applied);
+    let bust_outs = collect_outputs(&out, bust.outputs_written);
+    assert!(
+        bust_outs.iter().any(|o| matches!(
+            o,
+            ClientOutput::ReconciliationRequired {
+                reason: ReconcileReason::ConflictingCorrection,
+                ..
+            }
+        )),
+        "expected ReconciliationRequired when busting ambiguously attributed baseline fill: {bust_outs:?}"
+    );
+    assert!(reg.get_order(key).expect("view").needs_reconciliation);
+
+    // Subsequent fill of 10 with segment-relative reported_cum = 10 -> Gap(15) while
+    // needs_reconciliation remains latched true.
+    let f3 = reg
+        .apply(
+            ClientInput::OnExecution {
+                target: OrderRef::Key(key),
+                cl_ord_id: Some(cid("C161-5-AMB-R")),
+                venue_order_id: Some(vid("V161-5-AMB")),
+                obs_boundary: None,
+                exec_id: eid("E3"),
+                last_qty: nz_qty(10, 0),
+                last_px: px(10_000, 2),
+                reported_cum: Some(qty(10, 0)),
+                reported_leaves: None,
+                reported_avg_px: None,
+                reported_status: None,
+                alias_segment: None,
+                freshness_proven: false,
+                ts: Timestamp(7),
+            },
+            &mut out,
+        )
+        .expect("fill 10");
+    assert_eq!(f3.outcome, Outcome::Applied);
+    let f3_outs = collect_outputs(&out, f3.outputs_written);
+    assert!(
+        f3_outs.iter().any(|o| matches!(
+            o,
+            ClientOutput::Gap { missing_qty, .. } if *missing_qty == qty(15, 0)
+        )),
+        "expected Gap(15), got {f3_outs:?}"
+    );
+    let view = reg.get_order(key).expect("view");
+    assert!(view.needs_reconciliation);
+    assert_eq!(view.cum_reported, qty(55, 0));
+    assert_eq!(view.cum_accounted, qty(40, 0));
     reg.check_invariants().expect("invariants");
 }
