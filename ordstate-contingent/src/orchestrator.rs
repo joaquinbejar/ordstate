@@ -300,12 +300,15 @@ impl ContingentOrchestrator {
         let Some(group) = self.groups.get_mut(&group_id) else {
             return Ok(out);
         };
-        if group.status.is_terminal() {
+        let is_dual_fill_cleanup = group.status == GroupStatus::DualFillAnomaly;
+        if group.status.is_terminal() && !is_dual_fill_cleanup {
             return Ok(out);
         }
 
         // Update tracked leg state from the authoritative OrderView.
+        let mut prev_cum = Qty::ZERO;
         if let Some(leg) = group.legs.iter_mut().find(|l| l.role == role) {
+            prev_cum = leg.cum_executed;
             leg.cum_executed = view.cum_executed;
             leg.active_display_qty = view.display_qty;
             leg.active_min_qty = view.min_qty;
@@ -370,7 +373,7 @@ impl ContingentOrchestrator {
             //   invalidate the optimistic `synced_qty` back to `view.order_qty`, emit
             //   `ResizeRejected` (for bounded retry) or `ResizeFailed` when retries are
             //   exhausted.
-            if !leg.is_terminal() {
+            if !is_dual_fill_cleanup && !leg.is_terminal() {
                 if let Some(req_qty) = leg.resize_requested_qty {
                     if view.has_pending_replace {
                         leg.resize_pending_observed = true;
@@ -428,6 +431,54 @@ impl ContingentOrchestrator {
             }
         }
 
+        if is_dual_fill_cleanup {
+            // Cancels sent with `DualFillAnomaly` keep the same cancel-reject follow-up as any
+            // other cancel, and additional fills arriving on still-working legs after the group
+            // entered `DualFillAnomaly` are reported rather than silently dropped (#160).
+            if qty_gt_raw(
+                view.cum_executed.mantissa(),
+                view.cum_executed.scale(),
+                prev_cum.mantissa(),
+                prev_cum.scale(),
+            ) {
+                if role == LegRole::Entry {
+                    group.over_exec_notified_qty = Some(view.cum_executed);
+                    out.events.push(ContingentEvent::UnprotectedPosition {
+                        group_id,
+                        entry_key: order_key,
+                        executed_qty: view.cum_executed,
+                    });
+                } else {
+                    let (role_a, role_b) = match group.kind {
+                        GroupKind::Oco => (LegRole::OcoA, LegRole::OcoB),
+                        GroupKind::Bracket => (LegRole::TakeProfit, LegRole::StopLoss),
+                        GroupKind::Oto => (LegRole::Entry, LegRole::Child),
+                    };
+                    let ka = group
+                        .legs
+                        .iter()
+                        .find(|l| l.role == role_a)
+                        .and_then(|l| l.order_key);
+                    let kb = group
+                        .legs
+                        .iter()
+                        .find(|l| l.role == role_b)
+                        .and_then(|l| l.order_key);
+                    if let (Some(leg_a), Some(leg_b)) = (ka, kb) {
+                        out.events.push(ContingentEvent::DualFillAnomaly {
+                            group_id,
+                            leg_a,
+                            leg_b,
+                        });
+                    }
+                }
+            }
+            // Re-emit cancels for any bound, open leg that has no cancel in flight (covers both
+            // cancel-rejection retries and a previously-filled leg reopened by a bust).
+            self.reemit_group_cancels(group_id, ts, false, &mut out)?;
+            return Ok(out);
+        }
+
         let kind = group.kind;
         match kind {
             GroupKind::Oco => {
@@ -463,7 +514,8 @@ impl ContingentOrchestrator {
         let Some(group) = self.groups.get_mut(&group_id) else {
             return Ok(out);
         };
-        if group.status.is_terminal() {
+        let is_dual_fill_cleanup = group.status == GroupStatus::DualFillAnomaly;
+        if group.status.is_terminal() && !is_dual_fill_cleanup {
             return Ok(out);
         }
 
@@ -494,6 +546,11 @@ impl ContingentOrchestrator {
             }
         }
         if !advance {
+            return Ok(out);
+        }
+
+        if is_dual_fill_cleanup {
+            self.reemit_group_cancels(group_id, ts, false, &mut out)?;
             return Ok(out);
         }
 
@@ -682,13 +739,27 @@ impl ContingentOrchestrator {
 
     /// Purges a terminal group and releases all its order-key bindings.
     ///
+    /// For [`GroupStatus::DualFillAnomaly`], purge is rejected with
+    /// [`ContingentError::GroupNotTerminal`] while any bound leg is still open (non-terminal),
+    /// ensuring cancel-rejection follow-up and late-fill reporting remain active until every
+    /// bound leg closes (#160). If a leg's cancel reaches [`ContingentEvent::CancelFailed`]
+    /// during cleanup, the orchestrator will not emit further cancel requests (and
+    /// [`Self::cancel_group`] is a no-op on terminal groups), so the host must cancel or close
+    /// that leg directly before `purge_terminal_group` will succeed.
+    ///
     /// # Errors
     /// Returns [`ContingentError::UnknownGroup`] or [`ContingentError::GroupNotTerminal`].
     pub fn purge_terminal_group(&mut self, group_id: GroupId) -> Result<(), ContingentError> {
         let Some(group) = self.groups.get(&group_id) else {
             return Err(ContingentError::UnknownGroup(group_id));
         };
-        if !group.status.is_terminal() {
+        if !group.status.is_terminal()
+            || (group.status == GroupStatus::DualFillAnomaly
+                && group
+                    .legs
+                    .iter()
+                    .any(|leg| leg.order_key.is_some() && !leg.is_terminal()))
+        {
             return Err(ContingentError::GroupNotTerminal(group_id));
         }
         if let Some(removed) = self.groups.remove(&group_id) {
@@ -763,6 +834,7 @@ impl ContingentOrchestrator {
         &mut self,
         group_id: GroupId,
         ts: Timestamp,
+        retry_failed: bool,
         out: &mut StepOutput,
     ) -> Result<(), ContingentError> {
         let to_cancel: Vec<(usize, LegRole, OrderKey)> = match self.groups.get(&group_id) {
@@ -772,7 +844,7 @@ impl ContingentOrchestrator {
                 .enumerate()
                 .filter_map(|(idx, leg)| {
                     if !leg.is_terminal()
-                        && !leg.cancel_requested
+                        && (!leg.cancel_requested || (retry_failed && leg.cancel_failed))
                         && let Some(key) = leg.order_key
                     {
                         Some((idx, leg.role, key))
@@ -790,6 +862,10 @@ impl ContingentOrchestrator {
         if let Some(group) = self.groups.get_mut(&group_id) {
             for &(idx, _, _) in &to_cancel {
                 let leg = &mut group.legs[idx];
+                if retry_failed && leg.cancel_failed {
+                    leg.cancel_failed = false;
+                    leg.cancel_retry_count = 0;
+                }
                 leg.cancel_requested = true;
                 leg.cancel_pending_observed = false;
                 if leg.cum_at_cancel_request.is_none() {
@@ -859,11 +935,12 @@ impl ContingentOrchestrator {
         };
         if is_dual_fill {
             let order_keys = (leg_a.order_key, leg_b.order_key);
-            // Cancel any leg still open/working (e.g. a partially filled sibling or an
-            // OnFirstFill entry remainder) before transitioning to terminal DualFillAnomaly
-            // (#154). Build cancel ClOrdIds via `reemit_group_cancels` before mutating
-            // `group.status` so an Id error leaves group state untouched.
-            self.reemit_group_cancels(group_id, ts, out)?;
+            // Cancel any leg still open/working (including an OnFirstFill entry remainder or a
+            // leg whose earlier cancel already reached `CancelFailed`) before transitioning to
+            // terminal DualFillAnomaly (#154, #160). Build cancel ClOrdIds via
+            // `reemit_group_cancels` before mutating `group.status` so an Id error leaves group
+            // state untouched.
+            self.reemit_group_cancels(group_id, ts, true, out)?;
             if let Some(group) = self.groups.get_mut(&group_id) {
                 for leg in &mut group.legs {
                     if leg.order_key.is_none() {
@@ -891,7 +968,7 @@ impl ContingentOrchestrator {
                 out.events.push(ContingentEvent::GroupCanceled { group_id });
                 return Ok(());
             }
-            self.reemit_group_cancels(group_id, ts, out)?;
+            self.reemit_group_cancels(group_id, ts, false, out)?;
             return Ok(());
         }
 
@@ -1047,7 +1124,7 @@ impl ContingentOrchestrator {
                 finalize_oto_terminal(group, group_id, out, true);
                 return Ok(());
             }
-            self.reemit_group_cancels(group_id, ts, out)?;
+            self.reemit_group_cancels(group_id, ts, false, out)?;
             return Ok(());
         }
 
@@ -1314,7 +1391,7 @@ impl ContingentOrchestrator {
                 finalize_bracket_terminal(group, group_id, out, true);
                 return Ok(());
             }
-            self.reemit_group_cancels(group_id, ts, out)?;
+            self.reemit_group_cancels(group_id, ts, false, out)?;
             return Ok(());
         }
 
@@ -1442,13 +1519,18 @@ impl ContingentOrchestrator {
                 && sl.has_fill
                 && (oco_policy == OcoCancelPolicy::OnFirstFill
                     || bracket_exits_exceed_entry(&entry, &tp, &sl));
-            // Only suppress the interim `UnprotectedPosition` alert for a pending dual-fill
-            // anomaly when the sibling cancel is actively in flight (not failed) and the entry
-            // is already terminal so `finalize_bracket_terminal` will emit `DualFillAnomaly`
-            // as soon as the cancel resolves (#147, #154).
+            // Suppress the interim `UnprotectedPosition` alert while the bracket is in
+            // `CancelingSibling` or `Degraded` (including when an `OnFirstFill` entry is still
+            // working), as long as the entry has not been busted to zero and no leg cancel has
+            // failed, so teardown resolves cleanly into `DualFillAnomaly` or `GroupCompleted`
+            // without a premature alert (#147, #154, #160).
             let pending_terminal_dual_fill = will_be_dual_fill
-                && group.status == GroupStatus::CancelingSibling
-                && entry.is_terminal()
+                && entry.cum_executed.mantissa() > 0
+                && matches!(
+                    group.status,
+                    GroupStatus::CancelingSibling | GroupStatus::Degraded
+                )
+                && !entry.cancel_failed
                 && !tp.cancel_failed
                 && !sl.cancel_failed;
             let covers_entry = bracket_exits_cover_entry(trigger_policy, &entry, &tp, &sl);
@@ -1470,7 +1552,8 @@ impl ContingentOrchestrator {
                     && let (Some(key), Some(blueprint_qty)) = (leg.order_key, leg.blueprint_qty)
                 {
                     if entry.cum_executed.mantissa() <= 0 {
-                        let over = !pending_terminal_dual_fill && leg.cum_executed.mantissa() > 0;
+                        let over = !pending_terminal_dual_fill
+                            && (leg.cum_executed.mantissa() > 0 || sib.cum_executed.mantissa() > 0);
                         if over {
                             group_still_over_executed = true;
                         }
@@ -1588,6 +1671,19 @@ impl ContingentOrchestrator {
                         ts,
                     });
                 }
+            }
+            // If both exits are already terminal (skipped by the resize loop above) while a
+            // working `OnFirstFill` entry's cancel has reached `CancelFailed` and aggregate exits
+            // exceed the entry, report over-execution immediately instead of waiting indefinitely
+            // for finalization (#160).
+            if !group_still_over_executed
+                && entry.cancel_failed
+                && !entry.is_terminal()
+                && tp.is_terminal()
+                && sl.is_terminal()
+                && bracket_exits_exceed_entry(&entry, &tp, &sl)
+            {
+                group_still_over_executed = true;
             }
             if group_still_over_executed {
                 if let Some(entry_key) = entry.order_key

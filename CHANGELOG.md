@@ -2,6 +2,21 @@
 
 All notable changes to `ordstate` are documented in this file.
 
+## [Unreleased]
+
+### Fixed
+- **`ordstate-core` (#161)**:
+  - Unified the conflicting zero-leaves guard in `apply_correction_reported_status` across missing, active, `Filled` (`'2'`), and unknown (`'Z'`) statuses when `eff_cum < order_qty`, emitting `ReconciliationRequired(ConflictingCorrection)` and blocking premature `ClientPurge`.
+  - Latched `history_incomplete` and cutover metadata before computing `AllOrNonePartialClosure` on authoritative snapshots so the check sees the snapshot's `cum_accounted`.
+  - Deduplicated `AllOrNonePartialClosure` on `LateFillAfterClose` when effective cumulative quantity does not change, accounting for ledger-eviction-induced `history_incomplete` before comparing.
+  - Stabilized `OrderView.leaves_qty` to a single scale (`max(acct_qty_scale, accepted_qty_scale)`) across closed, `reported_leaves`, and computed branches.
+  - Tracked a dedicated `cum_baseline_reset_boundary` on `OrderState` so delayed fills after a baseline-resetting replace are compared against the reset boundary even after later non-reset restatements/replaces. Without observation boundaries, boundaryless late pre-reset fills (`#155` item 5) and boundaryless post-reset fills without `reported_cum` (`#161` item 5) are indistinguishable; we preserve the `#155` baseline adjustment so a boundaryless late pre-reset bust does not leave a permanent un-clearable `Gap`, while flagging `ReconciliationRequired(ConflictingCorrection)` and `needs_reconciliation = true` whenever busting or correcting an ambiguously attributed fill shrinks `cum_baseline`.
+- **`ordstate-contingent` (#160)**:
+  - Kept `DualFillAnomaly` groups active for cancel-rejection follow-up (`CancelRejected` + bounded retries up to `CancelFailed`) and post-anomaly fill reporting, and protected them from `purge_terminal_group` while any bound leg remains open.
+  - Re-emitted `CancelOrder` at `DualFillAnomaly` for still-working legs whose earlier cancel had already reached `CancelFailed`.
+  - Reported `UnprotectedPosition` when an already-`Filled` exit over-executes after an entry bust to zero and the sibling cancel fails, and when an `OnFirstFill` working-entry cancel fails while both exits are terminal with `exits > entry`.
+  - Suppressed interim `UnprotectedPosition` for `Degraded` brackets and working-entry `CancelingSibling` brackets while no leg cancel has failed.
+
 ## [1.3.0] - 2026-12-11
 
 Feature, hardening, and polyglot parity release on **C ABI `1.0`** and **Replay Schema `v4`** (MSRV **Rust `1.90.0`**), resolving **#50–#158** across every crate and binding.

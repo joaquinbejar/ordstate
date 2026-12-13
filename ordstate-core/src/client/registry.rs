@@ -1204,6 +1204,7 @@ impl ClientRegistry {
             active_cl_ord_id: cl_ord_id,
             active_venue_order_id: None,
             cum_baseline: RawQty::ZERO,
+            cum_baseline_reset_boundary: None,
             user_data,
         };
 
@@ -1946,6 +1947,7 @@ impl ClientRegistry {
 
         let acct_q_scale = order.acct_qty_scale;
         let acct_p_scale = order.acct_price_scale;
+        let (prev_eff_cum, _) = order.client_effective_quantities();
         let mut preferred_q_scale = preferred_acct_qty_scale(acct_q_scale, last_qty.as_qty());
         if let Some(rc) = rc_eligible {
             preferred_q_scale = preferred_acct_qty_scale(preferred_q_scale, rc);
@@ -2256,7 +2258,19 @@ impl ClientRegistry {
                 order_key: key,
                 exec_id,
             })?;
-            maybe_push_aon_partial_closure(key, &next, &mut staged)?;
+            if self.ledger.will_latch_history_incomplete_on_exec(key) {
+                next.history_incomplete = true;
+            }
+            let (new_eff_cum, _) = next.client_effective_quantities();
+            if scaled_cmp_i64(
+                prev_eff_cum.get(),
+                acct_q_scale,
+                new_eff_cum.get(),
+                next.acct_qty_scale,
+            ) != Ordering::Equal
+            {
+                maybe_push_aon_partial_closure(key, &next, &mut staged)?;
+            }
         }
 
         let preflight_hit =
@@ -2312,19 +2326,21 @@ impl ClientRegistry {
                         if er.evicted_self {
                             next.history_incomplete = true;
                         }
-                        // Attribute a fill to the pre-reset cumulative baseline only when it is
-                        // NOT provably post-reset by observation boundary relative to the terms
-                        // watermark (set by `OnReplaced { resets_cum_baseline: true }`), still
-                        // fits within the pre-reset baseline deficit, and does not report a
-                        // post-reset cumulative total above the baseline (#155, #158).
-                        // When no comparable boundary is available, fall back conservatively to
-                        // the deficit + reported_cum check so boundaryless pre-reset backfills
-                        // continue to reconcile cleanly on bust.
+                        // Attribute a fill arriving after `OnReplaced { resets_cum_baseline: true }`
+                        // to the pre-reset cumulative baseline when it is NOT provably post-reset
+                        // relative to the dedicated `cum_baseline_reset_boundary` (independent of
+                        // later non-reset restatements/replaces), still fits within the pre-reset
+                        // baseline deficit, and does not report a post-reset cumulative total above
+                        // the baseline (#155, #158, #161).
+                        // Without comparable observation boundaries, boundaryless late pre-reset
+                        // fills and post-reset fills without `reported_cum` are indistinguishable;
+                        // we keep the `#155` default so boundaryless late pre-reset busts do not
+                        // leave a permanent un-clearable `Gap`.
                         let provably_post_reset = matches!(
-                            (next.last_terms_boundary, obs_boundary),
-                            (Some(tb), Some(ob))
+                            (next.cum_baseline_reset_boundary, obs_boundary),
+                            (Some(rb), Some(ob))
                                 if matches!(
-                                    ob.cmp_in_epoch(tb),
+                                    ob.cmp_in_epoch(rb),
                                     Some(Ordering::Greater | Ordering::Equal)
                                 )
                         );
@@ -2333,7 +2349,15 @@ impl ClientRegistry {
                             && next.cum_accounted <= next.cum_baseline
                             && rescaled_rc.is_none_or(|rc| rc <= next.cum_baseline)
                         {
-                            self.ledger.mark_exec_in_baseline(er.slot);
+                            let provably_pre_reset = matches!(
+                                (next.cum_baseline_reset_boundary, obs_boundary),
+                                (Some(rb), Some(ob)) if ob.cmp_in_epoch(rb) == Some(Ordering::Less)
+                            );
+                            if provably_pre_reset {
+                                self.ledger.mark_exec_in_baseline(er.slot);
+                            } else {
+                                self.ledger.mark_exec_in_baseline_ambiguous(er.slot);
+                            }
                         }
                     }
                     Err(_) => {
@@ -2821,6 +2845,7 @@ impl ClientRegistry {
                     }
                     if resets_cum_baseline {
                         next.cum_baseline = next.cum_reported.max(next.cum_accounted);
+                        next.cum_baseline_reset_boundary = obs_boundary;
                         baseline_reset = true;
                     }
                     if res_expire != next.expire_at {
@@ -3614,6 +3639,8 @@ impl ClientRegistry {
         let was_closed = next.closure.is_closed();
         let prev_missing_orig = missing_qty_raw(next.cum_reported, next.cum_accounted);
         let in_baseline = self.ledger.is_exec_in_baseline(exec_slot);
+        let ambiguous_baseline = self.ledger.is_exec_baseline_ambiguous(exec_slot);
+        let prev_cum_baseline_orig = next.cum_baseline;
 
         let wm = compare_watermark(next.last_lifecycle_boundary, obs_boundary);
         let terms_wm = compare_watermark(next.last_terms_boundary, obs_boundary);
@@ -3768,6 +3795,25 @@ impl ClientRegistry {
             reported_leaves,
             &mut staged,
         )?;
+        let prev_cum_baseline = prev_cum_baseline_orig.checked_widen(q_delta)?;
+        if ambiguous_baseline && in_baseline && next.cum_baseline < prev_cum_baseline {
+            next.needs_reconciliation = true;
+            let already_flagged = staged.iter().any(|o| {
+                matches!(
+                    o,
+                    ClientOutput::ReconciliationRequired {
+                        reason: ReconcileReason::ConflictingCorrection,
+                        ..
+                    }
+                )
+            });
+            if !already_flagged {
+                staged.push(ClientOutput::ReconciliationRequired {
+                    order_key: key,
+                    reason: ReconcileReason::ConflictingCorrection,
+                })?;
+            }
+        }
         let (new_eff_cum, _) = next.client_effective_quantities();
         let eff_cum_changed = scaled_cmp_i64(
             prev_eff_cum.get(),
@@ -3984,6 +4030,8 @@ impl ClientRegistry {
 
         let prev_missing_orig = missing_qty_raw(next_orig.cum_reported, next_orig.cum_accounted);
         let in_baseline = self.ledger.is_exec_in_baseline(exec_slot);
+        let ambiguous_baseline = self.ledger.is_exec_baseline_ambiguous(exec_slot);
+        let prev_cum_baseline_orig = next_orig.cum_baseline;
 
         let apply_delta_to_cum_reported = (wm == WatermarkOrder::ApplyFull
             && reported_cum.is_none())
@@ -4169,6 +4217,25 @@ impl ClientRegistry {
             reported_leaves,
             &mut staged,
         )?;
+        let prev_cum_baseline = prev_cum_baseline_orig.checked_widen(q_delta)?;
+        if ambiguous_baseline && in_baseline && next.cum_baseline < prev_cum_baseline {
+            next.needs_reconciliation = true;
+            let already_flagged = staged.iter().any(|o| {
+                matches!(
+                    o,
+                    ClientOutput::ReconciliationRequired {
+                        reason: ReconcileReason::ConflictingCorrection,
+                        ..
+                    }
+                )
+            });
+            if !already_flagged {
+                staged.push(ClientOutput::ReconciliationRequired {
+                    order_key: key,
+                    reason: ReconcileReason::ConflictingCorrection,
+                })?;
+            }
+        }
         let (new_eff_cum, _) = next.client_effective_quantities();
         let eff_cum_changed = scaled_cmp_i64(
             prev_eff_cum.get(),
@@ -4743,6 +4810,27 @@ impl ClientRegistry {
         next.reported_leaves = snap_leaves;
         next.reported_avg_px = snapshot.avg_px;
 
+        // Anchor cutover / unbounded_anchor & latch history_incomplete before computing
+        // post-snapshot effective quantities so AON partial-closure checks see the snapshot's
+        // authoritative cum_accounted rather than stale pre-snapshot cum_executed (#161).
+        if let Some(b) = snapshot.obs_boundary {
+            next.cutover = Some(b);
+            next.unbounded_anchor = false;
+            next.export_boundary_uncertified = false;
+            next.last_exec_boundary = Some(b);
+            next.last_snapshot_boundary = Some(b);
+            next.last_lifecycle_boundary = Some(b);
+            next.last_terms_boundary = Some(b);
+        } else {
+            next.unbounded_anchor = true;
+            next.export_boundary_uncertified = true;
+            if cutover_proven {
+                next.cutover = None;
+            }
+        }
+        next.history_incomplete = true;
+        next.needs_reconciliation = preserved_unmatched_pending;
+
         let closed_now = snapshot.closure.is_closed() && !was_closed_venue;
         let (new_eff_cum, _) = next.client_effective_quantities();
         let eff_cum_changed = scaled_cmp_i64(
@@ -4761,25 +4849,6 @@ impl ClientRegistry {
         if closed_now || eff_cum_changed || order_qty_changed || aon_learned {
             maybe_push_aon_partial_closure(key, &next, &mut staged)?;
         }
-
-        // Anchor cutover / unbounded_anchor & latch history_incomplete.
-        if let Some(b) = snapshot.obs_boundary {
-            next.cutover = Some(b);
-            next.unbounded_anchor = false;
-            next.export_boundary_uncertified = false;
-            next.last_exec_boundary = Some(b);
-            next.last_snapshot_boundary = Some(b);
-            next.last_lifecycle_boundary = Some(b);
-            next.last_terms_boundary = Some(b);
-        } else {
-            next.unbounded_anchor = true;
-            next.export_boundary_uncertified = true;
-            if cutover_proven {
-                next.cutover = None;
-            }
-        }
-        next.history_incomplete = true;
-        next.needs_reconciliation = preserved_unmatched_pending;
 
         if preserved_unmatched_pending {
             staged.push(ClientOutput::QueryOrder {
@@ -5077,6 +5146,7 @@ impl ClientRegistry {
             active_cl_ord_id: active_cl,
             active_venue_order_id: venue_order_id,
             cum_baseline: RawQty::ZERO,
+            cum_baseline_reset_boundary: None,
             user_data,
         };
 
@@ -5244,115 +5314,91 @@ fn apply_correction_reported_status(
     reported_leaves: Option<Qty>,
     staged: &mut StagedOutputs<ClientOutput>,
 ) -> Result<(bool, bool), OrdstateError> {
-    let Some(rs) = reported_status else {
-        if wm != WatermarkOrder::Stale
-            && !next.closure.is_closed()
-            && reported_leaves.is_some_and(|rl| rl.mantissa() == 0)
-        {
-            let (eff_cum, _) = next.client_effective_quantities();
-            let not_filled = scaled_cmp_i64(
-                eff_cum.get(),
-                next.acct_qty_scale,
-                next.order_qty.get(),
-                next.accepted_qty_scale,
-            ) == Ordering::Less;
-            if not_filled {
-                if next.reported_leaves == Some(RawQty::ZERO) {
-                    next.reported_leaves = None;
+    let mut had_pc = false;
+    let mut had_pr = false;
+    if let Some(rs) = reported_status {
+        match rs.to_ord_status() {
+            None => {
+                staged.push(ClientOutput::UnsupportedStatus {
+                    order_key: key,
+                    fix_byte: rs.fix_byte(),
+                })?;
+            }
+            Some(OrdStatus::Canceled | OrdStatus::Expired | OrdStatus::Rejected)
+                if wm != WatermarkOrder::Stale && !next.closure.is_closed() =>
+            {
+                let new_closure = match rs.to_ord_status() {
+                    Some(OrdStatus::Canceled) => ClosureState::Canceled,
+                    Some(OrdStatus::Expired) => ClosureState::Expired,
+                    _ => ClosureState::Rejected,
+                };
+                had_pc = next.pending_cancel.take().is_some();
+                had_pr = next.pending_replace.take().is_some();
+                next.closure = new_closure;
+                next.closure_source = Some(ClosureSource::VenueFact);
+                if next.expire_at.is_some() {
+                    staged.push(ClientOutput::CancelTimer {
+                        order_key: key,
+                        deadline_rev: next.deadline_rev,
+                    })?;
                 }
+                staged.push(ClientOutput::OrderClosed {
+                    order_key: key,
+                    closure: new_closure,
+                    closure_source: ClosureSource::VenueFact,
+                })?;
+            }
+            Some(OrdStatus::New | OrdStatus::PartiallyFilled)
+                if wm == WatermarkOrder::ApplyFull
+                    && next.closure.is_closed()
+                    && reported_leaves.is_some_and(|rl| rl.mantissa() > 0) =>
+            {
+                next.closure = ClosureState::Open;
+                next.closure_source = None;
                 next.needs_reconciliation = true;
                 staged.push(ClientOutput::ReconciliationRequired {
                     order_key: key,
-                    reason: ReconcileReason::ConflictingCorrection,
+                    reason: ReconcileReason::UnexpectedFactOnClosed,
                 })?;
+                if let Some(exp) = next.expire_at {
+                    next.deadline_rev = next.deadline_rev.checked_next()?;
+                    staged.push(ClientOutput::ScheduleTimer {
+                        order_key: key,
+                        deadline_rev: next.deadline_rev,
+                        expire_at: exp,
+                    })?;
+                }
             }
+            _ => {}
         }
-        return Ok((false, false));
-    };
-    let mut had_pc = false;
-    let mut had_pr = false;
-    match rs.to_ord_status() {
-        None => {
-            staged.push(ClientOutput::UnsupportedStatus {
-                order_key: key,
-                fix_byte: rs.fix_byte(),
-            })?;
-        }
-        Some(OrdStatus::Canceled | OrdStatus::Expired | OrdStatus::Rejected)
-            if wm != WatermarkOrder::Stale && !next.closure.is_closed() =>
+    }
+
+    // Any non-closing correction/bust with zero leaves while effective cum < order_qty
+    // (including missing status, active statuses, `Filled`, or an unknown status byte)
+    // contradicts the order quantity and must not mark an open order as purgeable (#153, #157, #161).
+    if wm != WatermarkOrder::Stale
+        && !next.closure.is_closed()
+        && reported_leaves.is_some_and(|rl| rl.mantissa() == 0)
+    {
+        let (eff_cum, _) = next.client_effective_quantities();
+        if scaled_cmp_i64(
+            eff_cum.get(),
+            next.acct_qty_scale,
+            next.order_qty.get(),
+            next.accepted_qty_scale,
+        ) == Ordering::Less
         {
-            let new_closure = match rs.to_ord_status() {
-                Some(OrdStatus::Canceled) => ClosureState::Canceled,
-                Some(OrdStatus::Expired) => ClosureState::Expired,
-                _ => ClosureState::Rejected,
-            };
-            had_pc = next.pending_cancel.take().is_some();
-            had_pr = next.pending_replace.take().is_some();
-            next.closure = new_closure;
-            next.closure_source = Some(ClosureSource::VenueFact);
-            if next.expire_at.is_some() {
-                staged.push(ClientOutput::CancelTimer {
-                    order_key: key,
-                    deadline_rev: next.deadline_rev,
-                })?;
+            if next.reported_leaves == Some(RawQty::ZERO) {
+                next.reported_leaves = None;
             }
-            staged.push(ClientOutput::OrderClosed {
-                order_key: key,
-                closure: new_closure,
-                closure_source: ClosureSource::VenueFact,
-            })?;
-        }
-        Some(OrdStatus::New | OrdStatus::PartiallyFilled)
-            if wm == WatermarkOrder::ApplyFull
-                && next.closure.is_closed()
-                && reported_leaves.is_some_and(|rl| rl.mantissa() > 0) =>
-        {
-            next.closure = ClosureState::Open;
-            next.closure_source = None;
             next.needs_reconciliation = true;
             staged.push(ClientOutput::ReconciliationRequired {
                 order_key: key,
-                reason: ReconcileReason::UnexpectedFactOnClosed,
+                reason: ReconcileReason::ConflictingCorrection,
             })?;
-            if let Some(exp) = next.expire_at {
-                next.deadline_rev = next.deadline_rev.checked_next()?;
-                staged.push(ClientOutput::ScheduleTimer {
-                    order_key: key,
-                    deadline_rev: next.deadline_rev,
-                    expire_at: exp,
-                })?;
-            }
         }
-        Some(
-            OrdStatus::New
-            | OrdStatus::PartiallyFilled
-            | OrdStatus::PendingNew
-            | OrdStatus::PendingCancel
-            | OrdStatus::PendingReplace,
-        ) if wm != WatermarkOrder::Stale
-            && !next.closure.is_closed()
-            && reported_leaves.is_some_and(|rl| rl.mantissa() == 0) =>
-        {
-            let (eff_cum, _) = next.client_effective_quantities();
-            if scaled_cmp_i64(
-                eff_cum.get(),
-                next.acct_qty_scale,
-                next.order_qty.get(),
-                next.accepted_qty_scale,
-            ) == Ordering::Less
-            {
-                if next.reported_leaves == Some(RawQty::ZERO) {
-                    next.reported_leaves = None;
-                }
-                next.needs_reconciliation = true;
-                staged.push(ClientOutput::ReconciliationRequired {
-                    order_key: key,
-                    reason: ReconcileReason::ConflictingCorrection,
-                })?;
-            }
-        }
-        _ => {}
     }
+
     Ok((had_pc, had_pr))
 }
 

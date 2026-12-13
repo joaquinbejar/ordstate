@@ -482,6 +482,7 @@ mod tests {
             active_cl_ord_id: ClOrdId::try_new(b"ORD-1").expect("valid"),
             active_venue_order_id: None,
             cum_baseline: RawQty::ZERO,
+            cum_baseline_reset_boundary: None,
             user_data: UserData(0),
         }
     }

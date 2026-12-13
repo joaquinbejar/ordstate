@@ -361,6 +361,9 @@ pub enum ContingentEvent {
     },
     /// Both legs of an OCO pair (standalone or Bracket exits) recorded fills before
     /// sibling cancellation could take effect. The host/risk engine must intervene.
+    ///
+    /// May be emitted again if a still-working OCO leg records additional executions while
+    /// post-anomaly cancellation cleanup is in flight (#160).
     DualFillAnomaly {
         /// Affected group.
         group_id: GroupId,
@@ -391,7 +394,9 @@ pub enum ContingentEvent {
     },
     /// Cancel retries for an open leg reached the configured maximum (`max_cancel_retries`)
     /// without terminating the leg. No further automatic cancel requests will be emitted;
-    /// the host/risk engine must intervene.
+    /// the host/risk engine must intervene by canceling or closing the leg directly (and for
+    /// a group in [`GroupStatus::DualFillAnomaly`], [`crate::ContingentOrchestrator::purge_terminal_group`]
+    /// will continue returning `GroupNotTerminal` until every bound leg is closed).
     CancelFailed {
         /// Affected group.
         group_id: GroupId,
