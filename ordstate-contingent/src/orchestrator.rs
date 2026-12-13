@@ -21,8 +21,8 @@ use crate::types::{
 #[derive(Debug, Clone)]
 pub struct ContingentOrchestrator {
     id_prefix: Option<String>,
-    next_group_id: u64,
-    next_cancel_seq: u64,
+    next_group_id: Option<u64>,
+    next_cancel_seq: Option<u64>,
     max_cancel_retries: u32,
     groups: BTreeMap<GroupId, ContingentGroup>,
     order_to_group: BTreeMap<OrderKey, (GroupId, LegRole)>,
@@ -41,8 +41,8 @@ impl ContingentOrchestrator {
     pub const fn new() -> Self {
         Self {
             id_prefix: None,
-            next_group_id: 1,
-            next_cancel_seq: 1,
+            next_group_id: Some(1),
+            next_cancel_seq: Some(1),
             max_cancel_retries: DEFAULT_MAX_CANCEL_RETRIES,
             groups: BTreeMap::new(),
             order_to_group: BTreeMap::new(),
@@ -54,14 +54,15 @@ impl ContingentOrchestrator {
     ///
     /// # Errors
     /// Returns [`ContingentError::Id`] if `prefix` is empty or exceeds
-    /// [`MAX_ORCHESTRATOR_PREFIX_LEN`] bytes (leaving room for `-rpl-g{u64}-{u64}`).
+    /// [`MAX_ORCHESTRATOR_PREFIX_LEN`] bytes (leaving room for `-cxl-g{u64}-{u64}` and
+    /// `-rpl-g{u64}-{u64}`).
     pub fn with_id_prefix(prefix: impl Into<String>) -> Result<Self, ContingentError> {
         let prefix = prefix.into();
         validate_orchestrator_prefix(&prefix)?;
         Ok(Self {
             id_prefix: Some(prefix),
-            next_group_id: 1,
-            next_cancel_seq: 1,
+            next_group_id: Some(1),
+            next_cancel_seq: Some(1),
             max_cancel_retries: DEFAULT_MAX_CANCEL_RETRIES,
             groups: BTreeMap::new(),
             order_to_group: BTreeMap::new(),
@@ -73,13 +74,14 @@ impl ContingentOrchestrator {
     ///
     /// # Errors
     /// Returns [`ContingentError::Id`] if `config.id_prefix` is empty or exceeds
-    /// [`MAX_ORCHESTRATOR_PREFIX_LEN`] bytes (leaving room for `-rpl-g{u64}-{u64}`).
+    /// [`MAX_ORCHESTRATOR_PREFIX_LEN`] bytes (leaving room for `-cxl-g{u64}-{u64}` and
+    /// `-rpl-g{u64}-{u64}`).
     pub fn with_config(config: OrchestratorConfig) -> Result<Self, ContingentError> {
         validate_orchestrator_prefix(&config.id_prefix)?;
         Ok(Self {
             id_prefix: Some(config.id_prefix),
-            next_group_id: config.next_group_id.max(1),
-            next_cancel_seq: config.next_cancel_seq.max(1),
+            next_group_id: config.next_group_id.map(|v| v.max(1)),
+            next_cancel_seq: config.next_cancel_seq.map(|v| v.max(1)),
             max_cancel_retries: config.max_cancel_retries,
             groups: BTreeMap::new(),
             order_to_group: BTreeMap::new(),
@@ -87,6 +89,8 @@ impl ContingentOrchestrator {
     }
 
     /// Exports the current prefix and sequence counters for persistence across restarts.
+    ///
+    /// An exhausted counter is exported as `None`, distinct from an unused `Some(u64::MAX)`.
     #[must_use]
     pub fn config(&self) -> OrchestratorConfig {
         OrchestratorConfig {
@@ -140,8 +144,9 @@ impl ContingentOrchestrator {
     /// Registers a **One-Cancels-Other (OCO)** group over two already-submitted sibling orders.
     ///
     /// # Errors
-    /// Returns [`ContingentError::DuplicateLegKey`] if `leg_a == leg_b`, or
-    /// [`ContingentError::OrderAlreadyBound`] if either key is already owned by another group.
+    /// Returns [`ContingentError::DuplicateLegKey`] if `leg_a == leg_b`,
+    /// [`ContingentError::OrderAlreadyBound`] if either key is already owned by another group,
+    /// or [`ContingentError::CounterExhausted`] if the `group_id` counter is exhausted.
     pub fn register_oco(
         &mut self,
         leg_a: OrderKey,
@@ -154,7 +159,7 @@ impl ContingentOrchestrator {
         self.ensure_unbound(leg_a)?;
         self.ensure_unbound(leg_b)?;
 
-        let id = self.alloc_group_id();
+        let id = self.alloc_group_id()?;
         let group = ContingentGroup {
             id,
             kind: GroupKind::Oco,
@@ -177,7 +182,8 @@ impl ContingentOrchestrator {
     /// and an armed `child_spec` blueprint.
     ///
     /// # Errors
-    /// Returns [`ContingentError::OrderAlreadyBound`] if `entry_key` is already bound.
+    /// Returns [`ContingentError::OrderAlreadyBound`] if `entry_key` is already bound, or
+    /// [`ContingentError::CounterExhausted`] if the `group_id` counter is exhausted.
     pub fn register_oto(
         &mut self,
         entry_key: OrderKey,
@@ -186,7 +192,7 @@ impl ContingentOrchestrator {
     ) -> Result<GroupId, ContingentError> {
         self.ensure_unbound(entry_key)?;
 
-        let id = self.alloc_group_id();
+        let id = self.alloc_group_id()?;
         let group = ContingentGroup {
             id,
             kind: GroupKind::Oto,
@@ -208,7 +214,8 @@ impl ContingentOrchestrator {
     /// armed exit blueprints (`take_profit` and `stop_loss`) linked as an OCO pair once triggered.
     ///
     /// # Errors
-    /// Returns [`ContingentError::OrderAlreadyBound`] if `entry_key` is already bound.
+    /// Returns [`ContingentError::OrderAlreadyBound`] if `entry_key` is already bound, or
+    /// [`ContingentError::CounterExhausted`] if the `group_id` counter is exhausted.
     pub fn register_bracket(
         &mut self,
         entry_key: OrderKey,
@@ -219,7 +226,7 @@ impl ContingentOrchestrator {
     ) -> Result<GroupId, ContingentError> {
         self.ensure_unbound(entry_key)?;
 
-        let id = self.alloc_group_id();
+        let id = self.alloc_group_id()?;
         let group = ContingentGroup {
             id,
             kind: GroupKind::Bracket,
@@ -300,15 +307,17 @@ impl ContingentOrchestrator {
         let Some(group) = self.groups.get_mut(&group_id) else {
             return Ok(out);
         };
-        let is_dual_fill_cleanup = group.status == GroupStatus::DualFillAnomaly;
-        if group.status.is_terminal() && !is_dual_fill_cleanup {
-            return Ok(out);
-        }
+        let prev_status = group.status;
+        let is_dual_fill_cleanup = prev_status == GroupStatus::DualFillAnomaly;
+        let is_other_terminal = prev_status.is_terminal() && !is_dual_fill_cleanup;
 
         // Update tracked leg state from the authoritative OrderView.
         let mut prev_cum = Qty::ZERO;
+        let mut prev_terminal = false;
+        let mut new_terminal = false;
         if let Some(leg) = group.legs.iter_mut().find(|l| l.role == role) {
             prev_cum = leg.cum_executed;
+            prev_terminal = leg.is_terminal();
             leg.cum_executed = view.cum_executed;
             leg.active_display_qty = view.display_qty;
             leg.active_min_qty = view.min_qty;
@@ -333,11 +342,12 @@ impl ContingentOrchestrator {
                     leg.is_closed = false;
                 }
             }
+            new_terminal = leg.is_terminal();
             // Clear the cancel latch only after a pending cancel has actually been observed
             // in flight for this request and has then disappeared (e.g. CancelReject or
             // SendFailed), even if a partial fill coalesced into the same update, and respect
             // the configured retry cap.
-            if leg.cancel_requested && !leg.is_terminal() {
+            if !is_other_terminal && leg.cancel_requested && !leg.is_terminal() {
                 if view.has_pending_cancel {
                     leg.cancel_pending_observed = true;
                 } else if leg.cancel_pending_observed {
@@ -373,7 +383,7 @@ impl ContingentOrchestrator {
             //   invalidate the optimistic `synced_qty` back to `view.order_qty`, emit
             //   `ResizeRejected` (for bounded retry) or `ResizeFailed` when retries are
             //   exhausted.
-            if !is_dual_fill_cleanup && !leg.is_terminal() {
+            if !prev_status.is_terminal() && !leg.is_terminal() {
                 if let Some(req_qty) = leg.resize_requested_qty {
                     if view.has_pending_replace {
                         leg.resize_pending_observed = true;
@@ -429,6 +439,150 @@ impl ContingentOrchestrator {
                     leg.synced_qty = Some(nz);
                 }
             }
+        }
+
+        if is_other_terminal {
+            // Handle post-terminal trade busts or late fills on `Completed`, `Canceled`, or
+            // `UnprotectedPosition` groups while still tracked before purge (#168).
+            let cum_changed = qty_ne_raw(
+                view.cum_executed.mantissa(),
+                view.cum_executed.scale(),
+                prev_cum.mantissa(),
+                prev_cum.scale(),
+            );
+            let reopened = prev_terminal && !new_terminal;
+            if !cum_changed && !reopened {
+                return Ok(out);
+            }
+            let kind = group.kind;
+            // Check if a late fill on an OCO/Bracket sibling turned the group into a dual fill
+            // using the policy-aware dual-fill predicate.
+            let dual_fill_keys = match kind {
+                GroupKind::Oco => {
+                    let a = group.legs[0];
+                    let b = group.legs[1];
+                    if is_oco_dual_fill(group.oco_policy, &a, &b) {
+                        a.order_key.zip(b.order_key)
+                    } else {
+                        None
+                    }
+                }
+                GroupKind::Bracket => {
+                    let entry = group.legs[0];
+                    let tp = group.legs[1];
+                    let sl = group.legs[2];
+                    let is_dual = is_oco_dual_fill(group.oco_policy, &tp, &sl)
+                        || (tp.has_fill
+                            && sl.has_fill
+                            && bracket_exits_exceed_entry(&entry, &tp, &sl));
+                    if is_dual {
+                        tp.order_key.zip(sl.order_key)
+                    } else {
+                        None
+                    }
+                }
+                GroupKind::Oto => None,
+            };
+            if let Some((leg_a, leg_b)) = dual_fill_keys {
+                self.reemit_group_cancels(group_id, ts, true, &mut out)?;
+                if let Some(g) = self.groups.get_mut(&group_id) {
+                    g.status = GroupStatus::DualFillAnomaly;
+                }
+                out.events.push(ContingentEvent::DualFillAnomaly {
+                    group_id,
+                    leg_a,
+                    leg_b,
+                });
+                return Ok(out);
+            }
+
+            // If all legs are terminal and full coverage (or a zero-fill flat state) is
+            // restored, transition cleanly back to `Completed` / `Canceled` instead of emitting
+            // a spurious `UnprotectedPosition`.
+            let all_terminal = group.legs.iter().all(LegState::is_terminal);
+            if all_terminal {
+                let restored_status = match kind {
+                    GroupKind::Oto => {
+                        let entry = group.legs[0];
+                        let child = group.legs[1];
+                        if !entry.has_fill && !child.has_fill {
+                            Some(GroupStatus::Canceled)
+                        } else if child.has_fill
+                            && oto_child_covers_entry(group.trigger_policy, &entry, &child)
+                        {
+                            Some(GroupStatus::Completed)
+                        } else {
+                            None
+                        }
+                    }
+                    GroupKind::Bracket => {
+                        let entry = group.legs[0];
+                        let tp = group.legs[1];
+                        let sl = group.legs[2];
+                        if !entry.has_fill && !tp.has_fill && !sl.has_fill {
+                            Some(GroupStatus::Canceled)
+                        } else if (tp.has_fill || sl.has_fill)
+                            && bracket_exits_cover_entry(group.trigger_policy, &entry, &tp, &sl)
+                        {
+                            Some(GroupStatus::Completed)
+                        } else {
+                            None
+                        }
+                    }
+                    GroupKind::Oco => {
+                        let a = group.legs[0];
+                        let b = group.legs[1];
+                        if prev_status == GroupStatus::UnprotectedPosition {
+                            if !a.has_fill && !b.has_fill {
+                                Some(GroupStatus::Canceled)
+                            } else if a.is_filled || b.is_filled {
+                                Some(GroupStatus::Completed)
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    }
+                };
+                if let Some(new_status) = restored_status {
+                    group.over_exec_notified_qty = None;
+                    if prev_status != new_status {
+                        group.status = new_status;
+                        match new_status {
+                            GroupStatus::Completed => {
+                                out.events
+                                    .push(ContingentEvent::GroupCompleted { group_id });
+                            }
+                            GroupStatus::Canceled => {
+                                out.events.push(ContingentEvent::GroupCanceled { group_id });
+                            }
+                            _ => {}
+                        }
+                    }
+                    return Ok(out);
+                }
+            }
+
+            // Exposure is uncovered (or a leg was reopened while `Completed`/`Canceled`).
+            if matches!(prev_status, GroupStatus::Completed | GroupStatus::Canceled) || cum_changed
+            {
+                let (alert_key, alert_qty) = match kind {
+                    GroupKind::Oto | GroupKind::Bracket => (
+                        group.legs[0].order_key.unwrap_or(order_key),
+                        group.legs[0].cum_executed,
+                    ),
+                    GroupKind::Oco => (order_key, view.cum_executed),
+                };
+                group.status = GroupStatus::UnprotectedPosition;
+                group.over_exec_notified_qty = Some(alert_qty);
+                out.events.push(ContingentEvent::UnprotectedPosition {
+                    group_id,
+                    entry_key: alert_key,
+                    executed_qty: alert_qty,
+                });
+            }
+            return Ok(out);
         }
 
         if is_dual_fill_cleanup {
@@ -739,11 +893,11 @@ impl ContingentOrchestrator {
 
     /// Purges a terminal group and releases all its order-key bindings.
     ///
-    /// For [`GroupStatus::DualFillAnomaly`], purge is rejected with
-    /// [`ContingentError::GroupNotTerminal`] while any bound leg is still open (non-terminal),
-    /// ensuring cancel-rejection follow-up and late-fill reporting remain active until every
-    /// bound leg closes (#160). If a leg's cancel reaches [`ContingentEvent::CancelFailed`]
-    /// during cleanup, the orchestrator will not emit further cancel requests (and
+    /// Purge is rejected with [`ContingentError::GroupNotTerminal`] while the group is not in a
+    /// terminal status OR while any bound leg is still open (non-terminal) — for example during
+    /// [`GroupStatus::DualFillAnomaly`] cleanup (#160) or after a post-terminal trade bust
+    /// reopens a leg (#168). If a leg's cancel reaches [`ContingentEvent::CancelFailed`] during
+    /// cleanup, the orchestrator will not emit further cancel requests (and
     /// [`Self::cancel_group`] is a no-op on terminal groups), so the host must cancel or close
     /// that leg directly before `purge_terminal_group` will succeed.
     ///
@@ -754,11 +908,10 @@ impl ContingentOrchestrator {
             return Err(ContingentError::UnknownGroup(group_id));
         };
         if !group.status.is_terminal()
-            || (group.status == GroupStatus::DualFillAnomaly
-                && group
-                    .legs
-                    .iter()
-                    .any(|leg| leg.order_key.is_some() && !leg.is_terminal()))
+            || group
+                .legs
+                .iter()
+                .any(|leg| leg.order_key.is_some() && !leg.is_terminal())
         {
             return Err(ContingentError::GroupNotTerminal(group_id));
         }
@@ -772,10 +925,13 @@ impl ContingentOrchestrator {
         Ok(())
     }
 
-    fn alloc_group_id(&mut self) -> GroupId {
-        let id = GroupId(self.next_group_id);
-        self.next_group_id = self.next_group_id.saturating_add(1);
-        id
+    fn alloc_group_id(&mut self) -> Result<GroupId, ContingentError> {
+        let (raw_id, next) =
+            reserve_seq_range(self.next_group_id, 1).ok_or(ContingentError::CounterExhausted {
+                counter: "group_id",
+            })?;
+        self.next_group_id = next;
+        Ok(GroupId(raw_id))
     }
 
     fn alloc_cancel_cl_ord_ids(
@@ -783,15 +939,19 @@ impl ContingentOrchestrator {
         group_id: GroupId,
         count: usize,
     ) -> Result<Vec<ClOrdId>, ContingentError> {
+        let (start_seq, next_seq) = reserve_seq_range(self.next_cancel_seq, count).ok_or(
+            ContingentError::CounterExhausted {
+                counter: "cancel_seq",
+            },
+        )?;
         let prefix = self.id_prefix.as_deref().unwrap_or("cxl");
-        let mut seq = self.next_cancel_seq;
         let mut ids = Vec::with_capacity(count);
-        for _ in 0..count {
-            let s = format!("{prefix}-g{}-{seq}", group_id.0);
+        for offset in 0..count {
+            let seq = start_seq + offset as u64;
+            let s = format!("{prefix}-cxl-g{}-{seq}", group_id.0);
             ids.push(ClOrdId::try_new(s.as_bytes())?);
-            seq = seq.saturating_add(1);
         }
-        self.next_cancel_seq = seq;
+        self.next_cancel_seq = next_seq;
         Ok(ids)
     }
 
@@ -800,33 +960,45 @@ impl ContingentOrchestrator {
         group_id: GroupId,
         count: usize,
     ) -> Result<Vec<ClOrdId>, ContingentError> {
+        let (start_seq, next_seq) = reserve_seq_range(self.next_cancel_seq, count).ok_or(
+            ContingentError::CounterExhausted {
+                counter: "cancel_seq",
+            },
+        )?;
         let prefix = self.id_prefix.as_deref().unwrap_or("cxl");
-        let mut seq = self.next_cancel_seq;
         let mut ids = Vec::with_capacity(count);
-        for _ in 0..count {
+        for offset in 0..count {
+            let seq = start_seq + offset as u64;
             let s = format!("{prefix}-rpl-g{}-{seq}", group_id.0);
             ids.push(ClOrdId::try_new(s.as_bytes())?);
-            seq = seq.saturating_add(1);
         }
-        self.next_cancel_seq = seq;
+        self.next_cancel_seq = next_seq;
         Ok(ids)
     }
 
     fn next_cancel_cl_ord_id(&mut self, group_id: GroupId) -> Result<ClOrdId, ContingentError> {
+        let (seq, next_seq) = reserve_seq_range(self.next_cancel_seq, 1).ok_or(
+            ContingentError::CounterExhausted {
+                counter: "cancel_seq",
+            },
+        )?;
         let prefix = self.id_prefix.as_deref().unwrap_or("cxl");
-        let seq = self.next_cancel_seq;
-        let s = format!("{prefix}-g{}-{seq}", group_id.0);
+        let s = format!("{prefix}-cxl-g{}-{seq}", group_id.0);
         let id = ClOrdId::try_new(s.as_bytes())?;
-        self.next_cancel_seq = seq.saturating_add(1);
+        self.next_cancel_seq = next_seq;
         Ok(id)
     }
 
     fn next_replace_cl_ord_id(&mut self, group_id: GroupId) -> Result<ClOrdId, ContingentError> {
+        let (seq, next_seq) = reserve_seq_range(self.next_cancel_seq, 1).ok_or(
+            ContingentError::CounterExhausted {
+                counter: "cancel_seq",
+            },
+        )?;
         let prefix = self.id_prefix.as_deref().unwrap_or("cxl");
-        let seq = self.next_cancel_seq;
         let s = format!("{prefix}-rpl-g{}-{seq}", group_id.0);
         let id = ClOrdId::try_new(s.as_bytes())?;
-        self.next_cancel_seq = seq.saturating_add(1);
+        self.next_cancel_seq = next_seq;
         Ok(id)
     }
 
@@ -925,14 +1097,7 @@ impl ContingentOrchestrator {
         //   fill during CancelingGroup is NOT a dual fill; an anomaly is raised only if both legs
         //   reach Filled or a sibling executes after its cancel was requested because the other
         //   leg already reached Filled.
-        let is_dual_fill = match oco_policy {
-            OcoCancelPolicy::OnFirstFill => leg_a.has_fill && leg_b.has_fill,
-            OcoCancelPolicy::OnFullFill => {
-                (leg_a.is_filled && leg_b.is_filled)
-                    || (leg_b.is_filled && executed_after_cancel(&leg_a))
-                    || (leg_a.is_filled && executed_after_cancel(&leg_b))
-            }
-        };
+        let is_dual_fill = is_oco_dual_fill(oco_policy, &leg_a, &leg_b);
         if is_dual_fill {
             let order_keys = (leg_a.order_key, leg_b.order_key);
             // Cancel any leg still open/working (including an OnFirstFill entry remainder or a
@@ -1143,6 +1308,7 @@ impl ContingentOrchestrator {
                     }
                     group.status = GroupStatus::Active;
                     group.legs[1].spec = None;
+                    group.legs[1].term_qty_scale = Some(spec.term_qty_scale);
                     group.legs[1].synced_qty = Some(spec.qty);
                     group.legs[1].confirmed_qty = Some(spec.qty);
                     group.legs[1].active_display_qty = spec.display_qty.map(nz_to_qty);
@@ -1217,7 +1383,10 @@ impl ContingentOrchestrator {
                 && let (Some(child_key), Some(blueprint_qty)) =
                     (child.order_key, child.blueprint_qty)
             {
-                let (over_executed, cancel_child, desired_opt) =
+                let child_scale = child
+                    .term_qty_scale
+                    .unwrap_or_else(|| blueprint_qty.scale());
+                let (over_executed, cancel_child, resize_qty_opt) =
                     if entry.cum_executed.mantissa() <= 0 {
                         (child.cum_executed.mantissa() > 0, true, None)
                     } else if trigger_policy == TriggerPolicy::OnFullFill
@@ -1247,7 +1416,24 @@ impl ContingentOrchestrator {
                         ) {
                             std::cmp::Ordering::Greater => (true, true, None),
                             std::cmp::Ordering::Equal => (false, true, None),
-                            std::cmp::Ordering::Less => (false, false, Some(desired)),
+                            std::cmp::Ordering::Less => {
+                                match quantize_resize_qty(desired, child_scale) {
+                                    Some(resize_qty)
+                                        if qty_gt_raw(
+                                            resize_qty.mantissa(),
+                                            resize_qty.scale(),
+                                            child.cum_executed.mantissa(),
+                                            child.cum_executed.scale(),
+                                        ) =>
+                                    {
+                                        (false, false, Some(resize_qty))
+                                    }
+                                    // Quantized target is 0 (None) or <= child.cum_executed:
+                                    // cancel the child and report unprotected residual rather
+                                    // than leaving an oversized child working silently.
+                                    _ => (true, true, None),
+                                }
+                            }
                         }
                     };
                 if cancel_child {
@@ -1292,24 +1478,27 @@ impl ContingentOrchestrator {
                     }
                     return Ok(());
                 }
-                if let Some(desired) = desired_opt
-                    && should_emit_resize(&child, desired)
+                if let Some(resize_qty) = resize_qty_opt
+                    && should_emit_resize(&child, resize_qty)
                 {
                     let new_display_qty = resize_field_update(
                         child.active_display_qty,
                         child.blueprint_display_qty,
-                        desired,
+                        resize_qty,
                     );
-                    let new_min_qty =
-                        resize_field_update(child.active_min_qty, child.blueprint_min_qty, desired);
+                    let new_min_qty = resize_field_update(
+                        child.active_min_qty,
+                        child.blueprint_min_qty,
+                        resize_qty,
+                    );
                     // Build ClOrdId BEFORE mutating leg state.
                     let req_cl_ord_id = self.next_replace_cl_ord_id(group_id)?;
                     if let Some(g) = self.groups.get_mut(&group_id) {
                         let leg = &mut g.legs[1];
                         if leg.last_failed_resize_qty.is_some_and(|prev| {
                             qty_ne_raw(
-                                desired.mantissa(),
-                                desired.scale(),
+                                resize_qty.mantissa(),
+                                resize_qty.scale(),
                                 prev.mantissa(),
                                 prev.scale(),
                             )
@@ -1319,8 +1508,8 @@ impl ContingentOrchestrator {
                             leg.resize_retry_count = 0;
                             leg.last_failed_resize_qty = None;
                         }
-                        leg.synced_qty = Some(desired);
-                        leg.resize_requested_qty = Some(desired);
+                        leg.synced_qty = Some(resize_qty);
+                        leg.resize_requested_qty = Some(resize_qty);
                         leg.resize_pending_observed = false;
                     }
                     out.actions.push(ContingentAction::ResizeOrder {
@@ -1328,7 +1517,7 @@ impl ContingentOrchestrator {
                         role: LegRole::Child,
                         order_key: child_key,
                         req_cl_ord_id,
-                        new_qty: desired,
+                        new_qty: resize_qty,
                         new_display_qty,
                         new_min_qty,
                         ts,
@@ -1413,11 +1602,13 @@ impl ContingentOrchestrator {
                     }
                     group.status = GroupStatus::Active;
                     group.legs[1].spec = None;
+                    group.legs[1].term_qty_scale = Some(tp_spec.term_qty_scale);
                     group.legs[1].synced_qty = Some(tp_spec.qty);
                     group.legs[1].confirmed_qty = Some(tp_spec.qty);
                     group.legs[1].active_display_qty = tp_spec.display_qty.map(nz_to_qty);
                     group.legs[1].active_min_qty = tp_spec.min_qty.map(nz_to_qty);
                     group.legs[2].spec = None;
+                    group.legs[2].term_qty_scale = Some(sl_spec.term_qty_scale);
                     group.legs[2].synced_qty = Some(sl_spec.qty);
                     group.legs[2].confirmed_qty = Some(sl_spec.qty);
                     group.legs[2].active_display_qty = sl_spec.display_qty.map(nz_to_qty);
@@ -1489,6 +1680,32 @@ impl ContingentOrchestrator {
             }
         }
 
+        // Snapshot group state, request counter, and output lengths so that if `advance_oco()`
+        // succeeds and latches a cancel but the subsequent resize/cancel batch fails with
+        // `CounterExhausted`, the entire bracket step rolls back atomically.
+        let saved_group = self.groups.get(&group_id).cloned();
+        let saved_cancel_seq = self.next_cancel_seq;
+        let saved_actions_len = out.actions.len();
+        let saved_events_len = out.events.len();
+
+        let step_result = self.advance_bracket_active(group_id, ts, out);
+        if step_result.is_err() {
+            if let Some(prev_group) = saved_group {
+                self.groups.insert(group_id, prev_group);
+            }
+            self.next_cancel_seq = saved_cancel_seq;
+            out.actions.truncate(saved_actions_len);
+            out.events.truncate(saved_events_len);
+        }
+        step_result
+    }
+
+    fn advance_bracket_active(
+        &mut self,
+        group_id: GroupId,
+        ts: Timestamp,
+        out: &mut StepOutput,
+    ) -> Result<(), ContingentError> {
         // Once Active, Degraded, or CancelingSibling, run OCO transitions first so that:
         // - Winning-leg sibling cancels transition `group.status` to `CancelingSibling` (#147).
         // - Cancel retries (`on_cancel_rejected`) re-emit `CancelOrder` before the resize block
@@ -1629,29 +1846,62 @@ impl ContingentOrchestrator {
                             }
                         }
                         std::cmp::Ordering::Less => {
-                            if !leg.cancel_requested && should_emit_resize(&leg, desired) {
-                                let new_display_qty = resize_field_update(
-                                    leg.active_display_qty,
-                                    leg.blueprint_display_qty,
-                                    desired,
-                                );
-                                let new_min_qty = resize_field_update(
-                                    leg.active_min_qty,
-                                    leg.blueprint_min_qty,
-                                    desired,
-                                );
-                                resizes.push(PendingResize {
-                                    idx,
-                                    role: leg.role,
-                                    order_key: key,
-                                    new_qty: desired,
-                                    new_display_qty,
-                                    new_min_qty,
-                                });
+                            let child_scale =
+                                leg.term_qty_scale.unwrap_or_else(|| blueprint_qty.scale());
+                            match quantize_resize_qty(desired, child_scale) {
+                                Some(resize_qty)
+                                    if qty_gt_raw(
+                                        resize_qty.mantissa(),
+                                        resize_qty.scale(),
+                                        leg.cum_executed.mantissa(),
+                                        leg.cum_executed.scale(),
+                                    ) =>
+                                {
+                                    if !leg.cancel_requested && should_emit_resize(&leg, resize_qty)
+                                    {
+                                        let new_display_qty = resize_field_update(
+                                            leg.active_display_qty,
+                                            leg.blueprint_display_qty,
+                                            resize_qty,
+                                        );
+                                        let new_min_qty = resize_field_update(
+                                            leg.active_min_qty,
+                                            leg.blueprint_min_qty,
+                                            resize_qty,
+                                        );
+                                        resizes.push(PendingResize {
+                                            idx,
+                                            role: leg.role,
+                                            order_key: key,
+                                            new_qty: resize_qty,
+                                            new_display_qty,
+                                            new_min_qty,
+                                        });
+                                    }
+                                }
+                                // Quantized target is 0 (None) or <= leg.cum_executed:
+                                // cancel the child and report unprotected residual rather
+                                // than leaving an oversized exit working silently.
+                                _ => {
+                                    if !pending_terminal_dual_fill && !covers_entry {
+                                        group_still_over_executed = true;
+                                    }
+                                    if !leg.cancel_requested {
+                                        cancels.push((idx, leg.role, key));
+                                    }
+                                }
                             }
                         }
                     }
                 }
+            }
+            // Ensure the combined cancel + resize batch fits in `next_cancel_seq` before
+            // mutating any leg state or emitting partial actions (#163).
+            let total_reqs = cancels.len() + resizes.len();
+            if total_reqs > 0 && reserve_seq_range(self.next_cancel_seq, total_reqs).is_none() {
+                return Err(ContingentError::CounterExhausted {
+                    counter: "cancel_seq",
+                });
             }
             if !cancels.is_empty() {
                 let cxl_ids = self.alloc_cancel_cl_ord_ids(group_id, cancels.len())?;
@@ -1737,6 +1987,16 @@ impl ContingentOrchestrator {
     }
 }
 
+fn reserve_seq_range(counter: Option<u64>, count: usize) -> Option<(u64, Option<u64>)> {
+    if count == 0 {
+        return Some((counter.unwrap_or(u64::MAX), counter));
+    }
+    let start = counter?;
+    let count_u64 = u64::try_from(count).ok()?;
+    let last = start.checked_add(count_u64 - 1)?;
+    Some((start, last.checked_add(1)))
+}
+
 fn validate_orchestrator_prefix(prefix: &str) -> Result<(), ContingentError> {
     if prefix.is_empty() {
         return Err(ContingentError::Id(IdError::EmptyId { field: "id_prefix" }));
@@ -1748,6 +2008,17 @@ fn validate_orchestrator_prefix(prefix: &str) -> Result<(), ContingentError> {
         }));
     }
     Ok(())
+}
+
+fn is_oco_dual_fill(oco_policy: OcoCancelPolicy, leg_a: &LegState, leg_b: &LegState) -> bool {
+    match oco_policy {
+        OcoCancelPolicy::OnFirstFill => leg_a.has_fill && leg_b.has_fill,
+        OcoCancelPolicy::OnFullFill => {
+            (leg_a.is_filled && leg_b.is_filled)
+                || (leg_b.is_filled && executed_after_cancel(leg_a))
+                || (leg_a.is_filled && executed_after_cancel(leg_b))
+        }
+    }
 }
 
 fn executed_after_cancel(leg: &LegState) -> bool {
@@ -1788,7 +2059,7 @@ fn qty_ne_raw(a_m: i64, a_s: u8, b_m: i64, b_s: u8) -> bool {
 fn size_child_spec(spec: &mut ChildOrderSpec, executed: Qty) {
     let new_qty = sized_child_qty(executed, spec.qty);
     spec.qty = new_qty;
-    spec.term_qty_scale = new_qty.scale();
+    spec.term_qty_scale = spec.term_qty_scale.max(new_qty.scale());
     if let Some(disp) = spec.display_qty
         && qty_gt_raw(
             disp.mantissa(),
@@ -2152,4 +2423,24 @@ fn sized_child_qty(executed: Qty, blueprint: NonZeroQty) -> NonZeroQty {
         .and_then(|m| NonZeroQty::try_new(m, target_s).ok())
         .or_else(|| NonZeroQty::try_new(exec_m, exec_s).ok())
         .unwrap_or(blueprint)
+}
+
+/// Expresses `desired` at or coarser than `child_scale` so `SendReplace` never fails with
+/// `ScaleMismatch` against the child order's immutable `term_qty_scale` (#168).
+///
+/// - When `desired.scale() <= child_scale`, returns `Some(desired)` unchanged.
+/// - When `desired.scale() > child_scale`, normalizes trailing zeros if exact (e.g. `30@1` ->
+///   `3@0`) and otherwise rounds down to `child_scale` (e.g. `25@1` -> `2@0`), returning `None`
+///   if rounding down reaches zero.
+fn quantize_resize_qty(desired: NonZeroQty, child_scale: u8) -> Option<NonZeroQty> {
+    if desired.scale() <= child_scale {
+        return Some(desired);
+    }
+    let diff = desired.scale() - child_scale;
+    let factor = 10_i64.checked_pow(u32::from(diff))?;
+    let truncated = desired.mantissa() / factor;
+    if truncated <= 0 {
+        return None;
+    }
+    NonZeroQty::try_new(truncated, child_scale).ok()
 }

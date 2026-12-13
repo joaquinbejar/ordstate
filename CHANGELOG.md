@@ -4,18 +4,46 @@ All notable changes to `ordstate` are documented in this file.
 
 ## [Unreleased]
 
+### Breaking / Behaviour Notes
+- **`ordstate-core` (#166, #167)**:
+  - `RegistryConfig::for_orders(n)` (plus Go `DefaultConfig(n)` and Python `RegistryConfig(n)` when `max_aliases` is omitted) now sizes `max_aliases` to `max_orders * (3 + max_aliases_per_order)` (`7n` by default, capped at `MAX_CONFIG_ALIASES`), increasing initial alias-table RSS by ~40% so `n/n` live orders sustain continuous replace churn and concurrent cancels.
+  - `ClientInput::OnExecution` treats `reported_leaves == Some(0)` with `effective_cum < order_qty` as a reconciliation contradiction across all `reported_status` values (since `OnExecution` never closes an order), and `needs_reconciliation` remains latched until cleared by an authoritative `OnOrderSnapshot`.
+  - Refusing `reopen: true` on partial FOK/AON busts/corrections and the authoritative-snapshot/execution guard updates change reducer transitions; `REPLAY_SCHEMA_VERSION` will be bumped on the next minor/major release.
+- **`ordstate-contingent` (#163, #168)**:
+  - `MultiLegError` is now `#[non_exhaustive]` (matching `ContingentError`), `LegState` gained `pub term_qty_scale: Option<u8>`, and `OrchestratorConfig::{next_group_id, next_cancel_seq}` / `MultiLegConfig::{next_id, next_cancel_seq}` changed from `u64` to `Option<u64>` so counter exhaustion round-trips distinctly through `config()` / `with_config()`.
+- **`ordstate-py` (#169)**:
+  - `OrderSnapshot` and `VenueOrderSnapshot` now implement value-based `__eq__` (returning `NotImplemented` for foreign types) without `__hash__`, making them unhashable.
+
+### Performance
+- **`ordstate-contingent` (#164)**: Replaced the quadratic `O(N^2)` per-update full-leg scan in `MultiLegTracker::on_order_update` with an embedded `Option<Box<MultiLegAggregate>>` activated for strategies with `> 8` legs (`O(log K)` per update, `O(K)` memory; 4,000-leg pass ~61.3 ms → ~0.15 ms, ~403x speedup), while keeping a zero-heap direct linear scan for `<= 8` legs.
+- **`ordstate-orderbook` (#170)**: Moved deferred stops out of active trigger indexes with per-side invalidation generation counters and watermarks so subsequent trade prints skip already-deferred stops in O(1) while the opposing book side and ledger capacity are unchanged (active-market opposing-side updates invalidate the watermark and re-check; explicit `evaluate_stops` always re-evaluates crossed deferred stops).
+- **`ordstate-go` (#169)**: Eliminated per-call `C.CBytes` + `C.free` allocations on `OnReplaced`, `OnExecutionReport`, `OnTradeCancel`, `OnTradeCorrect`, `OnOrderSnapshot`, and `OnCanceledReport` by reusing per-handle scratch slots (`0 allocs/op` on duplicate `OnExecutionReport`).
+
 ### Fixed
-- **`ordstate-core` (#161)**:
-  - Unified the conflicting zero-leaves guard in `apply_correction_reported_status` across missing, active, `Filled` (`'2'`), and unknown (`'Z'`) statuses when `eff_cum < order_qty`, emitting `ReconciliationRequired(ConflictingCorrection)` and blocking premature `ClientPurge`.
-  - Latched `history_incomplete` and cutover metadata before computing `AllOrNonePartialClosure` on authoritative snapshots so the check sees the snapshot's `cum_accounted`.
-  - Deduplicated `AllOrNonePartialClosure` on `LateFillAfterClose` when effective cumulative quantity does not change, accounting for ledger-eviction-induced `history_incomplete` before comparing.
-  - Stabilized `OrderView.leaves_qty` to a single scale (`max(acct_qty_scale, accepted_qty_scale)`) across closed, `reported_leaves`, and computed branches.
-  - Tracked a dedicated `cum_baseline_reset_boundary` on `OrderState` so delayed fills after a baseline-resetting replace are compared against the reset boundary even after later non-reset restatements/replaces. Without observation boundaries, boundaryless late pre-reset fills (`#155` item 5) and boundaryless post-reset fills without `reported_cum` (`#161` item 5) are indistinguishable; we preserve the `#155` baseline adjustment so a boundaryless late pre-reset bust does not leave a permanent un-clearable `Gap`, while flagging `ReconciliationRequired(ConflictingCorrection)` and `needs_reconciliation = true` whenever busting or correcting an ambiguously attributed fill shrinks `cum_baseline`.
-- **`ordstate-contingent` (#160)**:
-  - Kept `DualFillAnomaly` groups active for cancel-rejection follow-up (`CancelRejected` + bounded retries up to `CancelFailed`) and post-anomaly fill reporting, and protected them from `purge_terminal_group` while any bound leg remains open.
-  - Re-emitted `CancelOrder` at `DualFillAnomaly` for still-working legs whose earlier cancel had already reached `CancelFailed`.
-  - Reported `UnprotectedPosition` when an already-`Filled` exit over-executes after an entry bust to zero and the sibling cancel fails, and when an `OnFirstFill` working-entry cancel fails while both exits are terminal with `exits > entry`.
-  - Suppressed interim `UnprotectedPosition` for `Degraded` brackets and working-entry `CancelingSibling` brackets while no leg cancel has failed.
+- **`ordstate-core` (#161, #166, #167)**:
+  - Unified the conflicting zero-leaves guard in `apply_correction_reported_status` across missing, active, `Filled` (`'2'`), and unknown (`'Z'`) statuses when `eff_cum < order_qty`, emitting `ReconciliationRequired(ConflictingCorrection)` and blocking premature `ClientPurge` (#161).
+  - Applied the same zero-leaves contradiction guard to authoritative `OnOrderSnapshot`, `AdoptOrder`, and `OnExecution` with `reported_status: None` (#166).
+  - Latched `history_incomplete` and cutover metadata before computing `AllOrNonePartialClosure` on authoritative snapshots so the check sees the snapshot's `cum_accounted` (#161).
+  - Deduplicated `AllOrNonePartialClosure` on `LateFillAfterClose` when effective cumulative quantity does not change, accounting for ledger-eviction-induced `history_incomplete` before comparing (#161).
+  - Stabilized `OrderView.leaves_qty` to a single scale (`max(acct_qty_scale, accepted_qty_scale)`) across closed, `reported_leaves`, and computed branches (#161).
+  - Tracked a dedicated `cum_baseline_reset_boundary` on `OrderState` so delayed fills after a baseline-resetting replace are compared against the reset boundary even after later non-reset restatements/replaces. Without observation boundaries, boundaryless late pre-reset fills (`#155` item 5) and boundaryless post-reset fills without `reported_cum` (`#161` item 5) are indistinguishable; we preserve the `#155` baseline adjustment so a boundaryless late pre-reset bust does not leave a permanent un-clearable `Gap`, while flagging `ReconciliationRequired(ConflictingCorrection)` and `needs_reconciliation = true` whenever busting or correcting an ambiguously attributed fill shrinks `cum_baseline` (#161).
+  - Emitted `CancelTimer`/`ScheduleTimer`, `TermsConverged`, `Overfill`, `OrderClosed` (on closure changes), and `ReconciliationRequired(UnexpectedFactOnClosed)` (on venue-closed reopens) on authoritative `OnOrderSnapshot`, emitted `Overfill` on `AdoptOrder`, and documented `export_order` → `AdoptOrder` handover requirements for pending requests and `needs_reconciliation` (#166).
+  - Sized `RegistryConfig::for_orders(n)` `max_aliases` to `max_orders * (3 + max_aliases_per_order)` so `n/n` live orders sustain continuous replace churn and concurrent cancels; emitted `CancelTimer` on unsolicited `EngineExpire`; rejected `reopen: true` on partial FOK/AON busts and corrections; validated `pending_replace` on `VenueImportOrder`; aligned imported venue `OrderView.cum_reported` to `0`; and documented down-replace clamping + reopening bust interaction in `docs/fix-deviations.md` (#167).
+- **`ordstate-contingent` (#160, #162, #163, #168)**:
+  - Kept `DualFillAnomaly` groups active for cancel-rejection follow-up (`CancelRejected` + bounded retries up to `CancelFailed`) and post-anomaly fill reporting, and protected them from `purge_terminal_group` while any bound leg remains open (#160).
+  - Re-emitted `CancelOrder` at `DualFillAnomaly` for still-working legs whose earlier cancel had already reached `CancelFailed` (#160).
+  - Reported `UnprotectedPosition` when an already-`Filled` exit over-executes after an entry bust to zero and the sibling cancel fails, and when an `OnFirstFill` working-entry cancel fails while both exits are terminal with `exits > entry` (#160).
+  - Suppressed interim `UnprotectedPosition` for `Degraded` brackets and working-entry `CancelingSibling` brackets while no leg cancel has failed (#160).
+  - Normalized quantity scales in `MultiLegLegState::completed_units()`, `unit_bounds()`, and `RatioImbalance` bounds while preserving exact fractional imbalance detection (#162).
+  - Added typed `CounterExhausted` errors for strategy/group/request ID counters with atomic batch pre-checks so counters never saturate, overwrite live entries, or emit duplicate `ClOrdId`s (#163, #168).
+  - Handled post-terminal busts and late fills on `Completed`/`Canceled` groups before purge, quantized `ResizeOrder.new_qty` to each child's `term_qty_scale`, and separated cancel/replace `ClOrdId` prefixes (`-cxl-g` vs `-rpl-g`) so distinct `id_prefix` values cannot collide (#168).
+- **`ordstate-orderbook` (#170)**:
+  - Rejected `display_qty` with `IOC`/`FOK`/`ALL_OR_NONE` and duplicate per-group `ClOrdId`s at `register_oto`/`register_bracket` time.
+  - Ordered simultaneously-crossed stops deterministically by stop-price priority then FIFO arm sequence instead of `OrderKey`.
+  - Routed `cancel_order` on rejected unmapped FOK contingent children through the registry so it returns `CancelRejected(TooLateToCancel)` instead of `UnknownOrder`, and hardened `expire_due_internal` against mid-loop errors.
+- **`ordstate-py` & `ordstate-go` (#169)**:
+  - Added `reported_status` and `alias_segment` to Python `ClientRegistry.on_execution`, `reported_leaves`/`reported_avg_px` to `on_canceled`, `cl_ord_id`/`venue_order_id` to `on_replaced`, and full getters + constructors + `copy`/`deepcopy`/`pickle` support on `OrderSnapshot`, `VenueOrderSnapshot`, and `ObsBoundary`.
+  - Added `ClientCanceled` + `ClientRegistry.OnCanceledReport` in Go carrying `ReportedCum`, `ReportedLeaves`, `ReportedAvgPx`, and `ObsBoundary`.
 
 ## [1.3.0] - 2026-12-11
 

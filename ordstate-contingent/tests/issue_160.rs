@@ -264,8 +264,8 @@ fn issue_160_1_dual_fill_cancels_follow_up_and_report_later_fills_bracket_exit()
     let mut reg = new_reg();
     let mut orch = ContingentOrchestrator::with_config(OrchestratorConfig {
         id_prefix: String::from("c160-1a"),
-        next_group_id: 1,
-        next_cancel_seq: 1,
+        next_group_id: Some(1),
+        next_cancel_seq: Some(1),
         max_cancel_retries: 1,
     })
     .expect("orch");
@@ -420,8 +420,8 @@ fn issue_160_1_dual_fill_entry_remainder_cancel_reject_and_later_fill_reported()
     let mut reg = new_reg();
     let mut orch = ContingentOrchestrator::with_config(OrchestratorConfig {
         id_prefix: String::from("c160-1b"),
-        next_group_id: 1,
-        next_cancel_seq: 1,
+        next_group_id: Some(1),
+        next_cancel_seq: Some(1),
         max_cancel_retries: 0,
     })
     .expect("orch");
@@ -512,8 +512,8 @@ fn issue_160_2_filled_exit_over_execution_after_entry_bust_to_zero_reports_unpro
         let mut reg = new_reg();
         let mut orch = ContingentOrchestrator::with_config(OrchestratorConfig {
             id_prefix: String::from("c160-2a"),
-            next_group_id: 1,
-            next_cancel_seq: 1,
+            next_group_id: Some(1),
+            next_cancel_seq: Some(1),
             max_cancel_retries: 0,
         })
         .expect("orch");
@@ -592,8 +592,8 @@ fn issue_160_2_filled_exit_over_execution_after_entry_bust_to_zero_reports_unpro
         let mut reg = new_reg();
         let mut orch = ContingentOrchestrator::with_config(OrchestratorConfig {
             id_prefix: String::from("c160-2b"),
-            next_group_id: 1,
-            next_cancel_seq: 1,
+            next_group_id: Some(1),
+            next_cancel_seq: Some(1),
             max_cancel_retries: 0,
         })
         .expect("orch");
@@ -888,8 +888,8 @@ fn issue_160_4_dual_fill_reemits_cancel_for_leg_after_prior_cancel_failed() {
     let mut reg = new_reg();
     let mut orch = ContingentOrchestrator::with_config(OrchestratorConfig {
         id_prefix: String::from("c160-4"),
-        next_group_id: 1,
-        next_cancel_seq: 1,
+        next_group_id: Some(1),
+        next_cancel_seq: Some(1),
         max_cancel_retries: 0,
     })
     .expect("orch");
@@ -969,8 +969,8 @@ fn issue_160_3_working_entry_cancel_failed_with_terminal_over_executed_exits_rep
     let mut reg = new_reg();
     let mut orch = ContingentOrchestrator::with_config(OrchestratorConfig {
         id_prefix: String::from("c160-3d"),
-        next_group_id: 1,
-        next_cancel_seq: 1,
+        next_group_id: Some(1),
+        next_cancel_seq: Some(1),
         max_cancel_retries: 0,
     })
     .expect("orch");

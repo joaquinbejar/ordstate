@@ -361,7 +361,7 @@ int main(void) {
     memset(&cfg, 0, sizeof(cfg));
     cfg.struct_size = (uint32_t)sizeof(cfg);
     cfg.max_orders = 1024;
-    cfg.max_aliases = 4096;
+    cfg.max_aliases = 7168;
     cfg.max_aliases_per_order = 4;
     cfg.max_ledger_entries = 4096;
     cfg.max_execs_per_order = 16;
@@ -392,7 +392,7 @@ int main() {
     ordstate_config_t cfg{};
     cfg.struct_size = static_cast<uint32_t>(sizeof(cfg));
     cfg.max_orders = 1024;
-    cfg.max_aliases = 4096;
+    cfg.max_aliases = 7168;
     cfg.max_aliases_per_order = 4;
     cfg.max_ledger_entries = 4096;
     cfg.max_execs_per_order = 16;

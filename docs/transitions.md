@@ -75,7 +75,7 @@ Every cell executes the real `VenueRegistry::apply` or `ClientRegistry::apply`, 
 | `Ack/Open/Unfilled/NoPend` | `EngineCorrect` | `Err(Transition::UnknownExecRef)` | - | - |
 | `Ack/Open/Unfilled/NoPend` | `EngineTriggerStop` | `Applied` | `Ack/Open/Unfilled/NoPend` (`New`) | StopTriggered |
 | `Ack/Open/Unfilled/NoPend` | `EngineRestate` | `Err(Transition::InvalidTransition)` | - | - |
-| `Ack/Open/Unfilled/NoPend` | `EngineExpire` | `Applied` | `Ack/Expired/Unfilled/NoPend` (`Expired`) | EmitExecReport |
+| `Ack/Open/Unfilled/NoPend` | `EngineExpire` | `Applied` | `Ack/Expired/Unfilled/NoPend` (`Expired`) | CancelTimer, EmitExecReport |
 | `Ack/Open/Unfilled/NoPend` | `VenueTimer` | `Applied` | `Ack/Open/Unfilled/NoPend` (`New`) | ExpiryDue |
 | `Ack/Open/Unfilled/NoPend` | `VenueImportOrder` | `Applied` | `Ack/Open/Unfilled/NoPend` (`New`) | OrderImported |
 | `Ack/Open/Unfilled/NoPend` | `VenuePurge` | `Err(Transition::OrderNotTerminal)` | - | - |
@@ -93,7 +93,7 @@ Every cell executes the real `VenueRegistry::apply` or `ClientRegistry::apply`, 
 | `Ack/Open/Unfilled/PendCxl` | `EngineCorrect` | `Err(Transition::UnknownExecRef)` | - | - |
 | `Ack/Open/Unfilled/PendCxl` | `EngineTriggerStop` | `Applied` | `Ack/Open/Unfilled/PendCxl` (`PendCxl`) | StopTriggered |
 | `Ack/Open/Unfilled/PendCxl` | `EngineRestate` | `Err(Transition::InvalidTransition)` | - | - |
-| `Ack/Open/Unfilled/PendCxl` | `EngineExpire` | `Applied` | `Ack/Expired/Unfilled/NoPend` (`Expired`) | EmitCancelReject, EmitExecReport |
+| `Ack/Open/Unfilled/PendCxl` | `EngineExpire` | `Applied` | `Ack/Expired/Unfilled/NoPend` (`Expired`) | EmitCancelReject, CancelTimer, EmitExecReport |
 | `Ack/Open/Unfilled/PendCxl` | `VenueTimer` | `Applied` | `Ack/Open/Unfilled/PendCxl` (`PendCxl`) | ExpiryDue |
 | `Ack/Open/Unfilled/PendCxl` | `VenueImportOrder` | `Applied` | `Ack/Open/Unfilled/PendCxl` (`PendCxl`) | OrderImported |
 | `Ack/Open/Unfilled/PendCxl` | `VenuePurge` | `Err(Transition::OrderNotTerminal)` | - | - |
@@ -111,7 +111,7 @@ Every cell executes the real `VenueRegistry::apply` or `ClientRegistry::apply`, 
 | `Ack/Open/Unfilled/PendRpl` | `EngineCorrect` | `Err(Transition::UnknownExecRef)` | - | - |
 | `Ack/Open/Unfilled/PendRpl` | `EngineTriggerStop` | `Applied` | `Ack/Open/Unfilled/PendRpl` (`PendRpl`) | StopTriggered |
 | `Ack/Open/Unfilled/PendRpl` | `EngineRestate` | `Err(Transition::InvalidTransition)` | - | - |
-| `Ack/Open/Unfilled/PendRpl` | `EngineExpire` | `Applied` | `Ack/Expired/Unfilled/NoPend` (`Expired`) | EmitCancelReject, EmitExecReport |
+| `Ack/Open/Unfilled/PendRpl` | `EngineExpire` | `Applied` | `Ack/Expired/Unfilled/NoPend` (`Expired`) | EmitCancelReject, CancelTimer, EmitExecReport |
 | `Ack/Open/Unfilled/PendRpl` | `VenueTimer` | `Applied` | `Ack/Open/Unfilled/PendRpl` (`PendRpl`) | ExpiryDue |
 | `Ack/Open/Unfilled/PendRpl` | `VenueImportOrder` | `Applied` | `Ack/Open/Unfilled/PendRpl` (`PendRpl`) | OrderImported |
 | `Ack/Open/Unfilled/PendRpl` | `VenuePurge` | `Err(Transition::OrderNotTerminal)` | - | - |
@@ -129,7 +129,7 @@ Every cell executes the real `VenueRegistry::apply` or `ClientRegistry::apply`, 
 | `Ack/Open/Unfilled/PendBoth` | `EngineCorrect` | `Err(Transition::UnknownExecRef)` | - | - |
 | `Ack/Open/Unfilled/PendBoth` | `EngineTriggerStop` | `Applied` | `Ack/Open/Unfilled/PendBoth` (`PendCxl`) | StopTriggered |
 | `Ack/Open/Unfilled/PendBoth` | `EngineRestate` | `Err(Transition::InvalidTransition)` | - | - |
-| `Ack/Open/Unfilled/PendBoth` | `EngineExpire` | `Applied` | `Ack/Expired/Unfilled/NoPend` (`Expired`) | EmitCancelReject, EmitCancelReject, EmitExecReport |
+| `Ack/Open/Unfilled/PendBoth` | `EngineExpire` | `Applied` | `Ack/Expired/Unfilled/NoPend` (`Expired`) | EmitCancelReject, EmitCancelReject, CancelTimer, EmitExecReport |
 | `Ack/Open/Unfilled/PendBoth` | `VenueTimer` | `Applied` | `Ack/Open/Unfilled/PendBoth` (`PendCxl`) | ExpiryDue |
 | `Ack/Open/Unfilled/PendBoth` | `VenueImportOrder` | `Applied` | `Ack/Open/Unfilled/PendBoth` (`PendCxl`) | OrderImported |
 | `Ack/Open/Unfilled/PendBoth` | `VenuePurge` | `Err(Transition::OrderNotTerminal)` | - | - |
@@ -147,7 +147,7 @@ Every cell executes the real `VenueRegistry::apply` or `ClientRegistry::apply`, 
 | `Ack/Open/Partial/NoPend` | `EngineCorrect` | `Applied` | `Ack/Open/Partial/NoPend` (`PartFilled`) | EmitExecReport |
 | `Ack/Open/Partial/NoPend` | `EngineTriggerStop` | `Err(Transition::InvalidTransition)` | - | - |
 | `Ack/Open/Partial/NoPend` | `EngineRestate` | `Err(Transition::InvalidTransition)` | - | - |
-| `Ack/Open/Partial/NoPend` | `EngineExpire` | `Applied` | `Ack/Expired/Partial/NoPend` (`Expired`) | EmitExecReport |
+| `Ack/Open/Partial/NoPend` | `EngineExpire` | `Applied` | `Ack/Expired/Partial/NoPend` (`Expired`) | CancelTimer, EmitExecReport |
 | `Ack/Open/Partial/NoPend` | `VenueTimer` | `Applied` | `Ack/Open/Partial/NoPend` (`PartFilled`) | ExpiryDue |
 | `Ack/Open/Partial/NoPend` | `VenueImportOrder` | `Applied` | `Ack/Open/Partial/NoPend` (`PartFilled`) | OrderImported |
 | `Ack/Open/Partial/NoPend` | `VenuePurge` | `Err(Transition::OrderNotTerminal)` | - | - |
@@ -165,7 +165,7 @@ Every cell executes the real `VenueRegistry::apply` or `ClientRegistry::apply`, 
 | `Ack/Open/Partial/PendCxl` | `EngineCorrect` | `Applied` | `Ack/Open/Partial/PendCxl` (`PendCxl`) | EmitExecReport |
 | `Ack/Open/Partial/PendCxl` | `EngineTriggerStop` | `Err(Transition::InvalidTransition)` | - | - |
 | `Ack/Open/Partial/PendCxl` | `EngineRestate` | `Err(Transition::InvalidTransition)` | - | - |
-| `Ack/Open/Partial/PendCxl` | `EngineExpire` | `Applied` | `Ack/Expired/Partial/NoPend` (`Expired`) | EmitCancelReject, EmitExecReport |
+| `Ack/Open/Partial/PendCxl` | `EngineExpire` | `Applied` | `Ack/Expired/Partial/NoPend` (`Expired`) | EmitCancelReject, CancelTimer, EmitExecReport |
 | `Ack/Open/Partial/PendCxl` | `VenueTimer` | `Applied` | `Ack/Open/Partial/PendCxl` (`PendCxl`) | ExpiryDue |
 | `Ack/Open/Partial/PendCxl` | `VenueImportOrder` | `Applied` | `Ack/Open/Partial/PendCxl` (`PendCxl`) | OrderImported |
 | `Ack/Open/Partial/PendCxl` | `VenuePurge` | `Err(Transition::OrderNotTerminal)` | - | - |
@@ -183,7 +183,7 @@ Every cell executes the real `VenueRegistry::apply` or `ClientRegistry::apply`, 
 | `Ack/Open/Partial/PendRpl` | `EngineCorrect` | `Applied` | `Ack/Open/Partial/PendRpl` (`PendRpl`) | EmitExecReport |
 | `Ack/Open/Partial/PendRpl` | `EngineTriggerStop` | `Err(Transition::InvalidTransition)` | - | - |
 | `Ack/Open/Partial/PendRpl` | `EngineRestate` | `Err(Transition::InvalidTransition)` | - | - |
-| `Ack/Open/Partial/PendRpl` | `EngineExpire` | `Applied` | `Ack/Expired/Partial/NoPend` (`Expired`) | EmitCancelReject, EmitExecReport |
+| `Ack/Open/Partial/PendRpl` | `EngineExpire` | `Applied` | `Ack/Expired/Partial/NoPend` (`Expired`) | EmitCancelReject, CancelTimer, EmitExecReport |
 | `Ack/Open/Partial/PendRpl` | `VenueTimer` | `Applied` | `Ack/Open/Partial/PendRpl` (`PendRpl`) | ExpiryDue |
 | `Ack/Open/Partial/PendRpl` | `VenueImportOrder` | `Applied` | `Ack/Open/Partial/PendRpl` (`PendRpl`) | OrderImported |
 | `Ack/Open/Partial/PendRpl` | `VenuePurge` | `Err(Transition::OrderNotTerminal)` | - | - |
@@ -201,7 +201,7 @@ Every cell executes the real `VenueRegistry::apply` or `ClientRegistry::apply`, 
 | `Ack/Open/Partial/PendBoth` | `EngineCorrect` | `Applied` | `Ack/Open/Partial/PendBoth` (`PendCxl`) | EmitExecReport |
 | `Ack/Open/Partial/PendBoth` | `EngineTriggerStop` | `Err(Transition::InvalidTransition)` | - | - |
 | `Ack/Open/Partial/PendBoth` | `EngineRestate` | `Err(Transition::InvalidTransition)` | - | - |
-| `Ack/Open/Partial/PendBoth` | `EngineExpire` | `Applied` | `Ack/Expired/Partial/NoPend` (`Expired`) | EmitCancelReject, EmitCancelReject, EmitExecReport |
+| `Ack/Open/Partial/PendBoth` | `EngineExpire` | `Applied` | `Ack/Expired/Partial/NoPend` (`Expired`) | EmitCancelReject, EmitCancelReject, CancelTimer, EmitExecReport |
 | `Ack/Open/Partial/PendBoth` | `VenueTimer` | `Applied` | `Ack/Open/Partial/PendBoth` (`PendCxl`) | ExpiryDue |
 | `Ack/Open/Partial/PendBoth` | `VenueImportOrder` | `Applied` | `Ack/Open/Partial/PendBoth` (`PendCxl`) | OrderImported |
 | `Ack/Open/Partial/PendBoth` | `VenuePurge` | `Err(Transition::OrderNotTerminal)` | - | - |
@@ -309,7 +309,7 @@ Every cell executes the real `VenueRegistry::apply` or `ClientRegistry::apply`, 
 | `Ack/Open/Unfilled/NoPend/Triggered` | `EngineCorrect` | `Err(Transition::UnknownExecRef)` | - | - |
 | `Ack/Open/Unfilled/NoPend/Triggered` | `EngineTriggerStop` | `Err(Transition::InvalidTransition)` | - | - |
 | `Ack/Open/Unfilled/NoPend/Triggered` | `EngineRestate` | `Err(Transition::InvalidTransition)` | - | - |
-| `Ack/Open/Unfilled/NoPend/Triggered` | `EngineExpire` | `Applied` | `Ack/Expired/Unfilled/NoPend` (`Expired`) | EmitExecReport |
+| `Ack/Open/Unfilled/NoPend/Triggered` | `EngineExpire` | `Applied` | `Ack/Expired/Unfilled/NoPend` (`Expired`) | CancelTimer, EmitExecReport |
 | `Ack/Open/Unfilled/NoPend/Triggered` | `VenueTimer` | `Applied` | `Ack/Open/Unfilled/NoPend` (`New`) | ExpiryDue |
 | `Ack/Open/Unfilled/NoPend/Triggered` | `VenueImportOrder` | `Applied` | `Ack/Open/Unfilled/NoPend` (`New`) | OrderImported |
 | `Ack/Open/Unfilled/NoPend/Triggered` | `VenuePurge` | `Err(Transition::OrderNotTerminal)` | - | - |
@@ -394,7 +394,7 @@ Every cell executes the real `VenueRegistry::apply` or `ClientRegistry::apply`, 
 | `Unack/Rejected/Unfilled/NoPend` | `OnRestated` | `Applied` | `Unack/Rejected/Unfilled/NoPend` (`Rejected`) | ReconciliationRequired |
 | `Unack/Rejected/Unfilled/NoPend` | `OnTradeCancel` | `Uncertain(UnknownExecRef)` | `Unack/Rejected/Unfilled/NoPend` (`Rejected`) | ReconciliationRequired, QueryOrder |
 | `Unack/Rejected/Unfilled/NoPend` | `OnTradeCorrect` | `Uncertain(UnknownExecRef)` | `Unack/Rejected/Unfilled/NoPend` (`Rejected`) | ReconciliationRequired, QueryOrder |
-| `Unack/Rejected/Unfilled/NoPend` | `OnOrderSnapshot` | `Applied` | `Ack/Open/Unfilled/NoPend` (`New`) | - |
+| `Unack/Rejected/Unfilled/NoPend` | `OnOrderSnapshot` | `Applied` | `Ack/Open/Unfilled/NoPend` (`New`) | ReconciliationRequired, ScheduleTimer |
 | `Unack/Rejected/Unfilled/NoPend` | `AdoptOrder` | `Applied` | `Unack/Rejected/Unfilled/NoPend` (`Rejected`) | OrderAdopted |
 | `Unack/Rejected/Unfilled/NoPend` | `ClientTimer` | `Ignored(AlreadyTerminal)` | `Unack/Rejected/Unfilled/NoPend` (`Rejected`) | - |
 | `Unack/Rejected/Unfilled/NoPend` | `ClientPurge` | `Applied` | `Purged` | OrderPurged |
@@ -594,7 +594,7 @@ Every cell executes the real `VenueRegistry::apply` or `ClientRegistry::apply`, 
 | `Ack/Canceled/Unfilled/NoPend` | `OnRestated` | `Applied` | `Ack/Canceled/Unfilled/NoPend` (`Canceled`) | ReconciliationRequired |
 | `Ack/Canceled/Unfilled/NoPend` | `OnTradeCancel` | `Uncertain(UnknownExecRef)` | `Ack/Canceled/Unfilled/NoPend` (`Canceled`) | ReconciliationRequired, QueryOrder |
 | `Ack/Canceled/Unfilled/NoPend` | `OnTradeCorrect` | `Uncertain(UnknownExecRef)` | `Ack/Canceled/Unfilled/NoPend` (`Canceled`) | ReconciliationRequired, QueryOrder |
-| `Ack/Canceled/Unfilled/NoPend` | `OnOrderSnapshot` | `Applied` | `Ack/Open/Unfilled/NoPend` (`New`) | - |
+| `Ack/Canceled/Unfilled/NoPend` | `OnOrderSnapshot` | `Applied` | `Ack/Open/Unfilled/NoPend` (`New`) | ReconciliationRequired, ScheduleTimer |
 | `Ack/Canceled/Unfilled/NoPend` | `AdoptOrder` | `Applied` | `Ack/Canceled/Unfilled/NoPend` (`Canceled`) | OrderAdopted |
 | `Ack/Canceled/Unfilled/NoPend` | `ClientTimer` | `Ignored(AlreadyTerminal)` | `Ack/Canceled/Unfilled/NoPend` (`Canceled`) | - |
 | `Ack/Canceled/Unfilled/NoPend` | `ClientPurge` | `Applied` | `Purged` | OrderPurged |
@@ -614,7 +614,7 @@ Every cell executes the real `VenueRegistry::apply` or `ClientRegistry::apply`, 
 | `Ack/Canceled/Partial/NoPend` | `OnRestated` | `Applied` | `Ack/Canceled/Partial/NoPend` (`Canceled`) | ReconciliationRequired |
 | `Ack/Canceled/Partial/NoPend` | `OnTradeCancel` | `Applied` | `Ack/Canceled/Unfilled/NoPend` (`Canceled`) | ExecutionBusted |
 | `Ack/Canceled/Partial/NoPend` | `OnTradeCorrect` | `Applied` | `Ack/Canceled/Partial/NoPend` (`Canceled`) | ExecutionCorrected |
-| `Ack/Canceled/Partial/NoPend` | `OnOrderSnapshot` | `Applied` | `Ack/Open/Partial/NoPend` (`PartFilled`) | - |
+| `Ack/Canceled/Partial/NoPend` | `OnOrderSnapshot` | `Applied` | `Ack/Open/Partial/NoPend` (`PartFilled`) | ReconciliationRequired, ScheduleTimer |
 | `Ack/Canceled/Partial/NoPend` | `AdoptOrder` | `Applied` | `Ack/Canceled/Partial/NoPend` (`Canceled`) | OrderAdopted |
 | `Ack/Canceled/Partial/NoPend` | `ClientTimer` | `Ignored(AlreadyTerminal)` | `Ack/Canceled/Partial/NoPend` (`Canceled`) | - |
 | `Ack/Canceled/Partial/NoPend` | `ClientPurge` | `Applied` | `Purged` | OrderPurged |
@@ -634,7 +634,7 @@ Every cell executes the real `VenueRegistry::apply` or `ClientRegistry::apply`, 
 | `Ack/Expired/Unfilled/NoPend` | `OnRestated` | `Applied` | `Ack/Expired/Unfilled/NoPend` (`Expired`) | ReconciliationRequired |
 | `Ack/Expired/Unfilled/NoPend` | `OnTradeCancel` | `Uncertain(UnknownExecRef)` | `Ack/Expired/Unfilled/NoPend` (`Expired`) | ReconciliationRequired, QueryOrder |
 | `Ack/Expired/Unfilled/NoPend` | `OnTradeCorrect` | `Uncertain(UnknownExecRef)` | `Ack/Expired/Unfilled/NoPend` (`Expired`) | ReconciliationRequired, QueryOrder |
-| `Ack/Expired/Unfilled/NoPend` | `OnOrderSnapshot` | `Applied` | `Ack/Open/Unfilled/NoPend` (`New`) | - |
+| `Ack/Expired/Unfilled/NoPend` | `OnOrderSnapshot` | `Applied` | `Ack/Open/Unfilled/NoPend` (`New`) | ReconciliationRequired, ScheduleTimer |
 | `Ack/Expired/Unfilled/NoPend` | `AdoptOrder` | `Applied` | `Ack/Expired/Unfilled/NoPend` (`Expired`) | OrderAdopted |
 | `Ack/Expired/Unfilled/NoPend` | `ClientTimer` | `Ignored(AlreadyTerminal)` | `Ack/Expired/Unfilled/NoPend` (`Expired`) | - |
 | `Ack/Expired/Unfilled/NoPend` | `ClientPurge` | `Applied` | `Purged` | OrderPurged |
@@ -654,7 +654,7 @@ Every cell executes the real `VenueRegistry::apply` or `ClientRegistry::apply`, 
 | `Ack/Expired/Partial/NoPend` | `OnRestated` | `Applied` | `Ack/Expired/Partial/NoPend` (`Expired`) | ReconciliationRequired |
 | `Ack/Expired/Partial/NoPend` | `OnTradeCancel` | `Applied` | `Ack/Expired/Unfilled/NoPend` (`Expired`) | ExecutionBusted |
 | `Ack/Expired/Partial/NoPend` | `OnTradeCorrect` | `Applied` | `Ack/Expired/Partial/NoPend` (`Expired`) | ExecutionCorrected |
-| `Ack/Expired/Partial/NoPend` | `OnOrderSnapshot` | `Applied` | `Ack/Open/Partial/NoPend` (`PartFilled`) | - |
+| `Ack/Expired/Partial/NoPend` | `OnOrderSnapshot` | `Applied` | `Ack/Open/Partial/NoPend` (`PartFilled`) | ReconciliationRequired, ScheduleTimer |
 | `Ack/Expired/Partial/NoPend` | `AdoptOrder` | `Applied` | `Ack/Expired/Partial/NoPend` (`Expired`) | OrderAdopted |
 | `Ack/Expired/Partial/NoPend` | `ClientTimer` | `Ignored(AlreadyTerminal)` | `Ack/Expired/Partial/NoPend` (`Expired`) | - |
 | `Ack/Expired/Partial/NoPend` | `ClientPurge` | `Applied` | `Purged` | OrderPurged |

@@ -1648,8 +1648,8 @@ fn issue_58_no_spurious_cancel_reject_before_send_and_bounded_retries() {
     let mut reg = ClientRegistry::try_new(RegistryConfig::for_orders(32, [0x59; 16])).expect("reg");
     let mut orch = ContingentOrchestrator::with_config(OrchestratorConfig {
         id_prefix: String::from("cxl"),
-        next_group_id: 1,
-        next_cancel_seq: 1,
+        next_group_id: Some(1),
+        next_cancel_seq: Some(1),
         max_cancel_retries: 3,
     })
     .expect("valid config");
@@ -1977,8 +1977,8 @@ fn issue_61_orchestrator_validates_id_prefix_at_construction() {
     let mut reg = ClientRegistry::try_new(RegistryConfig::for_orders(8, [0x61; 16])).expect("reg");
     let mut orch = ContingentOrchestrator::with_config(OrchestratorConfig {
         id_prefix: "p".repeat(MAX_ORCHESTRATOR_PREFIX_LEN),
-        next_group_id: u64::MAX,
-        next_cancel_seq: u64::MAX,
+        next_group_id: Some(u64::MAX),
+        next_cancel_seq: Some(u64::MAX),
         max_cancel_retries: 3,
     })
     .expect("max-len prefix valid");
@@ -2757,8 +2757,8 @@ fn issue_107_rejected_resize_observed_and_coalesced_and_bounded_retries() {
     let mut reg = ClientRegistry::try_new(RegistryConfig::for_orders(32, [0xA7; 16])).expect("reg");
     let mut orch = ContingentOrchestrator::with_config(OrchestratorConfig {
         id_prefix: String::from("cxl"),
-        next_group_id: 1,
-        next_cancel_seq: 1,
+        next_group_id: Some(1),
+        next_cancel_seq: Some(1),
         max_cancel_retries: 2,
     })
     .expect("orch");
@@ -4661,8 +4661,8 @@ fn issue_140_canceling_sibling_resizes_and_busts_per_target_budget_and_oversized
     {
         let mut orch = ContingentOrchestrator::with_config(OrchestratorConfig {
             id_prefix: String::from("r140"),
-            next_group_id: 1,
-            next_cancel_seq: 1,
+            next_group_id: Some(1),
+            next_cancel_seq: Some(1),
             max_cancel_retries: 2,
         })
         .expect("orch");
@@ -4919,8 +4919,8 @@ fn issue_147_orchestrator_bracket_events_canceling_sibling_and_no_contradictory_
     {
         let mut orch = ContingentOrchestrator::with_config(OrchestratorConfig {
             id_prefix: String::from("c147-2"),
-            next_group_id: 1,
-            next_cancel_seq: 1,
+            next_group_id: Some(1),
+            next_cancel_seq: Some(1),
             max_cancel_retries: 3,
         })
         .expect("orch");
@@ -4997,8 +4997,8 @@ fn issue_147_orchestrator_bracket_events_canceling_sibling_and_no_contradictory_
     {
         let mut orch = ContingentOrchestrator::with_config(OrchestratorConfig {
             id_prefix: String::from("c147-3"),
-            next_group_id: 1,
-            next_cancel_seq: 1,
+            next_group_id: Some(1),
+            next_cancel_seq: Some(1),
             max_cancel_retries: 3,
         })
         .expect("orch");
@@ -5078,8 +5078,8 @@ fn issue_147_orchestrator_bracket_events_canceling_sibling_and_no_contradictory_
     {
         let mut orch = ContingentOrchestrator::with_config(OrchestratorConfig {
             id_prefix: String::from("c147-4"),
-            next_group_id: 1,
-            next_cancel_seq: 1,
+            next_group_id: Some(1),
+            next_cancel_seq: Some(1),
             max_cancel_retries: 3,
         })
         .expect("orch");
@@ -5187,8 +5187,8 @@ fn issue_147_orchestrator_bracket_events_canceling_sibling_and_no_contradictory_
     ] {
         let mut orch = ContingentOrchestrator::with_config(OrchestratorConfig {
             id_prefix: format!("c147-{tag}"),
-            next_group_id: 1,
-            next_cancel_seq: 1,
+            next_group_id: Some(1),
+            next_cancel_seq: Some(1),
             max_cancel_retries: 1,
         })
         .expect("orch");
@@ -5299,8 +5299,8 @@ fn issue_154_dual_fill_cancels_working_leg_and_over_execution_alerts() {
     {
         let mut orch = ContingentOrchestrator::with_config(OrchestratorConfig {
             id_prefix: String::from("c154-1a"),
-            next_group_id: 1,
-            next_cancel_seq: 1,
+            next_group_id: Some(1),
+            next_cancel_seq: Some(1),
             max_cancel_retries: 2,
         })
         .expect("orch");
@@ -5384,8 +5384,8 @@ fn issue_154_dual_fill_cancels_working_leg_and_over_execution_alerts() {
     {
         let mut orch = ContingentOrchestrator::with_config(OrchestratorConfig {
             id_prefix: String::from("c154-1b"),
-            next_group_id: 1,
-            next_cancel_seq: 1,
+            next_group_id: Some(1),
+            next_cancel_seq: Some(1),
             max_cancel_retries: 2,
         })
         .expect("orch");
@@ -5515,8 +5515,8 @@ fn issue_154_dual_fill_cancels_working_leg_and_over_execution_alerts() {
     {
         let mut orch = ContingentOrchestrator::with_config(OrchestratorConfig {
             id_prefix: String::from("c154-2"),
-            next_group_id: 1,
-            next_cancel_seq: 1,
+            next_group_id: Some(1),
+            next_cancel_seq: Some(1),
             max_cancel_retries: 2,
         })
         .expect("orch");
@@ -5664,8 +5664,8 @@ fn issue_154_dual_fill_cancels_working_leg_and_over_execution_alerts() {
     {
         let mut orch = ContingentOrchestrator::with_config(OrchestratorConfig {
             id_prefix: String::from("c154-3a"),
-            next_group_id: 1,
-            next_cancel_seq: 1,
+            next_group_id: Some(1),
+            next_cancel_seq: Some(1),
             max_cancel_retries: 1,
         })
         .expect("orch");
@@ -5769,8 +5769,8 @@ fn issue_154_dual_fill_cancels_working_leg_and_over_execution_alerts() {
     {
         let mut orch = ContingentOrchestrator::with_config(OrchestratorConfig {
             id_prefix: String::from("c154-3b"),
-            next_group_id: 1,
-            next_cancel_seq: 1,
+            next_group_id: Some(1),
+            next_cancel_seq: Some(1),
             max_cancel_retries: 0,
         })
         .expect("orch");

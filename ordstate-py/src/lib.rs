@@ -1,10 +1,11 @@
 //! Python bindings for `ordstate-core` built with PyO3 + maturin (`abi3-py39`).
 
 use ordstate_core::prelude::*;
+use ordstate_core::state::order::{PendingCancel, PendingReplace};
 use pyo3::exceptions::PyValueError;
 use pyo3::intern;
 use pyo3::prelude::*;
-use pyo3::types::{PyBool, PyBytes, PyDict, PyList, PyString};
+use pyo3::types::{PyBool, PyBytes, PyDict, PyList, PyString, PyTuple};
 
 use std::collections::HashSet;
 use std::sync::OnceLock;
@@ -1133,10 +1134,13 @@ impl RegistryConfig {
             seed.copy_from_slice(bytes);
         }
         let mut cfg = ordstate_core::types::config::RegistryConfig::for_orders(max_orders, seed);
-        if let Some(v) = max_aliases {
-            cfg.max_aliases = v;
-        }
         cfg.max_aliases_per_order = max_aliases_per_order;
+        cfg.max_aliases = match max_aliases {
+            Some(v) => v,
+            None => max_orders
+                .saturating_mul(3u32.saturating_add(max_aliases_per_order))
+                .min(ordstate_core::types::config::MAX_CONFIG_ALIASES),
+        };
         if let Some(v) = max_ledger_entries {
             cfg.max_ledger_entries = v;
         }
@@ -1386,6 +1390,21 @@ impl PyObsBoundary {
         self.inner.seq().get().hash(&mut h);
         h.finish() as isize
     }
+
+    fn __reduce__<'py>(&self, py: Python<'py>) -> PyResult<(Bound<'py, PyAny>, (u64, u64))> {
+        Ok((
+            py.get_type::<Self>().into_any(),
+            (self.inner.epoch(), self.inner.seq().get()),
+        ))
+    }
+
+    fn __copy__(&self) -> Self {
+        *self
+    }
+
+    fn __deepcopy__(&self, _memo: &Bound<'_, PyAny>) -> Self {
+        *self
+    }
 }
 
 fn parse_obs_boundary(obj: Option<&Bound<'_, PyAny>>) -> PyResult<Option<ObsBoundary>> {
@@ -1551,8 +1570,26 @@ impl OrderSnapshot {
     }
 
     #[getter]
+    fn display_qty(&self) -> Option<Qty> {
+        self.inner.display_qty.map(|q| Qty { inner: q.as_qty() })
+    }
+
+    #[getter]
+    fn min_qty(&self) -> Option<Qty> {
+        self.inner.min_qty.map(|q| Qty { inner: q.as_qty() })
+    }
+
+    #[getter]
     fn avg_px(&self) -> Option<Price> {
         self.inner.avg_px.map(|inner| Price { inner })
+    }
+
+    #[getter]
+    fn reported_status<'py>(&self, py: Python<'py>) -> Option<Bound<'py, PyString>> {
+        self.inner.reported_status.map(|s| {
+            let b = [s.fix_byte()];
+            bytes_to_py_str(py, &b)
+        })
     }
 
     #[getter]
@@ -1569,6 +1606,192 @@ impl OrderSnapshot {
     fn obs_boundary(&self) -> Option<PyObsBoundary> {
         self.inner.obs_boundary.map(|inner| PyObsBoundary { inner })
     }
+
+    fn __eq__(&self, py: Python<'_>, other: &Bound<'_, PyAny>) -> Py<PyAny> {
+        match other.extract::<PyRef<'_, OrderSnapshot>>() {
+            Ok(o) => PyBool::new(py, self.inner == o.inner)
+                .to_owned()
+                .into_any()
+                .unbind(),
+            Err(_) => py.NotImplemented(),
+        }
+    }
+
+    fn __copy__(&self) -> Self {
+        self.clone()
+    }
+
+    fn __deepcopy__(&self, _memo: &Bound<'_, PyAny>) -> Self {
+        self.clone()
+    }
+
+    fn __reduce__<'py>(
+        &self,
+        py: Python<'py>,
+    ) -> PyResult<(Bound<'py, PyAny>, Bound<'py, PyTuple>)> {
+        let args = PyTuple::new(
+            py,
+            [
+                self.side().into_pyobject(py)?.into_any(),
+                self.ord_type().into_pyobject(py)?.into_any(),
+                self.tif().into_pyobject(py)?.into_any(),
+                self.order_qty().into_pyobject(py)?.into_any(),
+                self.cum_qty().into_pyobject(py)?.into_any(),
+                self.ack().into_pyobject(py)?.into_any(),
+                self.closure().into_pyobject(py)?.into_any(),
+                self.is_triggered().into_pyobject(py)?.to_owned().into_any(),
+                self.exec_inst().into_pyobject(py)?.into_any(),
+                self.limit_px().into_pyobject(py)?.into_any(),
+                self.stop_px().into_pyobject(py)?.into_any(),
+                self.display_qty().into_pyobject(py)?.into_any(),
+                self.min_qty().into_pyobject(py)?.into_any(),
+                self.price_spec(py)?.into_pyobject(py)?.into_any(),
+                self.expire_at().into_pyobject(py)?.into_any(),
+                self.leaves_qty().into_pyobject(py)?.into_any(),
+                self.avg_px().into_pyobject(py)?.into_any(),
+                self.reported_status(py).into_pyobject(py)?.into_any(),
+                self.obs_boundary().into_pyobject(py)?.into_any(),
+            ],
+        )?;
+        Ok((py.get_type::<Self>().into_any(), args))
+    }
+}
+
+fn parse_pending_cancel(v: Option<&Bound<'_, PyAny>>) -> PyResult<Option<PendingCancel>> {
+    let Some(obj) = v else {
+        return Ok(None);
+    };
+    if obj.is_none() {
+        return Ok(None);
+    }
+    if let Ok(s) = obj.extract::<String>() {
+        return Ok(Some(PendingCancel {
+            req_cl_ord_id: ClOrdId::try_new(s.as_bytes()).map_err(to_py_err)?,
+        }));
+    }
+    if let Ok(d) = obj.downcast::<PyDict>() {
+        let req_id: String = d
+            .get_item("req_cl_ord_id")?
+            .ok_or_else(|| {
+                PyValueError::new_err("pending_cancel dict must contain 'req_cl_ord_id'")
+            })?
+            .extract()?;
+        return Ok(Some(PendingCancel {
+            req_cl_ord_id: ClOrdId::try_new(req_id.as_bytes()).map_err(to_py_err)?,
+        }));
+    }
+    Err(PyValueError::new_err(
+        "pending_cancel must be a dict with 'req_cl_ord_id', a str, or None",
+    ))
+}
+
+const PENDING_REPLACE_KEYS: &[&str] = &[
+    "req_cl_ord_id",
+    "new_qty",
+    "new_limit_px",
+    "new_stop_px",
+    "new_expire_at",
+    "new_display_qty",
+    "new_min_qty",
+    "new_price_spec",
+];
+
+fn check_pending_replace_keys(dict: &Bound<'_, PyDict>) -> PyResult<()> {
+    for (k, _) in dict.iter() {
+        let key: String = k
+            .extract()
+            .map_err(|_| PyValueError::new_err("pending_replace keys must be strings"))?;
+        if !PENDING_REPLACE_KEYS.contains(&key.as_str()) {
+            return Err(PyValueError::new_err(format!(
+                "unknown key '{key}' in pending_replace"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn parse_pending_replace(
+    v: Option<&Bound<'_, PyDict>>,
+    term_price_scale: u8,
+    term_qty_scale: u8,
+) -> PyResult<Option<PendingReplace>> {
+    let Some(d) = v else {
+        return Ok(None);
+    };
+    check_pending_replace_keys(d)?;
+    let req_id: String = d
+        .get_item("req_cl_ord_id")?
+        .ok_or_else(|| PyValueError::new_err("pending_replace dict must contain 'req_cl_ord_id'"))?
+        .extract()?;
+    let new_qty_obj = d
+        .get_item("new_qty")?
+        .ok_or_else(|| PyValueError::new_err("pending_replace dict must contain 'new_qty'"))?;
+    let new_qty = new_qty_obj
+        .extract::<PyRef<'_, Qty>>()?
+        .inner
+        .rescale_to_command_scale(term_qty_scale)
+        .map_err(to_py_err)?;
+
+    let new_limit_px = match parse_field_update_price(d.get_item("new_limit_px")?.as_ref())? {
+        FieldUpdate::Keep => FieldUpdate::Keep,
+        FieldUpdate::Clear => FieldUpdate::Clear,
+        FieldUpdate::Set(p) => FieldUpdate::Set(
+            p.rescale_to_command_scale(term_price_scale)
+                .map_err(to_py_err)?,
+        ),
+    };
+    let new_stop_px = match parse_field_update_price(d.get_item("new_stop_px")?.as_ref())? {
+        FieldUpdate::Keep => FieldUpdate::Keep,
+        FieldUpdate::Clear => FieldUpdate::Clear,
+        FieldUpdate::Set(p) => FieldUpdate::Set(
+            p.rescale_to_command_scale(term_price_scale)
+                .map_err(to_py_err)?,
+        ),
+    };
+    let new_expire_at = parse_field_update_ts(d.get_item("new_expire_at")?.as_ref())?;
+    let new_display_qty = match parse_field_update_qty(d.get_item("new_display_qty")?.as_ref())? {
+        FieldUpdate::Keep => FieldUpdate::Keep,
+        FieldUpdate::Clear => FieldUpdate::Clear,
+        FieldUpdate::Set(q) => FieldUpdate::Set(
+            q.rescale_to_command_scale(term_qty_scale)
+                .map_err(to_py_err)?,
+        ),
+    };
+    let new_min_qty = match parse_field_update_qty(d.get_item("new_min_qty")?.as_ref())? {
+        FieldUpdate::Keep => FieldUpdate::Keep,
+        FieldUpdate::Clear => FieldUpdate::Clear,
+        FieldUpdate::Set(q) => FieldUpdate::Set(
+            q.rescale_to_command_scale(term_qty_scale)
+                .map_err(to_py_err)?,
+        ),
+    };
+    let new_price_spec = parse_field_update_price_spec(d.get_item("new_price_spec")?.as_ref())?;
+
+    Ok(Some(PendingReplace {
+        req_cl_ord_id: ClOrdId::try_new(req_id.as_bytes()).map_err(to_py_err)?,
+        new_qty,
+        new_limit_px,
+        new_stop_px,
+        new_expire_at,
+        new_display_qty,
+        new_min_qty,
+        new_price_spec,
+    }))
+}
+
+fn field_update_to_py_value<'py, T, F>(
+    py: Python<'py>,
+    upd: FieldUpdate<T>,
+    conv: F,
+) -> PyResult<Py<PyAny>>
+where
+    F: FnOnce(Python<'py>, T) -> PyResult<Py<PyAny>>,
+{
+    match upd {
+        FieldUpdate::Keep => Ok(py.None()),
+        FieldUpdate::Clear => Ok(clear_singleton(py)?.into_any()),
+        FieldUpdate::Set(v) => conv(py, v),
+    }
 }
 
 /// Complete venue per-order snapshot returned by `VenueRegistry.export_order`
@@ -1581,6 +1804,114 @@ pub struct VenueOrderSnapshot {
 
 #[pymethods]
 impl VenueOrderSnapshot {
+    #[new]
+    #[pyo3(signature = (
+        instrument_id,
+        active_cl_ord_id,
+        side,
+        ord_type,
+        tif,
+        order_qty,
+        cum_executed,
+        term_price_scale = 0,
+        term_qty_scale = 0,
+        active_venue_order_id = None,
+        ack = "acknowledged",
+        closure = "open",
+        is_triggered = false,
+        exec_inst = 0,
+        limit_px = None,
+        stop_px = None,
+        display_qty = None,
+        min_qty = None,
+        price_spec = None,
+        notional = 0,
+        expire_at = None,
+        deadline_rev = 0,
+        last_restate_rev = 0,
+        user_data = 0,
+        pending_cancel = None,
+        pending_replace = None,
+    ))]
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        instrument_id: &str,
+        active_cl_ord_id: &str,
+        side: &str,
+        ord_type: &str,
+        tif: &str,
+        order_qty: &Qty,
+        cum_executed: &Qty,
+        term_price_scale: u8,
+        term_qty_scale: u8,
+        active_venue_order_id: Option<&str>,
+        ack: &str,
+        closure: &str,
+        is_triggered: bool,
+        exec_inst: u32,
+        limit_px: Option<&Price>,
+        stop_px: Option<&Price>,
+        display_qty: Option<&Qty>,
+        min_qty: Option<&Qty>,
+        price_spec: Option<&Bound<'_, PyDict>>,
+        notional: i128,
+        expire_at: Option<u64>,
+        deadline_rev: u64,
+        last_restate_rev: u64,
+        user_data: u64,
+        pending_cancel: Option<&Bound<'_, PyAny>>,
+        pending_replace: Option<&Bound<'_, PyDict>>,
+    ) -> PyResult<Self> {
+        if term_price_scale > ordstate_core::types::fixed::MAX_SCALE {
+            return Err(PyValueError::new_err(format!(
+                "term_price_scale {term_price_scale} exceeds maximum scale {}",
+                ordstate_core::types::fixed::MAX_SCALE
+            )));
+        }
+        if term_qty_scale > ordstate_core::types::fixed::MAX_SCALE {
+            return Err(PyValueError::new_err(format!(
+                "term_qty_scale {term_qty_scale} exceeds maximum scale {}",
+                ordstate_core::types::fixed::MAX_SCALE
+            )));
+        }
+        let parsed_price_spec = parse_price_spec(price_spec)?;
+        let parsed_pending_cancel = parse_pending_cancel(pending_cancel)?;
+        let parsed_pending_replace =
+            parse_pending_replace(pending_replace, term_price_scale, term_qty_scale)?;
+        let inner = ordstate_core::venue::VenueOrderSnapshot {
+            instrument_id: InstrumentId::try_new(instrument_id.as_bytes()).map_err(to_py_err)?,
+            active_cl_ord_id: ClOrdId::try_new(active_cl_ord_id.as_bytes()).map_err(to_py_err)?,
+            active_venue_order_id: active_venue_order_id
+                .map(|s| VenueOrderId::try_new(s.as_bytes()))
+                .transpose()
+                .map_err(to_py_err)?,
+            ack: parse_ack_state(ack)?,
+            closure: parse_closure_state(closure)?,
+            side: parse_side(side)?,
+            ord_type: parse_ord_type(ord_type)?,
+            tif: parse_tif(tif)?,
+            is_triggered,
+            exec_inst: ExecInstFlags(exec_inst),
+            term_price_scale,
+            term_qty_scale,
+            order_qty: to_non_zero_qty(order_qty)?,
+            limit_px: limit_px.map(|p| p.inner),
+            stop_px: stop_px.map(|p| p.inner),
+            display_qty: display_qty.map(to_non_zero_qty).transpose()?,
+            min_qty: min_qty.map(to_non_zero_qty).transpose()?,
+            price_spec: parsed_price_spec,
+            cum_executed: cum_executed.inner,
+            notional: RawNotional(notional),
+            expire_at: expire_at.map(Timestamp),
+            deadline_rev: DeadlineRev::new(deadline_rev),
+            last_restate_rev,
+            user_data: UserData(user_data),
+            pending_cancel: parsed_pending_cancel,
+            pending_replace: parsed_pending_replace,
+        };
+        Ok(Self { inner })
+    }
+
     #[getter]
     fn instrument_id<'py>(&self, py: Python<'py>) -> Bound<'py, PyString> {
         bytes_to_py_str(py, self.inner.instrument_id.as_bytes())
@@ -1624,6 +1955,26 @@ impl VenueOrderSnapshot {
     }
 
     #[getter]
+    fn is_triggered(&self) -> bool {
+        self.inner.is_triggered
+    }
+
+    #[getter]
+    fn exec_inst(&self) -> u32 {
+        self.inner.exec_inst.0
+    }
+
+    #[getter]
+    fn term_price_scale(&self) -> u8 {
+        self.inner.term_price_scale
+    }
+
+    #[getter]
+    fn term_qty_scale(&self) -> u8 {
+        self.inner.term_qty_scale
+    }
+
+    #[getter]
     fn order_qty(&self) -> Qty {
         Qty {
             inner: self.inner.order_qty.as_qty(),
@@ -1648,13 +1999,211 @@ impl VenueOrderSnapshot {
     }
 
     #[getter]
+    fn display_qty(&self) -> Option<Qty> {
+        self.inner.display_qty.map(|q| Qty { inner: q.as_qty() })
+    }
+
+    #[getter]
+    fn min_qty(&self) -> Option<Qty> {
+        self.inner.min_qty.map(|q| Qty { inner: q.as_qty() })
+    }
+
+    #[getter]
+    fn price_spec<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyDict>>> {
+        price_spec_to_py(py, self.inner.price_spec)
+    }
+
+    #[getter]
+    fn notional(&self) -> i128 {
+        self.inner.notional.get()
+    }
+
+    #[getter]
     fn expire_at(&self) -> Option<u64> {
         self.inner.expire_at.map(|t| t.0)
     }
 
     #[getter]
+    fn deadline_rev(&self) -> u64 {
+        self.inner.deadline_rev.get()
+    }
+
+    #[getter]
+    fn last_restate_rev(&self) -> u64 {
+        self.inner.last_restate_rev
+    }
+
+    #[getter]
     fn user_data(&self) -> u64 {
         self.inner.user_data.0
+    }
+
+    #[getter]
+    fn pending_cancel<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyDict>>> {
+        match self.inner.pending_cancel {
+            None => Ok(None),
+            Some(pc) => {
+                let d = PyDict::new(py);
+                d.set_item(
+                    intern!(py, "req_cl_ord_id"),
+                    bytes_to_py_str(py, pc.req_cl_ord_id.as_bytes()),
+                )?;
+                Ok(Some(d))
+            }
+        }
+    }
+
+    #[getter]
+    fn pending_replace<'py>(&self, py: Python<'py>) -> PyResult<Option<Bound<'py, PyDict>>> {
+        let Some(pr) = self.inner.pending_replace else {
+            return Ok(None);
+        };
+        let p_scale = self.inner.term_price_scale;
+        let q_scale = self.inner.term_qty_scale;
+        let d = PyDict::new(py);
+        d.set_item(
+            intern!(py, "req_cl_ord_id"),
+            bytes_to_py_str(py, pr.req_cl_ord_id.as_bytes()),
+        )?;
+        d.set_item(
+            intern!(py, "new_qty"),
+            Py::new(
+                py,
+                Qty {
+                    inner: ordstate_core::types::fixed::Qty::try_new(pr.new_qty.get(), q_scale)
+                        .map_err(to_py_err)?,
+                },
+            )?,
+        )?;
+        d.set_item(
+            intern!(py, "new_limit_px"),
+            field_update_to_py_value(py, pr.new_limit_px, |py, raw| {
+                Ok(Py::new(
+                    py,
+                    Price {
+                        inner: ordstate_core::types::fixed::Price::try_new(raw.get(), p_scale)
+                            .map_err(to_py_err)?,
+                    },
+                )?
+                .into_any())
+            })?,
+        )?;
+        d.set_item(
+            intern!(py, "new_stop_px"),
+            field_update_to_py_value(py, pr.new_stop_px, |py, raw| {
+                Ok(Py::new(
+                    py,
+                    Price {
+                        inner: ordstate_core::types::fixed::Price::try_new(raw.get(), p_scale)
+                            .map_err(to_py_err)?,
+                    },
+                )?
+                .into_any())
+            })?,
+        )?;
+        d.set_item(
+            intern!(py, "new_expire_at"),
+            field_update_to_py_value(py, pr.new_expire_at, |py, ts| {
+                Ok(ts.0.into_pyobject(py)?.into_any().unbind())
+            })?,
+        )?;
+        d.set_item(
+            intern!(py, "new_display_qty"),
+            field_update_to_py_value(py, pr.new_display_qty, |py, raw| {
+                Ok(Py::new(
+                    py,
+                    Qty {
+                        inner: ordstate_core::types::fixed::Qty::try_new(raw.get(), q_scale)
+                            .map_err(to_py_err)?,
+                    },
+                )?
+                .into_any())
+            })?,
+        )?;
+        d.set_item(
+            intern!(py, "new_min_qty"),
+            field_update_to_py_value(py, pr.new_min_qty, |py, raw| {
+                Ok(Py::new(
+                    py,
+                    Qty {
+                        inner: ordstate_core::types::fixed::Qty::try_new(raw.get(), q_scale)
+                            .map_err(to_py_err)?,
+                    },
+                )?
+                .into_any())
+            })?,
+        )?;
+        d.set_item(
+            intern!(py, "new_price_spec"),
+            field_update_to_py_value(py, pr.new_price_spec, |py, spec| {
+                let dict = match price_spec_to_py(py, spec)? {
+                    Some(dict) => dict,
+                    None => {
+                        let none_dict = PyDict::new(py);
+                        none_dict.set_item(intern!(py, "kind"), intern!(py, "none"))?;
+                        none_dict
+                    }
+                };
+                Ok(dict.into_any().unbind())
+            })?,
+        )?;
+        Ok(Some(d))
+    }
+
+    fn __eq__(&self, py: Python<'_>, other: &Bound<'_, PyAny>) -> Py<PyAny> {
+        match other.extract::<PyRef<'_, VenueOrderSnapshot>>() {
+            Ok(o) => PyBool::new(py, self.inner == o.inner)
+                .to_owned()
+                .into_any()
+                .unbind(),
+            Err(_) => py.NotImplemented(),
+        }
+    }
+
+    fn __copy__(&self) -> Self {
+        self.clone()
+    }
+
+    fn __deepcopy__(&self, _memo: &Bound<'_, PyAny>) -> Self {
+        self.clone()
+    }
+
+    fn __reduce__<'py>(
+        &self,
+        py: Python<'py>,
+    ) -> PyResult<(Bound<'py, PyAny>, Bound<'py, PyTuple>)> {
+        let args = PyTuple::new(
+            py,
+            [
+                self.instrument_id(py).into_any(),
+                self.active_cl_ord_id(py).into_any(),
+                self.side().into_pyobject(py)?.into_any(),
+                self.ord_type().into_pyobject(py)?.into_any(),
+                self.tif().into_pyobject(py)?.into_any(),
+                self.order_qty().into_pyobject(py)?.into_any(),
+                self.cum_executed().into_pyobject(py)?.into_any(),
+                self.term_price_scale().into_pyobject(py)?.into_any(),
+                self.term_qty_scale().into_pyobject(py)?.into_any(),
+                self.active_venue_order_id(py).into_pyobject(py)?.into_any(),
+                self.ack().into_pyobject(py)?.into_any(),
+                self.closure().into_pyobject(py)?.into_any(),
+                self.is_triggered().into_pyobject(py)?.to_owned().into_any(),
+                self.exec_inst().into_pyobject(py)?.into_any(),
+                self.limit_px().into_pyobject(py)?.into_any(),
+                self.stop_px().into_pyobject(py)?.into_any(),
+                self.display_qty().into_pyobject(py)?.into_any(),
+                self.min_qty().into_pyobject(py)?.into_any(),
+                self.price_spec(py)?.into_pyobject(py)?.into_any(),
+                self.notional().into_pyobject(py)?.into_any(),
+                self.expire_at().into_pyobject(py)?.into_any(),
+                self.deadline_rev().into_pyobject(py)?.into_any(),
+                self.last_restate_rev().into_pyobject(py)?.into_any(),
+                self.user_data().into_pyobject(py)?.into_any(),
+                self.pending_cancel(py)?.into_pyobject(py)?.into_any(),
+                self.pending_replace(py)?.into_pyobject(py)?.into_any(),
+            ],
+        )?;
+        Ok((py.get_type::<Self>().into_any(), args))
     }
 }
 
@@ -3298,6 +3847,8 @@ impl ClientRegistry {
         venue_order_id = None,
         freshness_proven = false,
         obs_boundary = None,
+        reported_status = None,
+        alias_segment = None,
     ))]
     #[allow(clippy::too_many_arguments)]
     fn on_execution<'py>(
@@ -3315,6 +3866,8 @@ impl ClientRegistry {
         venue_order_id: Option<&str>,
         freshness_proven: bool,
         obs_boundary: Option<&Bound<'_, PyAny>>,
+        reported_status: Option<&str>,
+        alias_segment: Option<&str>,
     ) -> PyResult<Bound<'py, PyDict>> {
         let input = ClientInput::OnExecution {
             target: OrderRef::Key(key_from_u64(order_key)?),
@@ -3333,8 +3886,11 @@ impl ClientRegistry {
             reported_cum: reported_cum.map(|q| q.inner),
             reported_leaves: reported_leaves.map(|q| q.inner),
             reported_avg_px: reported_avg_px.map(|p| p.inner),
-            reported_status: None,
-            alias_segment: None,
+            reported_status: reported_status.map(parse_reported_status).transpose()?,
+            alias_segment: alias_segment
+                .map(|s| ExtId::try_non_empty(s.as_bytes(), "alias_segment"))
+                .transpose()
+                .map_err(to_py_err)?,
             freshness_proven,
             ts: Timestamp(ts),
         };
@@ -3360,7 +3916,17 @@ impl ClientRegistry {
         pack_client_result(py, res, &buf)
     }
 
-    #[pyo3(signature = (order_key, ts, cl_ord_id = None, venue_order_id = None, reported_cum = None, obs_boundary = None))]
+    #[pyo3(signature = (
+        order_key,
+        ts,
+        cl_ord_id = None,
+        venue_order_id = None,
+        reported_cum = None,
+        obs_boundary = None,
+        reported_leaves = None,
+        reported_avg_px = None,
+    ))]
+    #[allow(clippy::too_many_arguments)]
     fn on_canceled<'py>(
         &mut self,
         py: Python<'py>,
@@ -3370,6 +3936,8 @@ impl ClientRegistry {
         venue_order_id: Option<&str>,
         reported_cum: Option<&Qty>,
         obs_boundary: Option<&Bound<'_, PyAny>>,
+        reported_leaves: Option<&Qty>,
+        reported_avg_px: Option<&Price>,
     ) -> PyResult<Bound<'py, PyDict>> {
         let input = ClientInput::OnCanceled {
             target: OrderRef::Key(key_from_u64(order_key)?),
@@ -3383,8 +3951,8 @@ impl ClientRegistry {
                 .map_err(to_py_err)?,
             obs_boundary: parse_obs_boundary(obs_boundary)?,
             reported_cum: reported_cum.map(|q| q.inner),
-            reported_leaves: None,
-            reported_avg_px: None,
+            reported_leaves: reported_leaves.map(|q| q.inner),
+            reported_avg_px: reported_avg_px.map(|p| p.inner),
             ts: Timestamp(ts),
         };
         let mut buf = [None; MAX_OUTPUTS_PER_CALL];
@@ -3454,6 +4022,8 @@ impl ClientRegistry {
         new_min_qty = None,
         new_price_spec = None,
         obs_boundary = None,
+        cl_ord_id = None,
+        venue_order_id = None,
     ))]
     #[allow(clippy::too_many_arguments)]
     fn on_replaced<'py>(
@@ -3473,11 +4043,19 @@ impl ClientRegistry {
         new_min_qty: Option<&Bound<'_, PyAny>>,
         new_price_spec: Option<&Bound<'_, PyAny>>,
         obs_boundary: Option<&Bound<'_, PyAny>>,
+        cl_ord_id: Option<&str>,
+        venue_order_id: Option<&str>,
     ) -> PyResult<Bound<'py, PyDict>> {
         let input = ClientInput::OnReplaced {
             target: OrderRef::Key(key_from_u64(order_key)?),
-            cl_ord_id: None,
-            venue_order_id: None,
+            cl_ord_id: cl_ord_id
+                .map(|s| ClOrdId::try_new(s.as_bytes()))
+                .transpose()
+                .map_err(to_py_err)?,
+            venue_order_id: venue_order_id
+                .map(|s| VenueOrderId::try_new(s.as_bytes()))
+                .transpose()
+                .map_err(to_py_err)?,
             obs_boundary: parse_obs_boundary(obs_boundary)?,
             req_cl_ord_id: req_cl_ord_id
                 .map(|s| ClOrdId::try_new(s.as_bytes()))

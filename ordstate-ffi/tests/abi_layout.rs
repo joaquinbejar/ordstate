@@ -1374,7 +1374,7 @@ fn test_all_37_output_payload_encodings_and_worst_case_arena_bound() {
             ),
             ORDSTATE_STATUS_BUFFER_TOO_SMALL
         );
-        assert_eq!(outcome.outputs_required, 3);
+        assert_eq!(outcome.outputs_required, 4);
         assert_eq!(outcome.arena_required, 720);
 
         let mut view = ordstate_order_view_t {
@@ -1389,7 +1389,7 @@ fn test_all_37_output_payload_encodings_and_worst_case_arena_bound() {
         assert_eq!(view.has_pending_cancel, 1);
         assert_eq!(view.has_pending_replace, 1);
 
-        // Retry with exact 720B arena -> OK, writes 3 outputs (EmitExecReport + 2x EmitCancelReject).
+        // Retry with exact 720B arena -> OK, writes 4 outputs (2x EmitCancelReject + CancelTimer + EmitExecReport).
         let mut exact_arena = [0u8; 720];
         assert_eq!(
             ordstate_venue_on_engine_expire(
@@ -1405,7 +1405,7 @@ fn test_all_37_output_payload_encodings_and_worst_case_arena_bound() {
             ),
             ORDSTATE_STATUS_OK
         );
-        assert_eq!(outcome.outputs_written, 3);
+        assert_eq!(outcome.outputs_written, 4);
         assert_eq!(outcome.arena_written, 720);
 
         assert_eq!(

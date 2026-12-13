@@ -110,6 +110,8 @@ struct RestingStopOrder {
     limit_px: Option<u128>,
     display_qty: Option<u64>,
     expire_at: Option<Timestamp>,
+    arm_seq: u64,
+    deferred: bool,
 }
 
 /// Result returned when submitting an order into [`OrderBookVenue`].
@@ -173,6 +175,13 @@ pub struct OrderBookVenue {
     stop_orders: BTreeMap<OrderKey, RestingStopOrder>,
     buy_stop_index: BTreeMap<u128, BTreeSet<OrderKey>>,
     sell_stop_index: BTreeMap<u128, BTreeSet<OrderKey>>,
+    deferred_buy_stops: BTreeMap<u128, BTreeSet<OrderKey>>,
+    deferred_sell_stops: BTreeMap<u128, BTreeSet<OrderKey>>,
+    deferred_buy_checked_to: Option<u128>,
+    deferred_sell_checked_from: Option<u128>,
+    deferred_buy_gen: u64,
+    deferred_sell_gen: u64,
+    next_stop_arm_seq: u64,
     expiring_orders: BTreeSet<(Timestamp, OrderKey)>,
     order_expiry: HashMap<OrderKey, Timestamp>,
     pending_contingent_events: Vec<ContingentEvent>,
@@ -266,6 +275,13 @@ impl OrderBookVenue {
             stop_orders: BTreeMap::new(),
             buy_stop_index: BTreeMap::new(),
             sell_stop_index: BTreeMap::new(),
+            deferred_buy_stops: BTreeMap::new(),
+            deferred_sell_stops: BTreeMap::new(),
+            deferred_buy_checked_to: None,
+            deferred_sell_checked_from: None,
+            deferred_buy_gen: 0,
+            deferred_sell_gen: 0,
+            next_stop_arm_seq: 0,
             expiring_orders: BTreeSet::new(),
             order_expiry: HashMap::new(),
             pending_contingent_events: Vec::new(),
@@ -490,33 +506,33 @@ impl OrderBookVenue {
             return Ok(());
         }
 
-        let mut due_keys = Vec::new();
+        let mut buf = [None; MAX_OUTPUTS_PER_CALL];
+        let mut touched_keys = Vec::new();
+        let mut first_err: Option<BridgeError> = None;
+        // Pop each due key only after its registry expiration succeeds so a mid-loop error
+        // never drops subsequent due keys from `expiring_orders` (#170).
         while let Some(&(exp, key)) = self.expiring_orders.first() {
             if exp > now {
                 break;
             }
-            let _ = self.expiring_orders.pop_first();
-            self.order_expiry.remove(&key);
-            due_keys.push(key);
-        }
-
-        let mut buf = [None; MAX_OUTPUTS_PER_CALL];
-        let mut touched_keys = Vec::new();
-        for key in due_keys {
             let Ok(view) = self.registry.get_order(key) else {
+                let _ = self.expiring_orders.pop_first();
+                self.order_expiry.remove(&key);
                 continue;
             };
             if is_terminal(view.ord_status) {
+                let _ = self.expiring_orders.pop_first();
+                self.order_expiry.remove(&key);
                 continue;
             }
-            if self.remove_stop_order(key).is_none()
-                && let Some(&ob_id) = self.key_to_book.get(&key)
-            {
-                let _ = self.book.cancel_order(ob_id);
-                self.remove_resting_maker(ob_id);
-            }
-            let exp_exec = self.next_exec_id()?;
-            let _ = self.registry.apply(
+            let exp_exec = match self.next_exec_id() {
+                Ok(id) => id,
+                Err(err) => {
+                    first_err = Some(err);
+                    break;
+                }
+            };
+            if let Err(err) = self.registry.apply(
                 VenueInput::EngineExpire {
                     key,
                     exec_id: exp_exec,
@@ -524,16 +540,39 @@ impl OrderBookVenue {
                     ts: now,
                 },
                 &mut buf,
-            )?;
+            ) {
+                first_err = Some(BridgeError::Ordstate(err));
+                break;
+            }
+            let _ = self.expiring_orders.pop_first();
+            self.order_expiry.remove(&key);
+            if self.remove_stop_order(key).is_none()
+                && let Some(&ob_id) = self.key_to_book.get(&key)
+            {
+                let _ = self.book.cancel_order(ob_id);
+                if let Some(side) = self.remove_resting_maker(ob_id) {
+                    self.on_book_side_changed(side);
+                }
+            }
             touched_keys.push(key);
         }
 
-        if touched_keys.is_empty() {
-            return Ok(());
+        if !touched_keys.is_empty() {
+            match self.cascade_updates(touched_keys, now) {
+                Ok((c_ev, m_ev)) => {
+                    self.pending_contingent_events.extend(c_ev);
+                    self.pending_multileg_events.extend(m_ev);
+                }
+                Err(err) => {
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
+            }
         }
-        let (c_ev, m_ev) = self.cascade_updates(touched_keys, now)?;
-        self.pending_contingent_events.extend(c_ev);
-        self.pending_multileg_events.extend(m_ev);
+        if let Some(err) = first_err {
+            return Err(err);
+        }
         Ok(())
     }
 
@@ -674,6 +713,7 @@ impl OrderBookVenue {
             ts,
             &mut touched_keys,
             &mut deferred_stop_events,
+            false,
         )?;
 
         Ok(SubmitCoreOutcome {
@@ -734,6 +774,9 @@ impl OrderBookVenue {
 
         if let Some(used) = self.ledger_used_by_order.remove(&key) {
             self.total_ledger_used = self.total_ledger_used.saturating_sub(used);
+            if used > 0 {
+                self.invalidate_all_deferred_stops();
+            }
         }
         self.remove_book_mapping(key);
         Ok(())
@@ -807,6 +850,11 @@ impl OrderBookVenue {
     ) -> Result<GroupId, BridgeError> {
         let view = self.registry.get_order(entry)?;
         self.validate_child_spec(&child)?;
+        if self.registry.resolve_cl_ord_id(&child.cl_ord_id) == Some(entry) {
+            return Err(BridgeError::Unsupported(
+                "OTO child cl_ord_id must not duplicate entry cl_ord_id",
+            ));
+        }
         let gid = self.contingent.register_oto(entry, child, policy)?;
         if view.cum_executed.mantissa() > 0 || is_terminal(view.ord_status) {
             let (c_ev, m_ev) = self.cascade_updates(vec![entry], self.last_ts)?;
@@ -839,6 +887,14 @@ impl OrderBookVenue {
         let view = self.registry.get_order(entry)?;
         self.validate_child_spec(&take_profit)?;
         self.validate_child_spec(&stop_loss)?;
+        if take_profit.cl_ord_id == stop_loss.cl_ord_id
+            || self.registry.resolve_cl_ord_id(&take_profit.cl_ord_id) == Some(entry)
+            || self.registry.resolve_cl_ord_id(&stop_loss.cl_ord_id) == Some(entry)
+        {
+            return Err(BridgeError::Unsupported(
+                "bracket legs must have distinct cl_ord_ids",
+            ));
+        }
         let gid = self.contingent.register_bracket(
             entry,
             take_profit,
@@ -854,10 +910,15 @@ impl OrderBookVenue {
         Ok(gid)
     }
 
-    /// Evaluates all untriggered resting `Stop` / `StopLimit` orders against `reference_price`,
-    /// triggering any whose stop condition is crossed (`Sell`: `reference_price <= stop_px`,
-    /// `Buy`: `reference_price >= stop_px`), executing them on the book, and cascading any
-    /// contingent/multi-leg updates.
+    /// Evaluates all untriggered resting `Stop` / `StopLimit` orders (including previously
+    /// deferred stops) against `reference_price`, triggering any whose stop condition is crossed
+    /// (`Sell`: `reference_price <= stop_px`, `Buy`: `reference_price >= stop_px`), executing
+    /// them on the book, and cascading any contingent/multi-leg updates.
+    ///
+    /// Simultaneously-crossed stops activate in deterministic stop-price priority (higher stop
+    /// price first for sell stops, lower stop price first for buy stops — i.e., largest distance
+    /// from `reference_price` first), breaking ties by FIFO arm sequence rather than slab slot
+    /// or [`OrderKey`].
     ///
     /// # Errors
     /// Returns [`BridgeError`] if triggering, matching, or cascade processing fails.
@@ -868,7 +929,7 @@ impl OrderBookVenue {
     ) -> Result<(Vec<ContingentEvent>, Vec<MultiLegEvent>), BridgeError> {
         let (mut c_ev, mut m_ev) = self.expire_due(ts)?;
         let mut touched_keys = Vec::new();
-        self.trigger_stops_for_prices(&[reference_price], ts, &mut touched_keys, &mut c_ev)?;
+        self.trigger_stops_for_prices(&[reference_price], ts, &mut touched_keys, &mut c_ev, true)?;
         if touched_keys.is_empty() {
             return Ok((c_ev, m_ev));
         }
@@ -1247,6 +1308,7 @@ impl OrderBookVenue {
             ts,
             &mut touched_keys,
             &mut deferred_stop_events,
+            false,
         )?;
 
         Ok(SubmitCoreOutcome {
@@ -1307,6 +1369,13 @@ impl OrderBookVenue {
 
         let validate_display = |disp: Option<NonZeroQty>| -> Result<(), BridgeError> {
             if let Some(d) = disp {
+                if matches!(spec.tif, TimeInForce::Ioc | TimeInForce::Fok)
+                    || spec.exec_inst.is_all_or_none()
+                {
+                    return Err(BridgeError::Unsupported(
+                        "display_qty is incompatible with IOC, FOK, and ALL_OR_NONE",
+                    ));
+                }
                 if d.scale() != self.qty_scale {
                     return Err(BridgeError::Unsupported(
                         "child display_qty scale does not match venue qty_scale",
@@ -1523,6 +1592,8 @@ impl OrderBookVenue {
 
         // Hold stop order OUTSIDE `self.book` until triggered by a crossing trade or
         // `evaluate_stops`.
+        self.next_stop_arm_seq = self.next_stop_arm_seq.saturating_add(1);
+        let arm_seq = self.next_stop_arm_seq;
         self.insert_stop_order(RestingStopOrder {
             key,
             ob_id,
@@ -1534,6 +1605,8 @@ impl OrderBookVenue {
             limit_px: limit_u128,
             display_qty: disp_u64,
             expire_at: spec.expire_at,
+            arm_seq,
+            deferred: false,
         });
         if let Some(exp) = spec.expire_at {
             self.track_expiry(key, exp);
@@ -1554,50 +1627,144 @@ impl OrderBookVenue {
         ts: Timestamp,
         touched_keys: &mut Vec<OrderKey>,
         deferred_events: &mut Vec<ContingentEvent>,
+        force_reeval_deferred: bool,
     ) -> Result<(), BridgeError> {
         if prices.is_empty() || self.stop_orders.is_empty() {
             return Ok(());
         }
 
         let mut price_queue: VecDeque<u128> = prices.iter().copied().collect();
-        let mut deferred_keys: BTreeSet<OrderKey> = BTreeSet::new();
+        let mut emitted_deferred: BTreeSet<OrderKey> = BTreeSet::new();
         while let Some(ref_px) = price_queue.pop_front() {
-            // O(1) fast path when neither side has any crossed stops at `ref_px` (#89).
-            let has_buy = self
+            // O(1) fast path for active (non-deferred) stops (#89).
+            let has_active_buy = self
                 .buy_stop_index
                 .first_key_value()
                 .is_some_and(|(&min_stop, _)| min_stop <= ref_px);
-            let has_sell = self
+            let has_active_sell = self
                 .sell_stop_index
                 .last_key_value()
                 .is_some_and(|(&max_stop, _)| max_stop >= ref_px);
-            if !has_buy && !has_sell {
+
+            // O(1) fast path for already-deferred stops: skip on routine trade prints until
+            // explicitly re-evaluated via `evaluate_stops` or until ledger capacity / opposing
+            // book structure changes (#170).
+            let check_deferred_buy = !self.deferred_buy_stops.is_empty()
+                && self
+                    .deferred_buy_stops
+                    .first_key_value()
+                    .is_some_and(|(&min_stop, _)| min_stop <= ref_px)
+                && (force_reeval_deferred
+                    || self
+                        .deferred_buy_checked_to
+                        .is_none_or(|checked_to| ref_px > checked_to));
+            let check_deferred_sell = !self.deferred_sell_stops.is_empty()
+                && self
+                    .deferred_sell_stops
+                    .last_key_value()
+                    .is_some_and(|(&max_stop, _)| max_stop >= ref_px)
+                && (force_reeval_deferred
+                    || self
+                        .deferred_sell_checked_from
+                        .is_none_or(|checked_from| ref_px < checked_from));
+
+            if !has_active_buy && !has_active_sell && !check_deferred_buy && !check_deferred_sell {
                 continue;
             }
 
-            let mut to_trigger: Vec<OrderKey> = Vec::new();
-            if has_buy {
-                for (_, keys) in self.buy_stop_index.range(..=ref_px) {
-                    to_trigger.extend(keys.iter().copied());
+            let buy_gen_before = self.deferred_buy_gen;
+            let sell_gen_before = self.deferred_sell_gen;
+
+            let mut to_trigger: Vec<(u128, u64, OrderKey, bool)> = Vec::new();
+            if has_active_buy {
+                for (&stop_px, keys) in self.buy_stop_index.range(..=ref_px) {
+                    for &key in keys {
+                        if let Some(stop) = self.stop_orders.get(&key) {
+                            to_trigger.push((stop_px, stop.arm_seq, key, false));
+                        }
+                    }
                 }
             }
-            if has_sell {
-                for (_, keys) in self.sell_stop_index.range(ref_px..) {
-                    to_trigger.extend(keys.iter().copied());
+            if has_active_sell {
+                for (&stop_px, keys) in self.sell_stop_index.range(ref_px..) {
+                    for &key in keys {
+                        if let Some(stop) = self.stop_orders.get(&key) {
+                            to_trigger.push((stop_px, stop.arm_seq, key, false));
+                        }
+                    }
                 }
             }
-            if to_trigger.len() > 1 {
-                to_trigger.sort_unstable();
+            if check_deferred_buy {
+                let bounds = if force_reeval_deferred {
+                    (
+                        std::ops::Bound::Unbounded,
+                        std::ops::Bound::Included(ref_px),
+                    )
+                } else if let Some(checked_to) = self.deferred_buy_checked_to {
+                    (
+                        std::ops::Bound::Excluded(checked_to),
+                        std::ops::Bound::Included(ref_px),
+                    )
+                } else {
+                    (
+                        std::ops::Bound::Unbounded,
+                        std::ops::Bound::Included(ref_px),
+                    )
+                };
+                for (&stop_px, keys) in self.deferred_buy_stops.range(bounds) {
+                    for &key in keys {
+                        if let Some(stop) = self.stop_orders.get(&key) {
+                            to_trigger.push((stop_px, stop.arm_seq, key, true));
+                        }
+                    }
+                }
+            }
+            if check_deferred_sell {
+                let bounds = if force_reeval_deferred {
+                    (
+                        std::ops::Bound::Included(ref_px),
+                        std::ops::Bound::Unbounded,
+                    )
+                } else if let Some(checked_from) = self.deferred_sell_checked_from {
+                    (
+                        std::ops::Bound::Included(ref_px),
+                        std::ops::Bound::Excluded(checked_from),
+                    )
+                } else {
+                    (
+                        std::ops::Bound::Included(ref_px),
+                        std::ops::Bound::Unbounded,
+                    )
+                };
+                for (&stop_px, keys) in self.deferred_sell_stops.range(bounds) {
+                    for &key in keys {
+                        if let Some(stop) = self.stop_orders.get(&key) {
+                            to_trigger.push((stop_px, stop.arm_seq, key, true));
+                        }
+                    }
+                }
             }
 
-            for key in to_trigger {
+            // Deterministic priority independent of OrderKey / slab slot reuse (#170):
+            // deeper-crossed stop price first (higher stop_px for sells, lower stop_px for buys),
+            // breaking ties by monotonic FIFO arm sequence.
+            if to_trigger.len() > 1 {
+                to_trigger.sort_unstable_by_key(|&(stop_px, arm_seq, _, _)| {
+                    (std::cmp::Reverse(stop_px.abs_diff(ref_px)), arm_seq)
+                });
+            }
+
+            let mut deferred_any_buy = false;
+            let mut deferred_any_sell = false;
+
+            for (_, _, key, was_deferred) in to_trigger {
                 let Some(&stop) = self.stop_orders.get(&key) else {
                     continue;
                 };
                 // Validate ledger capacity BEFORE removing the stop from `stop_orders` or
                 // transitioning its state. If capacity is currently insufficient, keep the stop
                 // pending rather than losing it or aborting the triggering trade's cascade, and
-                // report `StopTriggerDeferred` so the host knows the stop was crossed (#76).
+                // report `StopTriggerDeferred` once (or on explicit `evaluate_stops`) (#76, #170).
                 let limit_px_opt = match stop.ord_type {
                     OrdType::Stop => None,
                     OrdType::StopLimit => stop.limit_px,
@@ -1618,7 +1785,15 @@ impl OrderBookVenue {
                         )
                         .is_err()
                 {
-                    if deferred_keys.insert(stop.key)
+                    if !was_deferred {
+                        self.mark_stop_deferred(stop.key);
+                        match stop.side {
+                            Side::Buy => deferred_any_buy = true,
+                            Side::Sell => deferred_any_sell = true,
+                        }
+                    }
+                    if (!was_deferred || force_reeval_deferred)
+                        && emitted_deferred.insert(stop.key)
                         && let Some((group_id, role)) = self.contingent.group_for_order(stop.key)
                     {
                         deferred_events.push(ContingentEvent::StopTriggerDeferred {
@@ -1634,6 +1809,26 @@ impl OrderBookVenue {
                 };
                 let new_prices = self.activate_triggered_stop(stop, ts, touched_keys)?;
                 price_queue.extend(new_prices);
+            }
+
+            // Advance deferred-stop watermarks only if no invalidation occurred for that side
+            // since this pass began scanning the deferred set. Otherwise an earlier stop in this
+            // pass may have changed the opposing book (e.g., resting a new bid/ask), and previously
+            // deferred stops that were skipped by the old watermark must be re-evaluated on the
+            // next trigger pass.
+            if (check_deferred_buy || deferred_any_buy) && self.deferred_buy_gen == buy_gen_before {
+                self.deferred_buy_checked_to = Some(
+                    self.deferred_buy_checked_to
+                        .map_or(ref_px, |prev| prev.max(ref_px)),
+                );
+            }
+            if (check_deferred_sell || deferred_any_sell)
+                && self.deferred_sell_gen == sell_gen_before
+            {
+                self.deferred_sell_checked_from = Some(
+                    self.deferred_sell_checked_from
+                        .map_or(ref_px, |prev| prev.min(ref_px)),
+                );
             }
         }
         Ok(())
@@ -2081,10 +2276,6 @@ impl OrderBookVenue {
             .ok()
             .or_else(|| self.key_to_cl.get(&key).copied())
             .ok_or(BridgeError::UnknownOrder(key))?;
-        let ob_id = *self
-            .key_to_book
-            .get(&key)
-            .ok_or(BridgeError::UnknownOrder(key))?;
 
         let mut buf = [None; MAX_OUTPUTS_PER_CALL];
         let rep_id = self.next_exec_id()?;
@@ -2099,7 +2290,8 @@ impl OrderBookVenue {
         )?;
 
         // Inspect outputs BEFORE touching the book: if the registry rejected the cancel
-        // request (e.g. duplicate ClOrdId) or did not stage a pending cancel, stop here.
+        // request (e.g. TooLateToCancel on a terminal/rejected FOK child or duplicate ClOrdId)
+        // or did not stage a pending cancel, stop here (#170).
         for out in buf.iter().take(res.outputs_written).flatten() {
             if let VenueOutput::EmitCancelReject { cxl_rej_reason, .. } = out {
                 return Err(BridgeError::CancelRejected(*cxl_rej_reason));
@@ -2111,6 +2303,19 @@ impl OrderBookVenue {
 
         // Untriggered stop orders live in `self.stop_orders` rather than `self.book`.
         if self.remove_stop_order(key).is_none() {
+            let Some(&ob_id) = self.key_to_book.get(&key) else {
+                let _ = self.registry.apply(
+                    VenueInput::EngineRejectCancel {
+                        key,
+                        req_cl_ord_id,
+                        reason: CxlRejReason::Other,
+                        venue_code: 0,
+                        ts,
+                    },
+                    &mut buf,
+                );
+                return Err(BridgeError::UnknownOrder(key));
+            };
             if let Err(err) = self.book.cancel_order(ob_id) {
                 let _ = self.registry.apply(
                     VenueInput::EngineRejectCancel {
@@ -2124,7 +2329,9 @@ impl OrderBookVenue {
                 );
                 return Err(BridgeError::OrderBook(err));
             }
-            self.remove_resting_maker(ob_id);
+            if let Some(side) = self.remove_resting_maker(ob_id) {
+                self.on_book_side_changed(side);
+            }
         }
 
         let cxl_exec = self.next_exec_id()?;
@@ -2159,7 +2366,9 @@ impl OrderBookVenue {
             && let Some(&ob_id) = self.key_to_book.get(&key)
         {
             let _ = self.book.cancel_order(ob_id);
-            self.remove_resting_maker(ob_id);
+            if let Some(side) = self.remove_resting_maker(ob_id) {
+                self.on_book_side_changed(side);
+            }
         }
 
         let mut buf = [None; MAX_OUTPUTS_PER_CALL];
@@ -2257,6 +2466,7 @@ impl OrderBookVenue {
         if let Some(stop) = self.stop_orders.get_mut(&key) {
             stop.qty = new_leaves;
             stop.display_qty = effective_display;
+            self.rearm_stop(key);
         } else {
             let ob_id = *self
                 .key_to_book
@@ -2356,6 +2566,7 @@ impl OrderBookVenue {
                     m.visible = new_leaves;
                 }
             }
+            self.on_book_side_changed(view.side);
         }
 
         let rpl_exec = self.next_exec_id()?;
@@ -2809,7 +3020,7 @@ impl OrderBookVenue {
         self.resting_index.insert(ob_id, (side, price, seq));
     }
 
-    fn remove_resting_maker(&mut self, ob_id: ObId) {
+    fn remove_resting_maker(&mut self, ob_id: ObId) -> Option<Side> {
         if let Some((side, price, seq)) = self.resting_index.remove(&ob_id) {
             let levels = match side {
                 Side::Buy => &mut self.bid_levels,
@@ -2821,10 +3032,15 @@ impl OrderBookVenue {
                     levels.remove(&price);
                 }
             }
+            return Some(side);
         }
+        None
     }
 
     fn apply_trade_to_resting_maker(&mut self, ob_id: ObId, fill_qty: u64) {
+        if fill_qty == 0 {
+            return;
+        }
         let Some((side, price, seq)) = self.resting_index.get(&ob_id).copied() else {
             return;
         };
@@ -2863,6 +3079,7 @@ impl OrderBookVenue {
                 self.remove_resting_maker(ob_id);
             }
         }
+        self.on_book_side_changed(side);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2888,15 +3105,26 @@ impl OrderBookVenue {
                     replenish_amount,
                 },
             );
+            self.on_book_side_changed(side);
+        }
+    }
+
+    fn stop_index_mut(
+        &mut self,
+        side: Side,
+        deferred: bool,
+    ) -> &mut BTreeMap<u128, BTreeSet<OrderKey>> {
+        match (side, deferred) {
+            (Side::Buy, false) => &mut self.buy_stop_index,
+            (Side::Sell, false) => &mut self.sell_stop_index,
+            (Side::Buy, true) => &mut self.deferred_buy_stops,
+            (Side::Sell, true) => &mut self.deferred_sell_stops,
         }
     }
 
     fn insert_stop_order(&mut self, stop: RestingStopOrder) {
         if let Some(prev) = self.stop_orders.insert(stop.key, stop) {
-            let prev_idx = match prev.side {
-                Side::Buy => &mut self.buy_stop_index,
-                Side::Sell => &mut self.sell_stop_index,
-            };
+            let prev_idx = self.stop_index_mut(prev.side, prev.deferred);
             if let Some(bucket) = prev_idx.get_mut(&prev.stop_px) {
                 bucket.remove(&prev.key);
                 if bucket.is_empty() {
@@ -2904,19 +3132,13 @@ impl OrderBookVenue {
                 }
             }
         }
-        let idx = match stop.side {
-            Side::Buy => &mut self.buy_stop_index,
-            Side::Sell => &mut self.sell_stop_index,
-        };
+        let idx = self.stop_index_mut(stop.side, stop.deferred);
         idx.entry(stop.stop_px).or_default().insert(stop.key);
     }
 
     fn remove_stop_order(&mut self, key: OrderKey) -> Option<RestingStopOrder> {
         let stop = self.stop_orders.remove(&key)?;
-        let idx = match stop.side {
-            Side::Buy => &mut self.buy_stop_index,
-            Side::Sell => &mut self.sell_stop_index,
-        };
+        let idx = self.stop_index_mut(stop.side, stop.deferred);
         if let Some(bucket) = idx.get_mut(&stop.stop_px) {
             bucket.remove(&key);
             if bucket.is_empty() {
@@ -2924,6 +3146,76 @@ impl OrderBookVenue {
             }
         }
         Some(stop)
+    }
+
+    fn mark_stop_deferred(&mut self, key: OrderKey) {
+        let Some((side, stop_px)) = self.stop_orders.get_mut(&key).and_then(|s| {
+            if s.deferred {
+                None
+            } else {
+                s.deferred = true;
+                Some((s.side, s.stop_px))
+            }
+        }) else {
+            return;
+        };
+        let active = self.stop_index_mut(side, false);
+        if let Some(bucket) = active.get_mut(&stop_px) {
+            bucket.remove(&key);
+            if bucket.is_empty() {
+                active.remove(&stop_px);
+            }
+        }
+        self.stop_index_mut(side, true)
+            .entry(stop_px)
+            .or_default()
+            .insert(key);
+    }
+
+    fn rearm_stop(&mut self, key: OrderKey) {
+        let Some((side, stop_px)) = self.stop_orders.get_mut(&key).and_then(|s| {
+            if !s.deferred {
+                None
+            } else {
+                s.deferred = false;
+                Some((s.side, s.stop_px))
+            }
+        }) else {
+            return;
+        };
+        let deferred = self.stop_index_mut(side, true);
+        if let Some(bucket) = deferred.get_mut(&stop_px) {
+            bucket.remove(&key);
+            if bucket.is_empty() {
+                deferred.remove(&stop_px);
+            }
+        }
+        self.stop_index_mut(side, false)
+            .entry(stop_px)
+            .or_default()
+            .insert(key);
+    }
+
+    fn on_book_side_changed(&mut self, book_side: Side) {
+        // A change on the bid side can unblock deferred sell stops; a change on the ask side
+        // can unblock deferred buy stops.
+        match book_side {
+            Side::Buy => {
+                self.deferred_sell_checked_from = None;
+                self.deferred_sell_gen = self.deferred_sell_gen.wrapping_add(1);
+            }
+            Side::Sell => {
+                self.deferred_buy_checked_to = None;
+                self.deferred_buy_gen = self.deferred_buy_gen.wrapping_add(1);
+            }
+        }
+    }
+
+    fn invalidate_all_deferred_stops(&mut self) {
+        self.deferred_buy_checked_to = None;
+        self.deferred_sell_checked_from = None;
+        self.deferred_buy_gen = self.deferred_buy_gen.wrapping_add(1);
+        self.deferred_sell_gen = self.deferred_sell_gen.wrapping_add(1);
     }
 
     fn drain_pending_expiry(&mut self) -> (Vec<ContingentEvent>, Vec<MultiLegEvent>) {
@@ -2986,7 +3278,9 @@ impl OrderBookVenue {
     fn remove_book_mapping(&mut self, key: OrderKey) {
         if let Some(ob_id) = self.key_to_book.remove(&key) {
             self.book_to_key.remove(&ob_id);
-            self.remove_resting_maker(ob_id);
+            if let Some(side) = self.remove_resting_maker(ob_id) {
+                self.on_book_side_changed(side);
+            }
         }
         self.key_to_cl.remove(&key);
         let _ = self.remove_stop_order(key);

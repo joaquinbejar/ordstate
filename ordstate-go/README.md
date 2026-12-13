@@ -7,7 +7,7 @@ Idiomatic Go bindings for `ordstate` over the frozen C ABI `1.0` (`ordstate.h` +
 `ordstate-go` covers the full order lifecycle for both registries with decoded `Output` payloads:
 
 - **`VenueRegistry`**: `ClientNewOrder`, `EngineAcceptNew`, `EngineRejectNew`, `EngineFill`, `EngineBust`, `EngineCorrect`, `ClientCancelRequest`, `EngineAcceptCancel`, `EngineRejectCancel`, `ClientReplaceRequest` (tri-state `FieldUpdate` terms), `EngineAcceptReplace`, `EngineRejectReplace`, `EngineTriggerStop`, `EngineRestate`, `EngineExpire`, `VenueTimer`, `PurgeOrder`, `GetOrder`, `IterOrders`, `ConfigDigest`, `LastRecord`, `ReplayRecord`.
-- **`ClientRegistry`**: `SendNew`, `OnAckNew`, `OnRejectNew`, `OnExecution`, `SendCancel`, `OnCanceled`, `SendReplace` (tri-state `FieldUpdate` terms), `OnReplaced`, `OnExpired`, `OnCancelReject`, `OnRestated`, `OnTradeCancel`, `OnTradeCorrect`, `ClientTimer`, `SendFailed`, `SendAmbiguous`, `OrderNotFound`, `OnOrderSnapshot`, `AdoptOrder`, `ExportOrder`, `PurgeOrder`, `GetOrder`, `IterOrders`, `ConfigDigest`, `LastRecord`, `ReplayRecord`.
+- **`ClientRegistry`**: `SendNew`, `OnAckNew`, `OnRejectNew`, `OnExecution`, `OnExecutionReport`, `SendCancel`, `OnCanceled`, `OnCanceledReport`, `SendReplace` (tri-state `FieldUpdate` terms), `OnReplaced`, `OnExpired`, `OnCancelReject`, `OnRestated`, `OnTradeCancel`, `OnTradeCorrect`, `ClientTimer`, `SendFailed`, `SendAmbiguous`, `OrderNotFound`, `OnOrderSnapshot`, `AdoptOrder`, `ExportOrder`, `PurgeOrder`, `GetOrder`, `IterOrders`, `ConfigDigest`, `LastRecord`, `ReplayRecord`.
 
 *(Venue-side cross-process snapshot migration `VenueRegistry.ExportOrder` / `ImportOrder` is currently C-ABI/Rust/Python only.)*
 

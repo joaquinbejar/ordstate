@@ -98,6 +98,9 @@ class ObsBoundary:
     def __repr__(self) -> str: ...
     def __eq__(self, other: object) -> bool: ...
     def __hash__(self) -> int: ...
+    def __copy__(self) -> ObsBoundary: ...
+    def __deepcopy__(self, memo: Any) -> ObsBoundary: ...
+    def __reduce__(self) -> tuple[Any, tuple[int, int]]: ...
 
 ObsBoundaryInput = Union[ObsBoundary, tuple[int, int]]
 
@@ -114,7 +117,10 @@ class OrderSnapshot:
     leaves_qty: Optional[Qty]
     limit_px: Optional[Price]
     stop_px: Optional[Price]
+    display_qty: Optional[Qty]
+    min_qty: Optional[Qty]
     avg_px: Optional[Price]
+    reported_status: Optional[str]
     expire_at: Optional[int]
     price_spec: Optional[dict[str, Any]]
     obs_boundary: Optional[ObsBoundary]
@@ -140,6 +146,10 @@ class OrderSnapshot:
         reported_status: Optional[str] = None,
         obs_boundary: Optional[ObsBoundaryInput] = None,
     ) -> None: ...
+    def __eq__(self, other: object) -> bool: ...
+    def __copy__(self) -> OrderSnapshot: ...
+    def __deepcopy__(self, memo: Any) -> OrderSnapshot: ...
+    def __reduce__(self) -> tuple[Any, tuple[Any, ...]]: ...
 
 class VenueOrderSnapshot:
     instrument_id: str
@@ -150,12 +160,57 @@ class VenueOrderSnapshot:
     tif: str
     ack: str
     closure: str
+    is_triggered: bool
+    exec_inst: int
+    term_price_scale: int
+    term_qty_scale: int
     order_qty: Qty
     cum_executed: Qty
     limit_px: Optional[Price]
     stop_px: Optional[Price]
+    display_qty: Optional[Qty]
+    min_qty: Optional[Qty]
+    price_spec: Optional[dict[str, Any]]
+    notional: int
     expire_at: Optional[int]
+    deadline_rev: int
+    last_restate_rev: int
     user_data: int
+    pending_cancel: Optional[dict[str, Any]]
+    pending_replace: Optional[dict[str, Any]]
+    def __init__(
+        self,
+        instrument_id: str,
+        active_cl_ord_id: str,
+        side: str,
+        ord_type: str,
+        tif: str,
+        order_qty: Qty,
+        cum_executed: Qty,
+        term_price_scale: int = 0,
+        term_qty_scale: int = 0,
+        active_venue_order_id: Optional[str] = None,
+        ack: str = "acknowledged",
+        closure: str = "open",
+        is_triggered: bool = False,
+        exec_inst: int = 0,
+        limit_px: Optional[Price] = None,
+        stop_px: Optional[Price] = None,
+        display_qty: Optional[Qty] = None,
+        min_qty: Optional[Qty] = None,
+        price_spec: Optional[dict[str, Any]] = None,
+        notional: int = 0,
+        expire_at: Optional[int] = None,
+        deadline_rev: int = 0,
+        last_restate_rev: int = 0,
+        user_data: int = 0,
+        pending_cancel: Optional[Union[dict[str, Any], str]] = None,
+        pending_replace: Optional[dict[str, Any]] = None,
+    ) -> None: ...
+    def __eq__(self, other: object) -> bool: ...
+    def __copy__(self) -> VenueOrderSnapshot: ...
+    def __deepcopy__(self, memo: Any) -> VenueOrderSnapshot: ...
+    def __reduce__(self) -> tuple[Any, tuple[Any, ...]]: ...
 
 class VenueRegistry:
     def __init__(self, config: Optional[RegistryConfig] = None) -> None: ...
@@ -370,6 +425,8 @@ class ClientRegistry:
         venue_order_id: Optional[str] = None,
         freshness_proven: bool = False,
         obs_boundary: Optional[ObsBoundaryInput] = None,
+        reported_status: Optional[str] = None,
+        alias_segment: Optional[str] = None,
     ) -> dict[str, Any]: ...
     def send_cancel(
         self, req_cl_ord_id: str, order_key: int, ts: int
@@ -382,6 +439,8 @@ class ClientRegistry:
         venue_order_id: Optional[str] = None,
         reported_cum: Optional[Qty] = None,
         obs_boundary: Optional[ObsBoundaryInput] = None,
+        reported_leaves: Optional[Qty] = None,
+        reported_avg_px: Optional[Price] = None,
     ) -> dict[str, Any]: ...
     def send_replace(
         self,
@@ -412,6 +471,8 @@ class ClientRegistry:
         new_min_qty: Optional[Union[Qty, _ClearType]] = None,
         new_price_spec: Optional[Union[dict[str, Any], _ClearType]] = None,
         obs_boundary: Optional[ObsBoundaryInput] = None,
+        cl_ord_id: Optional[str] = None,
+        venue_order_id: Optional[str] = None,
     ) -> dict[str, Any]: ...
     def on_expired(
         self,

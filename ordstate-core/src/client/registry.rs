@@ -351,6 +351,16 @@ impl ClientRegistry {
     /// 2. adopt the post-replace segment as a fresh order with the venue's post-replace
     ///    `order_qty` and `cum_qty` (excluding pre-reset `B`).
     ///
+    /// # Pending Requests and Reconciliation State
+    /// Under C ABI `1.0` and Replay Schema `v4`, [`OrderSnapshot`] does not carry in-flight
+    /// `pending_cancel` / `pending_replace` request slots or the `needs_reconciliation` flag.
+    /// When the exported snapshot is passed to [`ClientInput::AdoptOrder`], the adopting
+    /// registry initializes `pending_cancel = None`, `pending_replace = None`, and
+    /// `needs_reconciliation = false` (unless the snapshot itself has a zero-leaves
+    /// contradiction). Callers performing a registry handover should resolve any pending
+    /// requests and clear `needs_reconciliation` (or inspect [`Self::get_order`] and re-query
+    /// the broker after adoption) before relying on the adopted copy for purge decisions.
+    ///
     /// # Errors
     /// Returns [`OrdstateError::Storage`] (`StaleOrderKey`) if `key` is not live.
     #[inline(never)]
@@ -2167,20 +2177,11 @@ impl ClientRegistry {
                 next.cum_reported = total_rc;
             }
             if terms_wm == WatermarkOrder::ApplyFull {
+                let (eff_cum, _) = next.client_effective_quantities();
                 let conflicting_zero_leaves = !next.closure.is_closed()
                     && rescaled_rl == Some(RawQty::ZERO)
-                    && matches!(
-                        reported_status.and_then(|rs| rs.to_ord_status()),
-                        Some(
-                            OrdStatus::New
-                                | OrdStatus::PartiallyFilled
-                                | OrdStatus::PendingNew
-                                | OrdStatus::PendingCancel
-                                | OrdStatus::PendingReplace
-                        )
-                    )
                     && scaled_cmp_i64(
-                        next.cum_reported.max(next.cum_accounted).get(),
+                        eff_cum.get(),
                         next.acct_qty_scale,
                         next.order_qty.get(),
                         next.accepted_qty_scale,
@@ -4564,12 +4565,30 @@ impl ClientRegistry {
         }
 
         let orig_acct_scale = next.acct_qty_scale;
-        let (prev_eff_cum, _) = next.client_effective_quantities();
+        let (prev_eff_cum, prev_eff_leaves) = next.client_effective_quantities();
         let orig_acc_scale = next.accepted_qty_scale;
+        let orig_acc_p_scale = next.accepted_price_scale;
         let prev_order_qty = next.order_qty;
+        let prev_limit_px = next.limit_px;
+        let prev_stop_px = next.stop_px;
+        let prev_display_qty = next.display_qty;
+        let prev_min_qty = next.min_qty;
+        let prev_price_spec = next.price_spec;
+        let prev_expire_at = next.expire_at;
+        let prev_closure = next.closure;
+        let prev_closure_source = next.closure_source;
+        let was_closed = prev_closure.is_closed();
+        let was_filled = !was_closed && prev_eff_leaves == RawQty::ZERO && prev_eff_cum.get() > 0;
+        let was_timer_active = !was_closed && !was_filled && prev_expire_at.is_some();
         let was_closed_venue =
             next.closure.is_closed() && next.closure_source == Some(ClosureSource::VenueFact);
         let was_aon = next.exec_inst.is_all_or_none();
+        let was_overfilled = scaled_cmp_i64(
+            next.cum_accounted.get(),
+            next.acct_qty_scale,
+            next.order_qty.get(),
+            next.accepted_qty_scale,
+        ) == Ordering::Greater;
 
         // Accounting scale widening for snapshot.cum_qty / snapshot.leaves_qty (only when genuinely required).
         let mut preferred_q_scale = preferred_acct_qty_scale(next.acct_qty_scale, snapshot.cum_qty);
@@ -4636,30 +4655,50 @@ impl ClientRegistry {
             }
         };
 
+        // Pre-compute widened terms so timer transitions see the exact post-snapshot `expire_at`.
+        let mut new_acc_q = next.accepted_qty_scale.max(snapshot.order_qty.scale());
+        if let Some(dq) = snapshot.display_qty {
+            new_acc_q = new_acc_q.max(dq.scale());
+        }
+        if let Some(mq) = snapshot.min_qty {
+            new_acc_q = new_acc_q.max(mq.scale());
+        }
+        let mut new_acc_p = next.accepted_price_scale;
+        if let Some(lp) = snapshot.limit_px {
+            new_acc_p = new_acc_p.max(lp.scale());
+        }
+        if let Some(sp) = snapshot.stop_px {
+            new_acc_p = new_acc_p.max(sp.scale());
+        }
+        let widened_terms = match (
+            snapshot.order_qty.widen_to(new_acc_q),
+            snapshot.limit_px.map(|p| p.widen_to(new_acc_p)).transpose(),
+            snapshot.stop_px.map(|p| p.widen_to(new_acc_p)).transpose(),
+            snapshot
+                .display_qty
+                .map(|q| q.widen_to(new_acc_q))
+                .transpose(),
+            snapshot.min_qty.map(|q| q.widen_to(new_acc_q)).transpose(),
+        ) {
+            (Ok(oq), Ok(lp), Ok(sp), Ok(dq), Ok(mq)) => Some((oq, lp, sp, dq, mq)),
+            _ => None,
+        };
+        let resolved_exp = if widened_terms.is_some()
+            && (snapshot.expire_at.is_some() || !next.tif.requires_expire_at())
+        {
+            snapshot.expire_at
+        } else {
+            prev_expire_at
+        };
+
         let mut staged = StagedOutputs::new();
 
-        // Converge ack & closure.
-        if next.closure.is_closed()
-            && next.closure_source == Some(ClosureSource::LocalInference)
-            && !snapshot.closure.is_closed()
-        {
-            staged.push(ClientOutput::LocalClosureReversed { order_key: key })?;
-            let resolved_exp = if snapshot.expire_at.is_some() || !next.tif.requires_expire_at() {
-                snapshot.expire_at
-            } else {
-                next.expire_at
-            };
-            if let Some(exp) = resolved_exp {
-                next.deadline_rev = next.deadline_rev.checked_next()?;
-                staged.push(ClientOutput::ScheduleTimer {
-                    order_key: key,
-                    deadline_rev: next.deadline_rev,
-                    expire_at: exp,
-                })?;
-            }
-        }
+        // Converge ack and closure. Timer transitions are derived after applying terms,
+        // quantities, and effective lifecycle so `Filled` <-> `PartiallyFilled` snapshots
+        // cancel/re-arm expiry timers consistently.
+        let was_open = !was_closed;
+        let mut reopened_venue_closed = false;
         next.ack = snapshot.ack;
-        let was_open = !next.closure.is_closed();
         next.closure = snapshot.closure;
         next.closure_source = if snapshot.closure.is_closed() {
             Some(ClosureSource::VenueFact)
@@ -4667,12 +4706,22 @@ impl ClientRegistry {
             None
         };
         if was_open && snapshot.closure.is_closed() {
-            if next.expire_at.is_some() {
-                staged.push(ClientOutput::CancelTimer {
+            staged.push(ClientOutput::OrderClosed {
+                order_key: key,
+                closure: snapshot.closure,
+                closure_source: ClosureSource::VenueFact,
+            })?;
+        } else if !was_open && !snapshot.closure.is_closed() {
+            if prev_closure_source == Some(ClosureSource::LocalInference) {
+                staged.push(ClientOutput::LocalClosureReversed { order_key: key })?;
+            } else {
+                reopened_venue_closed = true;
+                staged.push(ClientOutput::ReconciliationRequired {
                     order_key: key,
-                    deadline_rev: next.deadline_rev,
+                    reason: ReconcileReason::UnexpectedFactOnClosed,
                 })?;
             }
+        } else if !was_open && snapshot.closure.is_closed() && snapshot.closure != prev_closure {
             staged.push(ClientOutput::OrderClosed {
                 order_key: key,
                 closure: snapshot.closure,
@@ -4748,30 +4797,7 @@ impl ClientRegistry {
             next.price_spec = snapshot.price_spec;
         }
 
-        let mut new_acc_q = next.accepted_qty_scale.max(snapshot.order_qty.scale());
-        if let Some(dq) = snapshot.display_qty {
-            new_acc_q = new_acc_q.max(dq.scale());
-        }
-        if let Some(mq) = snapshot.min_qty {
-            new_acc_q = new_acc_q.max(mq.scale());
-        }
-        let mut new_acc_p = next.accepted_price_scale;
-        if let Some(lp) = snapshot.limit_px {
-            new_acc_p = new_acc_p.max(lp.scale());
-        }
-        if let Some(sp) = snapshot.stop_px {
-            new_acc_p = new_acc_p.max(sp.scale());
-        }
-        if let (Ok(oq), Ok(lp), Ok(sp), Ok(dq), Ok(mq)) = (
-            snapshot.order_qty.widen_to(new_acc_q),
-            snapshot.limit_px.map(|p| p.widen_to(new_acc_p)).transpose(),
-            snapshot.stop_px.map(|p| p.widen_to(new_acc_p)).transpose(),
-            snapshot
-                .display_qty
-                .map(|q| q.widen_to(new_acc_q))
-                .transpose(),
-            snapshot.min_qty.map(|q| q.widen_to(new_acc_q)).transpose(),
-        ) {
+        if let Some((oq, lp, sp, dq, mq)) = widened_terms {
             next.accepted_qty_scale = new_acc_q;
             next.accepted_price_scale = new_acc_p;
             next.order_qty = oq;
@@ -4780,12 +4806,61 @@ impl ClientRegistry {
             next.display_qty = dq;
             next.min_qty = mq;
             // Preserve `expire_at` on `Day`/`Gtd` orders when the broker status snapshot omits it.
-            if snapshot.expire_at.is_some() || !next.tif.requires_expire_at() {
-                next.expire_at = snapshot.expire_at;
-            }
+            next.expire_at = resolved_exp;
         }
-        if !invalid_terms_emitted && !client_terms_match_ord_type(&next) {
+        let terms_valid = client_terms_match_ord_type(&next);
+        if !invalid_terms_emitted && !terms_valid {
             staged.push(ClientOutput::InvalidTermsForOrdType { order_key: key })?;
+            invalid_terms_emitted = true;
+        }
+
+        let order_qty_changed = scaled_cmp_i64(
+            prev_order_qty.get(),
+            orig_acc_scale,
+            next.order_qty.get(),
+            next.accepted_qty_scale,
+        ) != Ordering::Equal;
+        let terms_changed = order_qty_changed
+            || !opt_scaled_i64_eq(
+                prev_limit_px.map(RawPrice::get),
+                orig_acc_p_scale,
+                next.limit_px.map(RawPrice::get),
+                next.accepted_price_scale,
+            )
+            || !opt_scaled_i64_eq(
+                prev_stop_px.map(RawPrice::get),
+                orig_acc_p_scale,
+                next.stop_px.map(RawPrice::get),
+                next.accepted_price_scale,
+            )
+            || !opt_scaled_i64_eq(
+                prev_display_qty.map(RawQty::get),
+                orig_acc_scale,
+                next.display_qty.map(RawQty::get),
+                next.accepted_qty_scale,
+            )
+            || !opt_scaled_i64_eq(
+                prev_min_qty.map(RawQty::get),
+                orig_acc_scale,
+                next.min_qty.map(RawQty::get),
+                next.accepted_qty_scale,
+            )
+            || prev_price_spec != next.price_spec
+            || prev_expire_at != next.expire_at;
+        if terms_changed && !invalid_terms_emitted {
+            staged.push(ClientOutput::TermsConverged {
+                order_key: key,
+                order_qty: Qty::try_new(next.order_qty.get(), next.accepted_qty_scale)?,
+                limit_px: match next.limit_px {
+                    Some(p) => Some(Price::try_new(p.get(), next.accepted_price_scale)?),
+                    None => None,
+                },
+                stop_px: match next.stop_px {
+                    Some(p) => Some(Price::try_new(p.get(), next.accepted_price_scale)?),
+                    None => None,
+                },
+                expire_at: next.expire_at,
+            })?;
         }
 
         // Compute once-only LevelAdjusted delta.
@@ -4807,7 +4882,19 @@ impl ClientRegistry {
             })?;
         }
         next.cum_reported = snap_cum;
-        next.reported_leaves = snap_leaves;
+        let conflicting_zero_leaves = !next.closure.is_closed()
+            && snap_leaves == Some(RawQty::ZERO)
+            && scaled_cmp_i64(
+                snap_cum.get(),
+                next.acct_qty_scale,
+                next.order_qty.get(),
+                next.accepted_qty_scale,
+            ) == Ordering::Less;
+        next.reported_leaves = if conflicting_zero_leaves {
+            None
+        } else {
+            snap_leaves
+        };
         next.reported_avg_px = snapshot.avg_px;
 
         // Anchor cutover / unbounded_anchor & latch history_incomplete before computing
@@ -4829,25 +4916,79 @@ impl ClientRegistry {
             }
         }
         next.history_incomplete = true;
-        next.needs_reconciliation = preserved_unmatched_pending;
+        next.needs_reconciliation =
+            preserved_unmatched_pending || conflicting_zero_leaves || reopened_venue_closed;
 
         let closed_now = snapshot.closure.is_closed() && !was_closed_venue;
-        let (new_eff_cum, _) = next.client_effective_quantities();
+        let (new_eff_cum, new_eff_leaves) = next.client_effective_quantities();
+        let now_closed = next.closure.is_closed();
+        let now_filled = !now_closed && new_eff_leaves == RawQty::ZERO && new_eff_cum.get() > 0;
+        let now_timer_active = !now_closed && !now_filled && next.expire_at.is_some();
+        if was_timer_active && !now_timer_active {
+            let old_rev = next.deadline_rev;
+            if !now_closed && !now_filled {
+                next.deadline_rev = old_rev.checked_next()?;
+            }
+            staged.push(ClientOutput::CancelTimer {
+                order_key: key,
+                deadline_rev: old_rev,
+            })?;
+        } else if !was_timer_active && now_timer_active {
+            if let Some(exp) = next.expire_at {
+                next.deadline_rev = next.deadline_rev.checked_next()?;
+                staged.push(ClientOutput::ScheduleTimer {
+                    order_key: key,
+                    deadline_rev: next.deadline_rev,
+                    expire_at: exp,
+                })?;
+            }
+        } else if was_timer_active
+            && now_timer_active
+            && next.expire_at != prev_expire_at
+            && let Some(exp) = next.expire_at
+        {
+            let old_rev = next.deadline_rev;
+            next.deadline_rev = old_rev.checked_next()?;
+            staged.push(ClientOutput::CancelTimer {
+                order_key: key,
+                deadline_rev: old_rev,
+            })?;
+            staged.push(ClientOutput::ScheduleTimer {
+                order_key: key,
+                deadline_rev: next.deadline_rev,
+                expire_at: exp,
+            })?;
+        }
         let eff_cum_changed = scaled_cmp_i64(
             prev_eff_cum.get(),
             orig_acct_scale,
             new_eff_cum.get(),
             next.acct_qty_scale,
         ) != Ordering::Equal;
-        let order_qty_changed = scaled_cmp_i64(
-            prev_order_qty.get(),
-            orig_acc_scale,
-            next.order_qty.get(),
-            next.accepted_qty_scale,
-        ) != Ordering::Equal;
         let aon_learned = !was_aon && next.exec_inst.is_all_or_none();
         if closed_now || eff_cum_changed || order_qty_changed || aon_learned {
             maybe_push_aon_partial_closure(key, &next, &mut staged)?;
+        }
+
+        let is_overfilled = scaled_cmp_i64(
+            next.cum_accounted.get(),
+            next.acct_qty_scale,
+            next.order_qty.get(),
+            next.accepted_qty_scale,
+        ) == Ordering::Greater;
+        if is_overfilled && (!was_overfilled || eff_cum_changed || order_qty_changed) {
+            staged.push(ClientOutput::Overfill {
+                order_key: key,
+                cum_qty: Qty::try_new(next.cum_accounted.get(), next.acct_qty_scale)?,
+                order_qty: Qty::try_new(next.order_qty.get(), next.accepted_qty_scale)?,
+            })?;
+        }
+
+        if conflicting_zero_leaves {
+            staged.push(ClientOutput::ReconciliationRequired {
+                order_key: key,
+                reason: ReconcileReason::ConflictingCorrection,
+            })?;
         }
 
         if preserved_unmatched_pending {
@@ -5075,11 +5216,16 @@ impl ClientRegistry {
             && snapshot.closure.is_closed()
             && raw_cum.get() > 0
             && raw_cum.get() < raw_qty.get();
+        let has_overfill = raw_cum > raw_qty;
+        let conflicting_zero_leaves =
+            !snapshot.closure.is_closed() && raw_leaves == Some(RawQty::ZERO) && raw_cum < raw_qty;
         let req_outputs = 1
             + usize::from(needs_timer && !self.suppress_side_effects)
             + usize::from(has_unknown_exec_inst)
             + usize::from(has_invalid_terms)
-            + usize::from(has_aon_partial_closure);
+            + usize::from(has_aon_partial_closure)
+            + usize::from(has_overfill)
+            + usize::from(conflicting_zero_leaves);
         if out_buf.len() < req_outputs {
             return Err(StorageError::BufferTooSmall {
                 outputs_required: req_outputs,
@@ -5128,11 +5274,15 @@ impl ClientRegistry {
             cum_accounted: raw_cum,
             notional: RawNotional::ZERO,
             cum_reported: raw_cum,
-            reported_leaves: raw_leaves,
+            reported_leaves: if conflicting_zero_leaves {
+                None
+            } else {
+                raw_leaves
+            },
             reported_avg_px: snapshot.avg_px,
             pending_cancel: None,
             pending_replace: None,
-            needs_reconciliation: false,
+            needs_reconciliation: conflicting_zero_leaves,
             history_incomplete: true,
             unbounded_anchor: snapshot.obs_boundary.is_none(),
             adopted: true,
@@ -5178,6 +5328,19 @@ impl ClientRegistry {
         }
         if has_aon_partial_closure {
             maybe_push_aon_partial_closure(key, &order, &mut staged)?;
+        }
+        if has_overfill {
+            staged.push(ClientOutput::Overfill {
+                order_key: key,
+                cum_qty: Qty::try_new(raw_cum.get(), q_scale)?,
+                order_qty: Qty::try_new(raw_qty.get(), q_scale)?,
+            })?;
+        }
+        if conflicting_zero_leaves {
+            staged.push(ClientOutput::ReconciliationRequired {
+                order_key: key,
+                reason: ReconcileReason::ConflictingCorrection,
+            })?;
         }
         let written = self.flush_outputs(&staged, out_buf)?;
 
@@ -5450,6 +5613,15 @@ const fn missing_qty_raw(cum_reported: RawQty, cum_accounted: RawQty) -> RawQty 
         RawQty(cum_reported.get() - cum_accounted.get())
     } else {
         RawQty::ZERO
+    }
+}
+
+#[inline]
+fn opt_scaled_i64_eq(a: Option<i64>, a_scale: u8, b: Option<i64>, b_scale: u8) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(av), Some(bv)) => scaled_cmp_i64(av, a_scale, bv, b_scale) == Ordering::Equal,
+        _ => false,
     }
 }
 

@@ -1964,6 +1964,17 @@ impl VenueRegistry {
         let new_cum = next.cum_executed.checked_sub(entry.qty)?;
         let new_notional = next.notional.checked_sub(old_notional)?;
 
+        // A FOK or AON order cannot be reopened into an open partially-filled state (it would
+        // violate all-or-nothing semantics and could never be canceled or expired).
+        if was_filled && new_cum < next.order_qty && reopen && new_cum.get() > 0 {
+            if next.tif == TimeInForce::Fok {
+                return Err(TransitionError::FokPartialClosure.into());
+            }
+            if next.exec_inst.is_all_or_none() {
+                return Err(TransitionError::AllOrNonePartialClosure.into());
+            }
+        }
+
         next.cum_executed = new_cum;
         next.cum_accounted = new_cum;
         next.notional = new_notional;
@@ -2136,6 +2147,15 @@ impl VenueRegistry {
             }
         } else if was_filled && new_cum < next.order_qty {
             if reopen {
+                // A FOK or AON order cannot be reopened into an open partially-filled state.
+                if new_cum.get() > 0 {
+                    if next.tif == TimeInForce::Fok {
+                        return Err(TransitionError::FokPartialClosure.into());
+                    }
+                    if next.exec_inst.is_all_or_none() {
+                        return Err(TransitionError::AllOrNonePartialClosure.into());
+                    }
+                }
                 if let Some(exp) = next.expire_at {
                     next.deadline_rev = next.deadline_rev.checked_next()?;
                     if ts < exp {
@@ -2420,6 +2440,7 @@ impl VenueRegistry {
             });
         }
 
+        let was_armed = next.ack == AckState::Acknowledged && next.expire_at.is_some();
         let prev_pc = next.pending_cancel.take();
         let prev_pr = next.pending_replace.take();
         next.closure = ClosureState::Expired;
@@ -2448,6 +2469,12 @@ impl VenueRegistry {
                 venue_order_id: next.active_venue_order_id,
                 response_to: CxlRejResponseTo::CancelReplace,
                 cxl_rej_reason: CxlRejReason::TooLateToCancel,
+            })?;
+        }
+        if expected_deadline_rev.is_none() && was_armed {
+            staged.push(VenueOutput::CancelTimer {
+                order_key: key,
+                deadline_rev: next.deadline_rev,
             })?;
         }
         staged.push(build_exec_report(
@@ -2597,7 +2624,7 @@ impl VenueRegistry {
             cum_adjustments: 0,
             cum_accounted: raw_cum,
             notional: snap.notional,
-            cum_reported: raw_cum,
+            cum_reported: RawQty::ZERO,
             reported_leaves: None,
             reported_avg_px: None,
             pending_cancel: snap.pending_cancel,
@@ -2620,6 +2647,9 @@ impl VenueRegistry {
             user_data: snap.user_data,
         };
         check_venue_order_invariants(&order)?;
+        if let Some(ref pr) = order.pending_replace {
+            validate_pending_replace_for_import(&order, pr)?;
+        }
         let _ = order.avg_px()?;
 
         // Check duplicate aliases (including intra-snapshot duplicates).
@@ -2875,6 +2905,61 @@ fn rescale_qty_update(
         FieldUpdate::Clear => Ok(FieldUpdate::Clear),
         FieldUpdate::Set(q) => Ok(FieldUpdate::Set(q.rescale_to_command_scale(scale)?)),
     }
+}
+
+/// Validates structural invariants of a `PendingReplace` at `VenueImportOrder` time.
+///
+/// Only rejects values that can *never* be valid (`new_qty <= 0`, `display_qty`/`min_qty`
+/// exceeding `new_qty`, invalid scale/term combinations for `ord_type`/`tif`/`exec_inst`, or
+/// client-supplied `stop_px` on a trailing order). Live-state conflicts that can arise
+/// legitimately before `export_order` — such as a pending `stop_px` or trailing `price_spec`
+/// change that was staged before `EngineTriggerStop` — are intentionally permitted on import
+/// and remain enforced by `validate_pending_replace_against_live` on `EngineAcceptReplace`.
+fn validate_pending_replace_for_import(
+    order: &OrderState,
+    pr: &PendingReplace,
+) -> Result<(), OrdstateError> {
+    if order.ord_type.is_trailing() && !pr.new_stop_px.is_keep() {
+        return Err(OrdstateError::validation(
+            "trailing order stop_px is engine-owned and must be Keep on replace",
+        ));
+    }
+
+    let res_limit = pr.new_limit_px.apply_to(order.limit_px);
+    let res_stop = pr.new_stop_px.apply_to(order.stop_px);
+    let res_expire = pr.new_expire_at.apply_to(order.expire_at);
+    let res_display = pr.new_display_qty.apply_to(order.display_qty);
+    let res_min = pr.new_min_qty.apply_to(order.min_qty);
+    let res_spec = match pr.new_price_spec {
+        FieldUpdate::Keep => order.price_spec,
+        FieldUpdate::Set(s) => s,
+        FieldUpdate::Clear => PriceSpec::None,
+    };
+
+    // For a triggered `TrailingStopLimit`, a pending replace staged pre-trigger may carry
+    // `new_limit_px = Clear` (`res_limit = None`), while one staged post-trigger carries a
+    // limit price (`res_limit = Some(_)`). Both are structurally reachable at import.
+    let term_triggered = if order.ord_type == OrdType::TrailingStopLimit && order.is_triggered {
+        res_limit.is_some()
+    } else {
+        order.is_triggered
+    };
+
+    validate_order_terms(
+        order.ord_type,
+        order.tif,
+        term_triggered,
+        order.exec_inst,
+        pr.new_qty,
+        res_limit,
+        res_stop,
+        res_display,
+        res_min,
+        res_spec,
+        res_expire,
+        order.term_price_scale,
+        false,
+    )
 }
 
 #[allow(clippy::type_complexity)]

@@ -111,3 +111,23 @@ The first matching guard determines the projected status:
      *not reported* and preserves the stored order values rather than erasing them.
    - `exec_inst` is immutable for the lifetime of an order; adapters using `AdoptOrder`
      should populate any known `exec_inst` flags at adoption time.
+7. **Venue down-replace below `cum_executed` and subsequent reopening bust:**
+   - When `VenueRegistry` accepts a replace whose `new_qty <= cum_executed`
+     (`EngineAcceptReplace`), `order_qty` is clamped to `cum_executed` and the order
+     immediately transitions to `Filled` (`leaves_qty = 0`), matching standard FIX 4.4
+     Appendix D practice (scenarios D24/D25).
+   - The pre-clamp requested quantity is not retained separately in `OrderState`.
+     Consequently, a subsequent `EngineBust` or `EngineCorrect` with
+     `reopen: true` reopens the order up to the clamped `order_qty` (`cum_executed` at
+     replace time), not the discarded lower requested quantity. Matching engines that do
+     not wish to re-expose quantity after a down-replace should pass `reopen: false` on
+     post-fill busts or corrections.
+8. **FOK / `ALL_OR_NONE` reopening bust or correction (`VenueRegistry`):**
+   - `VenueRegistry` refuses `EngineBust` and `EngineCorrect` with `reopen: true` whenever
+     the resulting cumulative quantity satisfies `0 < new_cum < order_qty` on a
+     `TimeInForce::Fok` or `ExecInstFlags::ALL_OR_NONE` order (returning
+     `TransitionError::FokPartialClosure` or `TransitionError::AllOrNonePartialClosure`),
+     guaranteeing that an open FOK/AON order is never left partially filled.
+   - Consequently, multi-fill FOK/AON orders cannot be busted back to unfilled one fill at
+     a time with `reopen: true`; hosts busting or reducing fills on a multi-fill FOK/AON
+     order must close it with `reopen: false` (transitioning to `ClosureState::Canceled`).

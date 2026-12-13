@@ -3,6 +3,7 @@ package ordstate
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"reflect"
 	"testing"
 )
@@ -1907,6 +1908,292 @@ func TestIssue129EmitExecReportTermsAndJSON(t *testing.T) {
 	for _, field := range []string{"Side", "OrdType", "TIF", "EventTerms"} {
 		if _, exists := cxlMap[field]; exists {
 			t.Fatalf("SendCancelRequest JSON should omit %s, got %s", field, string(rawCxlJSON))
+		}
+	}
+}
+
+func TestIssue169OnCanceledReport(t *testing.T) {
+	cli, err := NewClientRegistry(DefaultConfig(16))
+	if err != nil {
+		t.Fatalf("NewClientRegistry: %v", err)
+	}
+	defer cli.Close()
+
+	px := Price{Mantissa: 10000, Scale: 2}
+	newRes, err := cli.SendNew(ClientNewOrder{
+		ClOrdID:        "C-169-CXL",
+		InstrumentID:   "AAPL",
+		Side:           SideBuy,
+		OrdType:        OrdTypeLimit,
+		TIF:            TIFGtc,
+		TermPriceScale: 2,
+		TermQtyScale:   0,
+		Qty:            Qty{Mantissa: 100, Scale: 0},
+		LimitPx:        &px,
+		TS:             100,
+	})
+	if err != nil {
+		t.Fatalf("SendNew: %v", err)
+	}
+	key := newRes.OrderKey
+	if _, err := cli.OnAckNew(key, "C-169-CXL", "VO-169-CXL", 200); err != nil {
+		t.Fatalf("OnAckNew: %v", err)
+	}
+
+	// Broker filled 40 of 100 (report lost) and canceled the rest with CumQty=40, LeavesQty=0, AvgPx=100.00.
+	repCum := Qty{Mantissa: 40, Scale: 0}
+	repLeaves := Qty{Mantissa: 0, Scale: 0}
+	repAvg := Price{Mantissa: 10000, Scale: 2}
+	obs := ObsBoundary{Epoch: 1, Seq: 10}
+	cxlRes, err := cli.OnCanceledReport(ClientCanceled{
+		OrderKey:       key,
+		ClOrdID:        "C-169-CXL",
+		VenueOrderID:   "VO-169-CXL",
+		ReportedCum:    &repCum,
+		ReportedLeaves: &repLeaves,
+		ReportedAvgPx:  &repAvg,
+		ObsBoundary:    &obs,
+		TS:             300,
+	})
+	if err != nil {
+		t.Fatalf("OnCanceledReport: %v", err)
+	}
+	if cxlRes.Kind != OutcomeApplied {
+		t.Fatalf("expected OutcomeApplied, got %v", cxlRes.Kind)
+	}
+
+	var sawClosed, sawGap bool
+	for _, o := range cxlRes.Outputs {
+		if o.Kind == OutputKindNotification && o.SubKind == NotifyOrderClosed {
+			sawClosed = true
+		}
+		if o.Kind == OutputKindAnomaly && o.SubKind == AnomalyGap {
+			sawGap = true
+		}
+	}
+	if !sawClosed || !sawGap {
+		t.Fatalf("expected OrderClosed and Gap outputs, got %+v", cxlRes.Outputs)
+	}
+
+	view, err := cli.GetOrder(key)
+	if err != nil {
+		t.Fatalf("GetOrder: %v", err)
+	}
+	if view.CumReported != repCum {
+		t.Fatalf("expected CumReported=%+v, got %+v", repCum, view.CumReported)
+	}
+	if view.CumExecuted.Mantissa != 0 {
+		t.Fatalf("expected CumExecuted=0 (missed fill), got %+v", view.CumExecuted)
+	}
+}
+
+func TestIssue169ZeroAllocFullReportPaths(t *testing.T) {
+	cli, err := NewClientRegistry(DefaultConfig(16))
+	if err != nil {
+		t.Fatalf("NewClientRegistry: %v", err)
+	}
+	defer cli.Close()
+
+	px := Price{Mantissa: 10000, Scale: 2}
+	newRes, err := cli.SendNew(ClientNewOrder{
+		ClOrdID:        "C-169-PERF",
+		InstrumentID:   "AAPL",
+		Side:           SideBuy,
+		OrdType:        OrdTypeLimit,
+		TIF:            TIFGtc,
+		TermPriceScale: 2,
+		TermQtyScale:   0,
+		Qty:            Qty{Mantissa: 100, Scale: 0},
+		LimitPx:        &px,
+		TS:             100,
+	})
+	if err != nil {
+		t.Fatalf("SendNew: %v", err)
+	}
+	key := newRes.OrderKey
+	if _, err := cli.OnAckNew(key, "C-169-PERF", "VO-169-PERF", 200); err != nil {
+		t.Fatalf("OnAckNew: %v", err)
+	}
+
+	repCum := Qty{Mantissa: 40, Scale: 0}
+	repLeaves := Qty{Mantissa: 60, Scale: 0}
+	req := ClientExecution{
+		OrderKey:          key,
+		ClOrdID:           "C-169-PERF",
+		VenueOrderID:      "VO-169-PERF",
+		ExecID:            "E-169-1",
+		LastQty:           Qty{Mantissa: 40, Scale: 0},
+		LastPx:            px,
+		ReportedCum:       &repCum,
+		ReportedLeaves:    &repLeaves,
+		AliasSegment:      "SEG-1",
+		ReportedStatus:    '1',
+		HasReportedStatus: true,
+		TS:                300,
+	}
+	if _, err := cli.OnExecutionReport(req); err != nil {
+		t.Fatalf("OnExecutionReport initial: %v", err)
+	}
+
+	// Duplicate OnExecutionReport with all 4 IDs <= 64 bytes must perform 0 Go heap allocations.
+	allocs := testing.AllocsPerRun(50, func() {
+		out, err := cli.OnExecutionReport(req)
+		if err != nil {
+			t.Fatalf("OnExecutionReport dup: %v", err)
+		}
+		if out.Kind != OutcomeIgnored {
+			t.Fatalf("expected OutcomeIgnored for duplicate exec_id, got %v", out.Kind)
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("expected 0 allocs/op for duplicate OnExecutionReport, got %.1f", allocs)
+	}
+
+	// Exercise the other 4-ID scratch-slot paths (OnReplaced, OnTradeCorrect, OnTradeCancel, OnOrderSnapshot).
+	if _, err := cli.SendReplace(ClientSendReplace{
+		ReqClOrdID: "C-169-RPL",
+		OrderKey:   key,
+		NewQty:     Qty{Mantissa: 90, Scale: 0},
+		TS:         310,
+	}); err != nil {
+		t.Fatalf("SendReplace: %v", err)
+	}
+	if _, err := cli.OnReplaced(ClientReplaced{
+		OrderKey:        key,
+		ClOrdID:         "C-169-RPL",
+		VenueOrderID:    "VO-169-PERF",
+		ReqClOrdID:      "C-169-RPL",
+		NewVenueOrderID: "VO-169-PERF-2",
+		NewQty:          Qty{Mantissa: 90, Scale: 0},
+		TS:              320,
+	}); err != nil {
+		t.Fatalf("OnReplaced: %v", err)
+	}
+	if _, err := cli.OnTradeCorrect(ClientTradeCorrect{
+		OrderKey:     key,
+		ClOrdID:      "C-169-RPL",
+		VenueOrderID: "VO-169-PERF-2",
+		ExecID:       "E-169-CORR",
+		ExecRefID:    "E-169-1",
+		NewQty:       Qty{Mantissa: 35, Scale: 0},
+		NewPx:        px,
+		TS:           330,
+	}); err != nil {
+		t.Fatalf("OnTradeCorrect: %v", err)
+	}
+	if _, err := cli.OnTradeCancel(ClientTradeCancel{
+		OrderKey:     key,
+		ClOrdID:      "C-169-RPL",
+		VenueOrderID: "VO-169-PERF-2",
+		ExecID:       "E-169-BUST",
+		ExecRefID:    "E-169-1",
+		TS:           340,
+	}); err != nil {
+		t.Fatalf("OnTradeCancel: %v", err)
+	}
+	snap, err := cli.ExportOrder(key)
+	if err != nil {
+		t.Fatalf("ExportOrder: %v", err)
+	}
+	if _, err := cli.OnOrderSnapshot(ClientOrderSnapshot{
+		OrderKey:             key,
+		ClOrdID:              "C-169-RPL",
+		VenueOrderID:         "VO-169-PERF-2",
+		Snapshot:             snap,
+		Authoritative:        true,
+		ResolvedCancelReqID:  "NOOP-CXL",
+		ResolvedReplaceReqID: "NOOP-RPL",
+		TS:                   350,
+	}); err != nil {
+		t.Fatalf("OnOrderSnapshot: %v", err)
+	}
+}
+
+func TestIssue167DefaultConfigReplaceChurn(t *testing.T) {
+	const maxOrders = 64
+	cfg := DefaultConfig(maxOrders)
+	if cfg.MaxAliases != maxOrders*7 {
+		t.Fatalf("expected DefaultConfig(%d).MaxAliases=%d, got %d", maxOrders, maxOrders*7, cfg.MaxAliases)
+	}
+	capped := DefaultConfig(16_777_216)
+	if capped.MaxAliases != 67_108_864 {
+		t.Fatalf("expected capped MaxAliases=67108864, got %d", capped.MaxAliases)
+	}
+
+	reg, err := NewVenueRegistry(cfg)
+	if err != nil {
+		t.Fatalf("NewVenueRegistry: %v", err)
+	}
+	defer reg.Close()
+
+	keys := make([]uint64, maxOrders)
+	activeCl := make([]string, maxOrders)
+	px := Price{Mantissa: 10000, Scale: 2}
+	var ts uint64 = 1
+
+	for i := 0; i < maxOrders; i++ {
+		clID := fmt.Sprintf("CHURN-%d-0", i)
+		out, err := reg.ClientNewOrder(VenueNewOrder{
+			ClOrdID:        clID,
+			ReportExecID:   fmt.Sprintf("R-NEW-%d", i),
+			InstrumentID:   "AAPL",
+			Side:           SideBuy,
+			OrdType:        OrdTypeLimit,
+			TIF:            TIFGtc,
+			TermPriceScale: 2,
+			TermQtyScale:   0,
+			Qty:            Qty{Mantissa: 100, Scale: 0},
+			LimitPx:        &px,
+			TS:             ts,
+		})
+		if err != nil {
+			t.Fatalf("ClientNewOrder[%d]: %v", i, err)
+		}
+		if out.Kind != OutcomeApplied {
+			t.Fatalf("ClientNewOrder[%d] expected Applied, got %v", i, out.Kind)
+		}
+		ts++
+		keys[i] = out.OrderKey
+		activeCl[i] = clID
+
+		acc, err := reg.EngineAcceptNew(keys[i], fmt.Sprintf("E-ACC-%d", i), fmt.Sprintf("VO-%d", i), ts)
+		if err != nil {
+			t.Fatalf("EngineAcceptNew[%d]: %v", i, err)
+		}
+		if acc.Kind != OutcomeApplied {
+			t.Fatalf("EngineAcceptNew[%d] expected Applied, got %v", i, acc.Kind)
+		}
+		ts++
+	}
+
+	// Run 8 full replace cycles across all maxOrders live orders without exhausting the alias index.
+	for cycle := 1; cycle <= 8; cycle++ {
+		for i := 0; i < maxOrders; i++ {
+			nextCl := fmt.Sprintf("CHURN-%d-%d", i, cycle)
+			rep, err := reg.ClientReplaceRequest(VenueReplaceRequest{
+				ClOrdID:      nextCl,
+				OrigClOrdID:  activeCl[i],
+				ReportExecID: fmt.Sprintf("R-REP-%d-%d", i, cycle),
+				NewQty:       Qty{Mantissa: int64(100 + cycle), Scale: 0},
+				TS:           ts,
+			})
+			if err != nil {
+				t.Fatalf("cycle %d order %d ClientReplaceRequest: %v", cycle, i, err)
+			}
+			if rep.Kind != OutcomeApplied {
+				t.Fatalf("cycle %d order %d ClientReplaceRequest expected Applied, got %v", cycle, i, rep.Kind)
+			}
+			ts++
+
+			acc, err := reg.EngineAcceptReplace(keys[i], fmt.Sprintf("E-REP-%d-%d", i, cycle), nextCl, "", ts)
+			if err != nil {
+				t.Fatalf("cycle %d order %d EngineAcceptReplace: %v", cycle, i, err)
+			}
+			if acc.Kind != OutcomeApplied {
+				t.Fatalf("cycle %d order %d EngineAcceptReplace expected Applied, got %v", cycle, i, acc.Kind)
+			}
+			ts++
+			activeCl[i] = nextCl
 		}
 	}
 }

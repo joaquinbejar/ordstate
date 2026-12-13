@@ -1468,3 +1468,564 @@ def test_issue_129_flat_new_price_spec_distinguishes_clear_from_keep():
     out_clear = rep_clear["outputs"][0]
     assert out_clear["new_price_spec"] is CLEAR
     assert out_clear["replace_terms"]["new_price_spec"] == {"op": "clear"}
+
+
+def test_issue_169_on_execution_reported_status_and_alias_segment():
+    # 1. reported_status="1" triggers #157 guard when reported_leaves == 0 but status is PartiallyFilled.
+    cli = ClientRegistry(RegistryConfig(max_orders=16))
+    r = cli.send_new(
+        cl_ord_id="C169-EX1",
+        instrument_id="AAPL",
+        side="buy",
+        ord_type="limit",
+        tif="gtc",
+        qty=Qty.from_str("100"),
+        limit_px=Price.from_str("100.00"),
+        ts=1,
+    )
+    k = r["outputs"][0]["order_key"]
+    cli.on_ack_new(k, ts=2, cl_ord_id="C169-EX1", venue_order_id="V169-EX1")
+
+    res = cli.on_execution(
+        k,
+        exec_id="E169-1",
+        last_qty=Qty.from_str("40"),
+        last_px=Price.from_str("100.00"),
+        ts=3,
+        reported_cum=Qty.from_str("40"),
+        reported_leaves=Qty.from_str("0"),
+        reported_status="1",
+    )
+    assert res["outcome"]["kind"] == "applied"
+    assert any(o["kind"] == "query_order" for o in res["outputs"])
+
+    view = cli.get_order(k)
+    assert view.ord_status == "partially_filled"
+    assert view.leaves_qty == Qty.from_str("60")
+    assert view.needs_reconciliation is True
+
+    # Cannot purge while still open.
+    with pytest.raises(ValueError):
+        cli.purge_order(k, ts=4)
+
+    # 2. alias_segment allows modelling brokers that reset CumQty on replace.
+    r2 = cli.send_new(
+        cl_ord_id="C169-EX2",
+        instrument_id="AAPL",
+        side="buy",
+        ord_type="limit",
+        tif="gtc",
+        qty=Qty.from_str("100"),
+        limit_px=Price.from_str("100.00"),
+        ts=10,
+    )
+    k2 = r2["outputs"][0]["order_key"]
+    cli.on_ack_new(k2, ts=11, cl_ord_id="C169-EX2", venue_order_id="V169-EX2")
+    cli.on_execution(
+        k2,
+        exec_id="E169-2A",
+        last_qty=Qty.from_str("30"),
+        last_px=Price.from_str("100.00"),
+        ts=12,
+        reported_cum=Qty.from_str("30"),
+        reported_leaves=Qty.from_str("70"),
+        reported_status="1",
+        alias_segment="SEG-0",
+    )
+    cli.send_replace("C169-EX2-R1", k2, Qty.from_str("100"), ts=13)
+    cli.on_replaced(
+        k2,
+        Qty.from_str("100"),
+        ts=14,
+        req_cl_ord_id="C169-EX2-R1",
+        new_venue_order_id="V169-EX2-R1",
+        resets_cum_baseline=True,
+        cl_ord_id="C169-EX2-R1",
+        venue_order_id="V169-EX2",
+    )
+    res2 = cli.on_execution(
+        k2,
+        exec_id="E169-2B",
+        last_qty=Qty.from_str("20"),
+        last_px=Price.from_str("100.50"),
+        ts=15,
+        reported_cum=Qty.from_str("20"),
+        reported_leaves=Qty.from_str("50"),
+        reported_status="1",
+        alias_segment="V169-EX2-R1",
+    )
+    assert res2["outcome"]["kind"] == "applied"
+    view2 = cli.get_order(k2)
+    assert view2.cum_executed == Qty.from_str("50")
+
+
+def test_issue_169_on_canceled_reported_leaves_avg_px_and_on_replaced_ids():
+    cli = ClientRegistry(RegistryConfig(max_orders=16))
+    r = cli.send_new(
+        cl_ord_id="C169-CXL",
+        instrument_id="AAPL",
+        side="buy",
+        ord_type="limit",
+        tif="gtc",
+        qty=Qty.from_str("100"),
+        limit_px=Price.from_str("100.00"),
+        ts=1,
+    )
+    k = r["outputs"][0]["order_key"]
+    cli.on_ack_new(k, ts=2, cl_ord_id="C169-CXL", venue_order_id="V169-CXL")
+
+    # on_canceled with reported_cum, reported_leaves, reported_avg_px
+    res = cli.on_canceled(
+        k,
+        ts=3,
+        cl_ord_id="C169-CXL",
+        venue_order_id="V169-CXL",
+        reported_cum=Qty.from_str("40"),
+        reported_leaves=Qty.from_str("0"),
+        reported_avg_px=Price.from_str("100.25"),
+    )
+    assert res["outcome"]["kind"] == "applied"
+    assert any(o["kind"] == "order_closed" for o in res["outputs"])
+    assert any(o["kind"] == "gap" for o in res["outputs"])
+    view = cli.get_order(k)
+    assert view.cum_reported == Qty.from_str("40")
+
+
+def test_issue_169_order_snapshot_getters_pickle_copy_and_roundtrip():
+    import copy
+    import pickle
+
+    from ordstate import ObsBoundary
+
+    obs = ObsBoundary(epoch=2, seq=42)
+    for proto in range(pickle.HIGHEST_PROTOCOL + 1):
+        assert pickle.loads(pickle.dumps(obs, protocol=proto)) == obs
+    assert copy.copy(obs) == obs
+    assert copy.deepcopy(obs) == obs
+
+    snap = OrderSnapshot(
+        side="buy",
+        ord_type="limit",
+        tif="gtc",
+        order_qty=Qty.from_str("100"),
+        cum_qty=Qty.from_str("20"),
+        ack="acknowledged",
+        closure="open",
+        is_triggered=False,
+        exec_inst=1,
+        limit_px=Price.from_str("101.25"),
+        stop_px=None,
+        display_qty=Qty.from_str("10"),
+        min_qty=Qty.from_str("5"),
+        price_spec=None,
+        expire_at=None,
+        leaves_qty=Qty.from_str("80"),
+        avg_px=Price.from_str("101.10"),
+        reported_status="1",
+        obs_boundary=obs,
+    )
+    assert snap.display_qty == Qty.from_str("10")
+    assert snap.min_qty == Qty.from_str("5")
+    assert snap.reported_status == "1"
+    assert snap.obs_boundary == obs
+
+    assert copy.copy(snap) == snap
+    assert copy.deepcopy(snap) == snap
+    for proto in range(pickle.HIGHEST_PROTOCOL + 1):
+        rt = pickle.loads(pickle.dumps(snap, protocol=proto))
+        assert rt == snap
+        assert rt.display_qty == Qty.from_str("10")
+        assert rt.min_qty == Qty.from_str("5")
+        assert rt.reported_status == "1"
+        assert rt.obs_boundary == obs
+
+    # Export -> pickle -> adopt preserves display_qty and min_qty without loss.
+    cli1 = ClientRegistry(RegistryConfig(max_orders=16))
+    r = cli1.send_new(
+        cl_ord_id="C169-SNAP",
+        instrument_id="AAPL",
+        side="buy",
+        ord_type="limit",
+        tif="gtc",
+        qty=Qty.from_str("100"),
+        limit_px=Price.from_str("101.25"),
+        display_qty=Qty.from_str("10"),
+        min_qty=Qty.from_str("5"),
+        ts=1,
+    )
+    k = r["outputs"][0]["order_key"]
+    cli1.on_ack_new(k, ts=2, cl_ord_id="C169-SNAP", venue_order_id="V169-SNAP")
+
+    exported = cli1.export_order(k)
+    assert exported.display_qty == Qty.from_str("10")
+    assert exported.min_qty == Qty.from_str("5")
+
+    restored = pickle.loads(pickle.dumps(exported))
+    assert restored == exported
+
+    cli2 = ClientRegistry(RegistryConfig(max_orders=16))
+    adopted = cli2.adopt_order(
+        instrument_id="AAPL",
+        snapshot=restored,
+        ts=3,
+        cl_ord_id="C169-SNAP",
+        venue_order_id="V169-SNAP",
+    )
+    assert adopted["outcome"]["kind"] == "applied"
+    k2 = cli2.iter_orders()[0]
+    v2 = cli2.get_order(k2)
+    assert v2.display_qty == Qty.from_str("10")
+    assert v2.min_qty == Qty.from_str("5")
+
+
+def test_issue_169_venue_order_snapshot_constructor_getters_pickle_copy_and_roundtrip():
+    import copy
+    import pickle
+
+    from ordstate import VenueOrderSnapshot
+
+    ven1 = VenueRegistry(RegistryConfig(max_orders=16))
+    r = ven1.client_new_order(
+        cl_ord_id="V169-1",
+        report_exec_id="VR169-0",
+        instrument_id="AAPL",
+        side="buy",
+        ord_type="limit",
+        tif="gtd",
+        qty=Qty.from_str("100"),
+        limit_px=Price.from_str("101.25"),
+        display_qty=Qty.from_str("10"),
+        min_qty=Qty.from_str("5"),
+        exec_inst=1,
+        expire_at=999_999,
+        term_price_scale=2,
+        term_qty_scale=0,
+        user_data=777,
+        ts=10,
+    )
+    k = r["outputs"][0]["order_key"]
+    ven1.engine_accept_new(k, "VR169-1", "VO169-1", ts=20)
+    ven1.engine_fill(k, "VR169-2", Qty.from_str("25"), Price.from_str("101.20"), ts=30)
+    ven1.client_replace_request(
+        cl_ord_id="V169-R1",
+        orig_cl_ord_id="V169-1",
+        report_exec_id="VR169-3",
+        new_qty=Qty.from_str("80"),
+        new_limit_px=Price.from_str("102.00"),
+        new_display_qty=CLEAR,
+        ts=40,
+    )
+
+    exported = ven1.export_order(k)
+    assert exported.instrument_id == "AAPL"
+    assert exported.active_cl_ord_id == "V169-1"
+    assert exported.active_venue_order_id == "VO169-1"
+    assert exported.display_qty == Qty.from_str("10")
+    assert exported.min_qty == Qty.from_str("5")
+    assert exported.exec_inst == 1
+    assert exported.is_triggered is False
+    assert exported.term_price_scale == 2
+    assert exported.term_qty_scale == 0
+    assert exported.notional == 25 * 10120
+    assert exported.deadline_rev == 1
+    assert exported.last_restate_rev == 0
+    assert exported.user_data == 777
+    assert exported.pending_cancel is None
+    assert exported.pending_replace is not None
+    assert exported.pending_replace["req_cl_ord_id"] == "V169-R1"
+    assert exported.pending_replace["new_qty"] == Qty.from_str("80")
+    assert exported.pending_replace["new_limit_px"] == Price.from_str("102.00")
+    assert exported.pending_replace["new_display_qty"] is CLEAR
+    assert exported.pending_replace["new_min_qty"] is None
+
+    # Copy & pickle across all protocols.
+    assert copy.copy(exported) == exported
+    assert copy.deepcopy(exported) == exported
+    for proto in range(pickle.HIGHEST_PROTOCOL + 1):
+        rt = pickle.loads(pickle.dumps(exported, protocol=proto))
+        assert rt == exported
+        assert rt.pending_replace["new_display_qty"] is CLEAR
+
+    # Rebuild manually from getters via constructor.
+    rebuilt = VenueOrderSnapshot(
+        instrument_id=exported.instrument_id,
+        active_cl_ord_id=exported.active_cl_ord_id,
+        side=exported.side,
+        ord_type=exported.ord_type,
+        tif=exported.tif,
+        order_qty=exported.order_qty,
+        cum_executed=exported.cum_executed,
+        term_price_scale=exported.term_price_scale,
+        term_qty_scale=exported.term_qty_scale,
+        active_venue_order_id=exported.active_venue_order_id,
+        ack=exported.ack,
+        closure=exported.closure,
+        is_triggered=exported.is_triggered,
+        exec_inst=exported.exec_inst,
+        limit_px=exported.limit_px,
+        stop_px=exported.stop_px,
+        display_qty=exported.display_qty,
+        min_qty=exported.min_qty,
+        price_spec=exported.price_spec,
+        notional=exported.notional,
+        expire_at=exported.expire_at,
+        deadline_rev=exported.deadline_rev,
+        last_restate_rev=exported.last_restate_rev,
+        user_data=exported.user_data,
+        pending_cancel=exported.pending_cancel,
+        pending_replace=exported.pending_replace,
+    )
+    assert rebuilt == exported
+
+    # Import into a fresh VenueRegistry and verify identical live state.
+    ven2 = VenueRegistry(RegistryConfig(max_orders=16))
+    imp = ven2.import_order(pickle.loads(pickle.dumps(exported)), ts=50)
+    assert imp["outcome"]["kind"] == "applied"
+    k2 = ven2.iter_orders()[0]
+    assert ven2.export_order(k2) == exported
+
+
+def test_pr171_pending_replace_none_price_spec_roundtrip():
+    import pickle
+
+    from ordstate import VenueOrderSnapshot
+
+    snap = VenueOrderSnapshot(
+        instrument_id="AAPL",
+        active_cl_ord_id="V-PR9-1",
+        side="buy",
+        ord_type="limit",
+        tif="gtc",
+        order_qty=Qty.from_str("100"),
+        cum_executed=Qty.from_str("0"),
+        term_price_scale=2,
+        term_qty_scale=0,
+        active_venue_order_id="VO-PR9-1",
+        ack="acknowledged",
+        closure="open",
+        limit_px=Price.from_str("100.00"),
+        pending_replace={
+            "req_cl_ord_id": "V-PR9-R1",
+            "new_qty": Qty.from_str("80"),
+            "new_display_qty": CLEAR,
+            "new_price_spec": {"kind": "none"},
+        },
+    )
+    pr = snap.pending_replace
+    assert pr is not None
+    assert pr["new_price_spec"] == {"kind": "none"}
+    assert pr["new_limit_px"] is None
+    assert pr["new_display_qty"] is CLEAR
+
+    # Rebuild from getters preserves FieldUpdate::Set(PriceSpec::None) distinctly from Keep.
+    rebuilt = VenueOrderSnapshot(
+        instrument_id=snap.instrument_id,
+        active_cl_ord_id=snap.active_cl_ord_id,
+        side=snap.side,
+        ord_type=snap.ord_type,
+        tif=snap.tif,
+        order_qty=snap.order_qty,
+        cum_executed=snap.cum_executed,
+        term_price_scale=snap.term_price_scale,
+        term_qty_scale=snap.term_qty_scale,
+        active_venue_order_id=snap.active_venue_order_id,
+        ack=snap.ack,
+        closure=snap.closure,
+        is_triggered=snap.is_triggered,
+        exec_inst=snap.exec_inst,
+        limit_px=snap.limit_px,
+        stop_px=snap.stop_px,
+        display_qty=snap.display_qty,
+        min_qty=snap.min_qty,
+        price_spec=snap.price_spec,
+        notional=snap.notional,
+        expire_at=snap.expire_at,
+        deadline_rev=snap.deadline_rev,
+        last_restate_rev=snap.last_restate_rev,
+        user_data=snap.user_data,
+        pending_cancel=snap.pending_cancel,
+        pending_replace=snap.pending_replace,
+    )
+    assert rebuilt == snap
+    assert rebuilt.pending_replace["new_price_spec"] == {"kind": "none"}
+
+    # Pickle round-trip across all protocols preserves equality and {"kind": "none"}.
+    for proto in range(pickle.HIGHEST_PROTOCOL + 1):
+        rt = pickle.loads(pickle.dumps(snap, protocol=proto))
+        assert rt == snap
+        assert rt.pending_replace["new_price_spec"] == {"kind": "none"}
+
+    # Also verify via live VenueRegistry replace -> export_order -> pickle round-trip.
+    ven = VenueRegistry(RegistryConfig(max_orders=16))
+    r = ven.client_new_order(
+        cl_ord_id="V-PR9-LIVE",
+        report_exec_id="VR-PR9-0",
+        instrument_id="AAPL",
+        side="buy",
+        ord_type="limit",
+        tif="gtc",
+        qty=Qty.from_str("100"),
+        limit_px=Price.from_str("100.00"),
+        term_price_scale=2,
+        term_qty_scale=0,
+        ts=1,
+    )
+    k = r["outputs"][0]["order_key"]
+    ven.engine_accept_new(k, "VR-PR9-1", "VO-PR9-LIVE", ts=2)
+    rep = ven.client_replace_request(
+        cl_ord_id="V-PR9-LIVE-R1",
+        orig_cl_ord_id="V-PR9-LIVE",
+        report_exec_id="VR-PR9-2",
+        new_qty=Qty.from_str("80"),
+        new_price_spec={"kind": "none"},
+        ts=3,
+    )
+    assert rep["outcome"]["kind"] == "applied"
+    exported = ven.export_order(k)
+    assert exported.pending_replace is not None
+    assert exported.pending_replace["new_price_spec"] == {"kind": "none"}
+    assert pickle.loads(pickle.dumps(exported)) == exported
+
+
+def test_pr171_pending_replace_rejects_unknown_keys():
+    from ordstate import VenueOrderSnapshot
+
+    with pytest.raises(ValueError, match="unknown key 'new_limit_price' in pending_replace"):
+        VenueOrderSnapshot(
+            instrument_id="AAPL",
+            active_cl_ord_id="V-PR21-1",
+            side="buy",
+            ord_type="limit",
+            tif="gtc",
+            order_qty=Qty.from_str("100"),
+            cum_executed=Qty.from_str("0"),
+            term_price_scale=2,
+            term_qty_scale=0,
+            limit_px=Price.from_str("100.00"),
+            pending_replace={
+                "req_cl_ord_id": "V-PR21-R1",
+                "new_qty": Qty.from_str("80"),
+                "new_limit_price": Price.from_str("101.00"),
+            },
+        )
+
+    with pytest.raises(ValueError, match="pending_replace keys must be strings"):
+        VenueOrderSnapshot(
+            instrument_id="AAPL",
+            active_cl_ord_id="V-PR21-2",
+            side="buy",
+            ord_type="limit",
+            tif="gtc",
+            order_qty=Qty.from_str("100"),
+            cum_executed=Qty.from_str("0"),
+            term_price_scale=2,
+            term_qty_scale=0,
+            limit_px=Price.from_str("100.00"),
+            pending_replace={
+                "req_cl_ord_id": "V-PR21-R2",
+                "new_qty": Qty.from_str("80"),
+                123: "bad",
+            },
+        )
+
+
+def test_pr171_snapshot_eq_not_implemented_for_foreign_types():
+    from ordstate import VenueOrderSnapshot
+
+    class AlwaysEq:
+        def __eq__(self, other):
+            return True
+
+    osnap = OrderSnapshot(
+        side="buy",
+        ord_type="limit",
+        tif="gtc",
+        order_qty=Qty.from_str("100"),
+        cum_qty=Qty.from_str("0"),
+        ack="acknowledged",
+        closure="open",
+        limit_px=Price.from_str("100.00"),
+    )
+    vsnap = VenueOrderSnapshot(
+        instrument_id="AAPL",
+        active_cl_ord_id="V-PR22-1",
+        side="buy",
+        ord_type="limit",
+        tif="gtc",
+        order_qty=Qty.from_str("100"),
+        cum_executed=Qty.from_str("0"),
+        term_price_scale=2,
+        term_qty_scale=0,
+        limit_px=Price.from_str("100.00"),
+    )
+
+    for snap in (osnap, vsnap):
+        assert (snap == "other") is False
+        assert (snap != "other") is True
+        assert snap.__eq__("other") is NotImplemented
+        assert snap.__eq__(None) is NotImplemented
+        assert snap.__eq__(123) is NotImplemented
+        assert (snap == AlwaysEq()) is True
+
+    assert osnap.__eq__(vsnap) is NotImplemented
+    assert vsnap.__eq__(osnap) is NotImplemented
+    assert (osnap == vsnap) is False
+
+
+def test_pr171_registry_config_auto_sizes_max_aliases_for_churn():
+    assert RegistryConfig(64).max_aliases == 64 * 7
+    assert RegistryConfig(64, max_aliases_per_order=8).max_aliases == 64 * 11
+    assert RegistryConfig(64, max_aliases=300, max_aliases_per_order=8).max_aliases == 300
+    assert RegistryConfig(16_777_216, max_aliases_per_order=4).max_aliases == 67_108_864
+
+    max_orders = 64
+    ven = VenueRegistry(RegistryConfig(max_orders, max_aliases_per_order=8))
+    keys = []
+    active_cl = []
+    ts = 1
+    for i in range(max_orders):
+        cl_id = f"PY-CHURN-{i}-0"
+        r = ven.client_new_order(
+            cl_ord_id=cl_id,
+            report_exec_id=f"PY-R-NEW-{i}",
+            instrument_id="AAPL",
+            side="buy",
+            ord_type="limit",
+            tif="gtc",
+            qty=Qty.from_str("100"),
+            limit_px=Price.from_str("100.00"),
+            term_price_scale=2,
+            term_qty_scale=0,
+            ts=ts,
+        )
+        assert r["outcome"]["kind"] == "applied"
+        ts += 1
+        k = r["outputs"][0]["order_key"]
+        keys.append(k)
+        active_cl.append(cl_id)
+        acc = ven.engine_accept_new(k, f"PY-E-ACC-{i}", f"PY-VO-{i}", ts=ts)
+        assert acc["outcome"]["kind"] == "applied"
+        ts += 1
+
+    # Run 10 full replace cycles across all 64 live orders.
+    for cycle in range(1, 11):
+        for i in range(max_orders):
+            next_cl = f"PY-CHURN-{i}-{cycle}"
+            rep = ven.client_replace_request(
+                cl_ord_id=next_cl,
+                orig_cl_ord_id=active_cl[i],
+                report_exec_id=f"PY-R-REP-{i}-{cycle}",
+                new_qty=Qty.from_str(str(100 + cycle)),
+                ts=ts,
+            )
+            assert rep["outcome"]["kind"] == "applied"
+            ts += 1
+            acc = ven.engine_accept_replace(
+                keys[i],
+                f"PY-E-REP-{i}-{cycle}",
+                req_cl_ord_id=next_cl,
+                ts=ts,
+            )
+            assert acc["outcome"]["kind"] == "applied"
+            ts += 1
+            active_cl[i] = next_cl
